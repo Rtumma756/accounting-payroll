@@ -180,6 +180,7 @@ function inv(
     hst,
     total: round2(subtotal + hst),
     status,
+    attachments: [],
   };
 }
 
@@ -207,6 +208,7 @@ function bill(
     total: round2(subtotal + hst),
     status,
     expenseAccount,
+    attachments: [],
   };
 }
 
