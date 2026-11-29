@@ -51,88 +51,27 @@ export interface GenieContext {
   savedReportCount: number;
 }
 
-/** UI chrome strings, English only. */
+/** UI chrome strings, English only. Talk-only: no placeholder, no
+ * Type-mode strings — Genie has no text input any more. */
 export const GENIE_UI: Record<
   Lang,
   {
     title: string;
     ask: string;
-    placeholder: string;
-    clear: string;
-    thinking: string;
-    listening: string;
-    tapToSpeak: string;
-    talkLive: string;
-    stop: string;
-    voiceReplies: string;
-    hearReply: string;
     minimize: string;
     close: string;
     greeting: string;
-    voiceUnsupported: string;
-    micDenied: string;
-    voiceNoSpeech: string;
   }
 > = {
   en: {
     title: "Genie",
-    ask: "Ask Genie",
-    placeholder: "Ask Genie anything…",
-    clear: "Clear chat",
-    thinking: "Genie is thinking…",
-    listening: "Listening…",
-    tapToSpeak: "Tap to speak",
-    talkLive: "Talk live",
-    stop: "Stop",
-    voiceReplies: "Voice replies",
-    hearReply: "Hear reply",
+    ask: "Talk to Genie",
     minimize: "Minimize",
     close: "Close",
     greeting:
-      "Hello! I'm Genie, your helper for Accounting & Payroll. Ask me how to do anything in the app — invoices, bills, expenses, payroll, budgets, revenue recognition, bank feeds, reconciliation, reports — or ask how your books look right now. You can type, or tap Talk and speak to me.",
-    voiceUnsupported:
-      "Voice isn't supported in this browser — type your question instead, or try Chrome.",
-    micDenied:
-      "Microphone access was denied — type your question instead. You can allow the mic in your browser settings and try again.",
-    voiceNoSpeech: "I didn't hear anything — try again, or type your question.",
+      "Hello! I'm Genie, your helper for Accounting & Payroll. Just speak — ask me how to do anything in the app — invoices, bills, expenses, payroll, budgets, revenue recognition, bank feeds, reconciliation, reports — or ask how your books look right now. I'm talk-only, so there's nothing to type.",
   },
-  
-  
 };
-
-export interface Suggestion {
-  id: string;
-  label: Record<Lang, string>;
-  q: Record<Lang, string>;
-}
-
-export const SUGGESTIONS: Suggestion[] = [
-  {
-    id: "books",
-    label: { en: "How do my books look?", },
-    q: { en: "How do my books look?", },
-  },
-  {
-    id: "invoice",
-    label: { en: "How do I create an invoice?", },
-    q: { en: "How do I create an invoice?", },
-  },
-  {
-    id: "payroll",
-    label: { en: "How do I run payroll?", },
-    q: { en: "How do I run payroll?", },
-  },
-  {
-    id: "reconcile",
-    label: { en: "How do I reconcile my bank?", },
-    q: { en: "How do I reconcile my bank?", },
-  },
-  {
-    id: "reports",
-    label: { en: "What reports can I get?", },
-    q: { en: "What reports can I get?", },
-  },
-];
 
 const PAYROLL_NOTE: Record<Lang, string> = {
   en: "Payroll tax figures in this app are estimates from simplified CRA brackets — verify against official payroll tables before remitting.",
@@ -442,7 +381,7 @@ const INTENTS: Intent[] = [
       
     },
     answer: fixed({
-      en: "I can help with how to use Accounting & Payroll — invoices, bills, expenses, payroll, the ledger and trial balance, budgets and forecasts, revenue recognition, bank feeds, reconciliation, reports, guest mode and demo data. Try one of the suggestions below, or ask how your books look right now.",
+      en: "I can help with how to use Accounting & Payroll — invoices, bills, expenses, payroll, the ledger and trial balance, budgets and forecasts, revenue recognition, bank feeds, reconciliation, reports, guest mode and demo data. Ask me how your books look right now, or how to do something in the app.",
       
       
     }),
@@ -450,7 +389,7 @@ const INTENTS: Intent[] = [
 ];
 
 const FALLBACK: Record<Lang, string> = {
-  en: "I can help with how to use Accounting & Payroll — invoices, bills, expenses, payroll, the ledger and trial balance, budgets and forecasts, revenue recognition, bank feeds, reconciliation, reports, guest mode and demo data. Try one of the suggestions below, or ask how your books look right now.",
+  en: "I can help with how to use Accounting & Payroll — invoices, bills, expenses, payroll, the ledger and trial balance, budgets and forecasts, revenue recognition, bank feeds, reconciliation, reports, guest mode and demo data. Ask me how your books look right now, or how to do something in the app.",
   
   
 };
@@ -494,9 +433,10 @@ export function answerQuestion(text: string, ctx: GenieContext, appLang: Lang): 
 
 /* ---------------- Gemini Live Talk (voice) ---------------- */
 
-/** Talk-mode strings, English only. */
+/** Talk-mode strings, English only. Talk-only: no Type mode, no
+ * typing fallback — when no voice path works the notice names the
+ * reason in plain words. */
 export const GENIE_TALK = {
-  type: "Type",
   talk: "Talk",
   endCall: "End call",
   listening: "Listening…",
@@ -504,28 +444,27 @@ export const GENIE_TALK = {
   thinking: "Genie is thinking…",
   voicePathLive: "Live voice (Gemini)",
   voicePathBrowser: "Browser voice",
-  voicePathText: "Text + Hear reply",
+  voicePathNone: "Voice unavailable",
   liveFreeNote:
     "Live voice runs on Gemini's free tier — Google may use audio to improve its products. A paid plan (about $0.84/month) keeps it private.",
   liveFreeDetails:
     "The free tier costs nothing at your usage. The trade-off: Google may use your voice audio to improve its products. A paid Gemini plan costs about $0.84 a month at the same usage and does not use your audio to improve products. Nothing about the app changes — same Genie, same answers.",
   liveFreeMore: "Learn more",
   talkUnsupported:
-    "Live talk isn't supported in this browser — type your question instead, then tap Hear reply to hear the answer spoken.",
+    "Talk isn't available in this browser — it has no voice listening, and Genie is talk-only, so there's nothing to type. Try Chrome.",
   talkRetry: "Voice had a hiccup — listening again…",
   voiceUnavailable:
-    "Voice listening isn't working in this browser right now — type your question instead, then tap Hear reply to hear the answer spoken.",
-  micDenied: "Microphone access was denied — type your question instead. You can allow the mic in your browser settings and try again.",
+    "Voice listening isn't working in this browser right now, and Genie is talk-only, so there's nothing to type. Try again later, or try Chrome.",
+  micDenied: "Microphone access was denied, so Genie can't hear you. Allow the mic in your browser settings, then tap the mic circle to try again.",
   micDeniedStatus: "Mic denied — not listening",
   cloudVoiceUnavailable:
     "I couldn't play that out loud on this device — your spoken reply is shown as text above. On iPhone, add an English voice under Settings > Accessibility > Spoken Content > Voices.",
   liveFallbackNoKey:
-    "Live voice isn't set up yet, so Talk is using your browser's voice instead. Type still works the same.",
+    "Live voice isn't set up yet, so Talk is using your browser's voice instead.",
   liveFallbackRateLimited:
-    "Live voice is busy right now (free tier limit), so Talk is using your browser's voice instead. Type still works the same.",
+    "Live voice is busy right now (free tier limit), so Talk is using your browser's voice instead.",
   liveFallbackFailed:
-    "Live voice couldn't start, so Talk is using your browser's voice instead. Type still works the same.",
-  switchToType: "Use Type mode instead",
+    "Live voice couldn't start, so Talk is using your browser's voice instead.",
   stopHearing: "Stop",
   hearReply: "Hear reply",
 } as const;
