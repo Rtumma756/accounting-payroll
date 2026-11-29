@@ -2279,30 +2279,35 @@ export default function Home() {
 
             <div className="d-flex justify-content-between align-items-center mb-3">
               <h2 className="h5 mb-0">Pay runs</h2>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={data.employees.length === 0}
-                onClick={() =>
-                  update((d2) => {
-                    const n = d2.payRuns.length + 1;
-                    const stubs = d2.employees.map(stubFor);
-                    const gross = round2(stubs.reduce((s, x) => s + x.gross, 0));
-                    const net = round2(stubs.reduce((s, x) => s + x.net, 0));
-                    d2.payRuns.push({
-                      id: uid("pr"),
-                      period: `Pay run ${n} — ${new Date().toLocaleDateString("en-CA", { month: "long", year: "numeric" })}`,
-                      date: today,
-                      status: "Draft",
-                      stubs,
-                      gross,
-                      net,
-                    });
-                  })
-                }
-              >
-                + New pay run
-              </button>
+              <div className="text-end">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={data.employees.length === 0}
+                  onClick={() =>
+                    update((d2) => {
+                      const n = d2.payRuns.length + 1;
+                      const stubs = d2.employees.map(stubFor);
+                      const gross = round2(stubs.reduce((s, x) => s + x.gross, 0));
+                      const net = round2(stubs.reduce((s, x) => s + x.net, 0));
+                      d2.payRuns.push({
+                        id: uid("pr"),
+                        period: `Pay run ${n} — ${new Date().toLocaleDateString("en-CA", { month: "long", year: "numeric" })}`,
+                        date: today,
+                        status: "Draft",
+                        stubs,
+                        gross,
+                        net,
+                      });
+                    })
+                  }
+                >
+                  + New pay run
+                </button>
+                {data.employees.length === 0 && (
+                  <div className="text-muted small mt-1">Add an employee first to run payroll.</div>
+                )}
+              </div>
             </div>
             {data.payRuns.map((run) => {
               const nextStatus: Record<string, string> = { Draft: "Review", Review: "Approved", Approved: "Paid" };
@@ -2700,9 +2705,14 @@ export default function Home() {
                   earned. Every recognition posts a real journal entry.
                 </p>
               </div>
-              <button type="button" className="btn btn-primary btn-sm" onClick={() => setModal({ kind: "rev-schedule" })} disabled={data.invoices.length === 0}>
-                + New recognition schedule
-              </button>
+              <div className="text-end">
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => setModal({ kind: "rev-schedule" })} disabled={data.invoices.length === 0}>
+                  + New recognition schedule
+                </button>
+                {data.invoices.length === 0 && (
+                  <div className="text-muted small mt-1">Add an invoice first to create a recognition schedule.</div>
+                )}
+              </div>
             </div>
 
             <div className="row g-3 mb-3">
@@ -3586,7 +3596,9 @@ export default function Home() {
                           </button>
                           {!bankRec && (
                             <span className="text-muted small ms-2">
-                              Locking needs a reconciled bank statement for this period first.
+                              {bankStatements.length === 0
+                                ? "Add a bank statement first — nothing is reconciled yet, so this period can't be locked."
+                                : "Locking needs a reconciled bank statement for this period first."}
                             </span>
                           )}
                         </div>
@@ -3892,13 +3904,14 @@ export default function Home() {
               </div>
             )}
             <DemoDataCard
+              isDemo={data.details.isDemo === true}
               onLoad={() => {
                 const fresh = profile === "company" ? seedCompany() : seedPersonal();
                 save(fresh);
                 showToast("Demo data loaded — it replaced the current books for this profile.");
               }}
             />
-            <ClearDataCard onClear={() => void clearAllData()} />
+            <ClearDataCard isDemo={data.details.isDemo === true} onClear={() => void clearAllData()} />
           </section>
         )}
       </div>
@@ -6644,6 +6657,9 @@ function CustomReportBuilder({
           <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => window.print()} disabled={sorted.length === 0}>
             Print / PDF
           </button>
+          {sorted.length === 0 && (
+            <small className="text-muted">Nothing to export yet — add records to your books first.</small>
+          )}
         </div>
 
         {savedReports.length > 0 && (
@@ -7303,18 +7319,20 @@ function TxnForm({
 }
 
 /** Clear all data — start fresh and empty. Two taps to confirm, and
-    it only ever touches this profile (the other profile's books stay). */
-function ClearDataCard({ onClear }: { onClear: () => void }) {
+    it only ever touches this profile (the other profile's books stay).
+    When the current books are the demo seed, the card says so and
+    reads "Clear demo data" instead — the labels come from the books
+    themselves, so they stay right when you re-enter Setup. */
+function ClearDataCard({ onClear, isDemo }: { onClear: () => void; isDemo: boolean }) {
   const [confirm, setConfirm] = useState(false);
   return (
     <div className="card mt-3 border-danger">
       <div className="card-body">
-        <h3 className="h6">Clear all data — start fresh</h3>
+        <h3 className="h6">{isDemo ? "Clear demo data" : "Clear all data — start fresh"}</h3>
         <p className="text-muted small">
-          Deletes every invoice, bill, expense, transaction, pay run, account and attachment in this profile — in this
-          browser and in your account — and resets your company and personal details to blank, so you start
-          completely fresh. It takes you back to the empty setup wizard. The other profile is not touched. This
-          can&apos;t be undone.
+          {isDemo
+            ? "Deletes the demo books in this profile — invoices, bills, expenses, transactions, pay runs, accounts and attachments — and resets your company and personal details to blank, so you start completely fresh. It takes you back to the empty setup wizard. The other profile is not touched. This can't be undone."
+            : "Deletes every invoice, bill, expense, transaction, pay run, account and attachment in this profile — in this browser and in your account — and resets your company and personal details to blank, so you start completely fresh. It takes you back to the empty setup wizard. The other profile is not touched. This can't be undone."}
         </p>
         {confirm ? (
           <span className="d-inline-flex gap-2">
@@ -7327,7 +7345,7 @@ function ClearDataCard({ onClear }: { onClear: () => void }) {
           </span>
         ) : (
           <button type="button" className="btn btn-outline-danger btn-sm" onClick={() => setConfirm(true)}>
-            Clear all data…
+            {isDemo ? "Clear demo data…" : "Clear all data…"}
           </button>
         )}
       </div>
@@ -7335,21 +7353,25 @@ function ClearDataCard({ onClear }: { onClear: () => void }) {
   );
 }
 
-/** Demo books, behind an explicit button only — new accounts start empty. */
-function DemoDataCard({ onLoad }: { onLoad: () => void }) {
+/** Demo books, behind an explicit button only — new accounts start empty.
+    When demo data is already loaded, the button reads "Replace demo
+    data" instead of "Load demo data"; the label comes from the books
+    themselves, so it stays right when you re-enter Setup. */
+function DemoDataCard({ onLoad, isDemo }: { onLoad: () => void; isDemo: boolean }) {
   const [confirm, setConfirm] = useState(false);
   return (
     <div className="card mt-3">
       <div className="card-body">
         <h3 className="h6">Demo data</h3>
         <p className="text-muted small">
-          Curious how the app looks with books in it? Load a sample company (Demo Consulting Ltd.) or a sample personal
-          profile. Every name, company and figure in the demo is fictional sample data. This replaces the current books for this profile — anything you haven&apos;t saved elsewhere is lost.
+          {isDemo
+            ? "Demo data is loaded right now. Loading again replaces the current books with a fresh copy of the demo (Demo Consulting Ltd. for a company profile, or a sample personal profile). Every name, company and figure in the demo is fictional sample data."
+            : "Curious how the app looks with books in it? Load a sample company (Demo Consulting Ltd.) or a sample personal profile. Every name, company and figure in the demo is fictional sample data. This replaces the current books for this profile — anything you haven't saved elsewhere is lost."}
         </p>
         {confirm ? (
           <span className="d-inline-flex gap-2">
             <button type="button" className="btn btn-warning btn-sm" onClick={() => { onLoad(); setConfirm(false); }}>
-              Yes, replace my books with demo data
+              {isDemo ? "Yes, replace the demo data" : "Yes, replace my books with demo data"}
             </button>
             <button type="button" className="btn btn-outline-secondary btn-sm" onClick={() => setConfirm(false)}>
               Cancel
@@ -7357,7 +7379,7 @@ function DemoDataCard({ onLoad }: { onLoad: () => void }) {
           </span>
         ) : (
           <button type="button" className="btn btn-outline-secondary btn-sm" onClick={() => setConfirm(true)}>
-            Load demo data
+            {isDemo ? "Replace demo data" : "Load demo data"}
           </button>
         )}
       </div>

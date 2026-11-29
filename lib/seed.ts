@@ -108,6 +108,7 @@ const companyDetails: ProfileDetails = {
   fiscalYearEnd: "December 31",
   payrollAccount: "RP0001",
   currency: "CAD",
+  isDemo: true,
 };
 
 const accounts: Account[] = [
@@ -397,6 +398,7 @@ export function seedPersonal(): AppData {
     fiscalYearEnd: "December 31",
     payrollAccount: "",
     currency: "CAD",
+    isDemo: true,
   };
   const ledger: LedgerEntry[] = [];
   const post = (date: string, description: string, account: string, debit: number, credit: number, ref: string) => {

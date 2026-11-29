@@ -144,6 +144,11 @@ export interface ProfileDetails {
   directors?: string;
   /** True once the setup wizard has been finished. */
   onboardingDone?: boolean;
+  /** True when the current books are the demo seed loaded from Setup.
+      Set by the seed functions, cleared by emptyData() (Clear all data).
+      Older profiles simply lack it — Setup labels fall back to the
+      empty-books wording. */
+  isDemo?: boolean;
   /** True once the user has seen the wizard and chosen "Skip setup for now". */
   onboardingStarted?: boolean;
   /** Step index the wizard should resume at. */
