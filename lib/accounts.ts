@@ -102,6 +102,50 @@ export function balanceByName(accounts: Account[], ledger: LedgerEntry[], name: 
   return accountBalance(accounts, ledger, acct.code);
 }
 
+/** "code name" label for an account found by code ("" when unknown). */
+export function accountLabelFromCode(accounts: Account[], code: string): string {
+  const a = accounts.find((x) => x.code === code);
+  return a ? accountLabel(a) : "";
+}
+
+/**
+ * Net activity on one chart account inside a date range (inclusive),
+ * signed in the account's natural direction: positive means more
+ * revenue for Income, more spending for Expense, more cash for Assets,
+ * more owed for Liabilities/Equity. Used by budgets (actuals) and
+ * the custom report builder.
+ */
+export function periodActivity(
+  accounts: Account[],
+  ledger: LedgerEntry[],
+  code: string,
+  start: string,
+  end: string
+): number {
+  const acct = accounts.find((a) => a.code === code);
+  const net = ledger
+    .filter((l) => l.account.startsWith(code) && l.date >= start && l.date <= end)
+    .reduce((s, l) => s + l.debit - l.credit, 0);
+  if (!acct) return round2(net);
+  if (acct.type === "Liability" || acct.type === "Equity" || acct.type === "Income") return round2(-net);
+  return round2(net);
+}
+
+/**
+ * Balance of one chart account as of a date (all entries on or before
+ * it), in the account's natural direction. Used by bank reconciliation
+ * (ledger bank balance at the statement's period end).
+ */
+export function accountBalanceAsOf(accounts: Account[], ledger: LedgerEntry[], code: string, end: string): number {
+  const acct = accounts.find((a) => a.code === code);
+  const net = ledger
+    .filter((l) => l.account.startsWith(code) && l.date <= end)
+    .reduce((s, l) => s + l.debit - l.credit, 0);
+  if (!acct) return round2(net);
+  if (acct.type === "Liability" || acct.type === "Equity" || acct.type === "Income") return round2(-net);
+  return round2(net);
+}
+
 /** Cash on hand: every ledger entry on a Bank-range (1000s) account. */
 export function cashBalance(accounts: Account[], ledger: LedgerEntry[]): number {
   return round2(

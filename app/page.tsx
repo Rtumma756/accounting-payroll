@@ -5,7 +5,9 @@ import type {
   Account,
   AppData,
   Attachment,
+  BankStatement,
   Bill,
+  Budget,
   Customer,
   Employee,
   Expense,
@@ -13,9 +15,15 @@ import type {
   InvoiceLine,
   LedgerEntry,
   PayRun,
+  PeriodLock,
   Product,
   ProfileDetails,
   ProfileKey,
+  ReconRecord,
+  RevSchedule,
+  SavedReport,
+  SavedReportType,
+  Scenario,
   Txn,
   Vendor,
 } from "@/lib/types";
@@ -50,6 +58,8 @@ import { emptyData } from "@/lib/seed";
 import { applyDraftDetails, applyOnboardingDraft, defaultDraft, isFreshBooks, localToday, BUSINESS_TYPES, PROVINCES } from "@/lib/onboarding";
 import {
   accountBalance,
+  accountBalanceAsOf,
+  accountLabelFromCode,
   balanceByName as balanceByNameLib,
   bankLabel,
   cashBalance,
@@ -58,6 +68,7 @@ import {
   hstReceivableLabel,
   isBankCode,
   payablesLabel,
+  periodActivity,
   receivablesLabel,
   revenueLabel,
 } from "@/lib/accounts";
@@ -66,7 +77,18 @@ import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
 import { grossFor, seedCompany, seedPersonal, stubFor } from "@/lib/seed";
 
-type Tab = "overview" | "sales" | "expenses" | "books" | "payroll" | "reports" | "setup";
+type Tab =
+  | "overview"
+  | "sales"
+  | "expenses"
+  | "books"
+  | "payroll"
+  | "planning"
+  | "revenue"
+  | "bank-feeds"
+  | "recon"
+  | "reports"
+  | "setup";
 
 type ModalState =
   | { kind: "customer"; id?: string }
@@ -78,12 +100,38 @@ type ModalState =
   | { kind: "bill"; id?: string }
   | { kind: "expense"; id?: string }
   | { kind: "txn" }
+  | { kind: "journal" }
+  | { kind: "rev-schedule" }
   | { kind: "statement-import" }
   | { kind: "import-records" };
 
 type DocState = { kind: "invoice"; id: string } | { kind: "bill"; id: string } | { kind: "stub"; runId: string; employeeId: string };
 
 const KEY = (p: ProfileKey) => `ap-${p}-v1`;
+
+/** Guest books live in sessionStorage, never localStorage: a guest
+    must never see the signed-in account's browser copy (which is
+    synced to `ap-*-v1` on sign-in and stays there after sign-out),
+    and must never see demo data they didn't ask for in this session.
+    A fresh guest entry is always empty; demo data only ever arrives
+    through the explicit "Load demo data" button in Setup. */
+const GUEST_KEY = (p: ProfileKey) => `ap-guest-${p}-v1`;
+
+function loadGuestProfile(p: ProfileKey): AppData {
+  try {
+    const raw = sessionStorage.getItem(GUEST_KEY(p));
+    if (raw) return JSON.parse(raw) as AppData;
+  } catch {
+    /* fall through to empty start */
+  }
+  const d = emptyData(p);
+  try {
+    sessionStorage.setItem(GUEST_KEY(p), JSON.stringify(d));
+  } catch {
+    /* storage unavailable */
+  }
+  return d;
+}
 
 function loadProfile(p: ProfileKey): AppData {
   try {
@@ -122,6 +170,19 @@ function monthLabel(iso: string): string {
 function dateLabel(iso: string): string {
   const d = new Date(iso + "T00:00:00");
   return d.toLocaleDateString("en-CA", { year: "numeric", month: "short", day: "numeric" });
+}
+
+/** [start, end] ISO dates covered by a budget line. */
+function budgetRange(b: { period: "monthly" | "annual"; year: number; month?: number }): [string, string] {
+  if (b.period === "annual") return [`${b.year}-01-01`, `${b.year}-12-31`];
+  const m = b.month ?? 0;
+  const last = new Date(b.year, m + 1, 0).getDate();
+  const mm = String(m + 1).padStart(2, "0");
+  return [`${b.year}-${mm}-01`, `${b.year}-${mm}-${String(last).padStart(2, "0")}`];
+}
+
+function monthName(m: number): string {
+  return ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][m] ?? "";
 }
 
 /* ---------- reusable interactive bits ---------- */
@@ -393,8 +454,12 @@ function AuthCard({ onLocal }: { onLocal: () => void }) {
         </div>
         <hr />
         <button type="button" className="btn btn-outline-secondary w-100" onClick={onLocal}>
-          Continue without an account — records stay in this browser only
+          Continue without an account — your books start empty and stay in this tab only
         </button>
+        <p className="text-muted small mt-2 mb-0">
+          Guest mode never shows anyone else&apos;s books or sample data — every page starts empty until you add
+          your own records. Sign in later to save your books to an account.
+        </p>
       </div>
     </main>
   );
@@ -407,6 +472,18 @@ export default function Home() {
   const [modal, setModal] = useState<ModalState | null>(null);
   const [doc, setDoc] = useState<DocState | null>(null);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
+  /* Planning tab: how many months the cash-flow forecast projects. */
+  const [forecastMonths, setForecastMonths] = useState(6);
+  /* Reconciliation tab: the period being reconciled (YYYY-MM). Empty
+     until the user picks one or the local date is known. */
+  const [reconPeriod, setReconPeriod] = useState("");
+  const [reconStmtId, setReconStmtId] = useState("");
+  const [stmtBalance, setStmtBalance] = useState("");
+  const [unlockReason, setUnlockReason] = useState("");
+  /* Manual bank-rec matching: statement line id → ledger entry id. */
+  const [manualMatchSel, setManualMatchSel] = useState<Record<string, string>>({});
+  /* Bank feeds tab: "copy checklist" feedback. */
+  const [checklistCopied, setChecklistCopied] = useState(false);
   const [toasts, setToasts] = useState<{ id: string; text: string; kind: string }[]>([]);
   const [theme, setTheme] = useState<"light" | "dark" | "auto">("auto");
 
@@ -505,7 +582,10 @@ export default function Home() {
         setData(loadProfile(p));
       }
     } else {
-      setData(loadProfile(p));
+      // Guest (no account): session storage only, so a guest always
+      // starts empty and can never see another account's books or
+      // demo data loaded in an earlier session.
+      setData(loadGuestProfile(p));
     }
   };
 
@@ -663,6 +743,14 @@ export default function Home() {
       if (user && supabase) {
         await clearCloudData(supabase, user.id, profile);
         await saveCloudData(supabase, user.id, profile, fresh);
+      } else {
+        // Guest: wipe this profile's session books so a reload can't
+        // resurrect what was just cleared.
+        try {
+          sessionStorage.setItem(GUEST_KEY(profile), JSON.stringify(fresh));
+        } catch {
+          /* storage unavailable */
+        }
       }
       dataRef.current = fresh;
       setData(fresh);
@@ -754,13 +842,23 @@ export default function Home() {
   const save = (next: AppData) => {
     setData(next);
     dataRef.current = next;
-    try {
-      localStorage.setItem(KEY(profile), JSON.stringify(next));
-    } catch {
-      // Most likely the ~5 MB localStorage quota — attached images are the
-      // usual cause. The in-memory data still shows, but tell the user the
-      // save did not stick so nothing is silently lost on reload.
-      showToast("Couldn't save — browser storage is full. Remove some attached images and try again.", "danger");
+    if (user) {
+      try {
+        localStorage.setItem(KEY(profile), JSON.stringify(next));
+      } catch {
+        // Most likely the ~5 MB localStorage quota — attached images are the
+        // usual cause. The in-memory data still shows, but tell the user the
+        // save did not stick so nothing is silently lost on reload.
+        showToast("Couldn't save — browser storage is full. Remove some attached images and try again.", "danger");
+      }
+    } else {
+      // Guest: session storage only — never the account's localStorage
+      // copy, so guest books can never leak into (or out of) an account.
+      try {
+        sessionStorage.setItem(GUEST_KEY(profile), JSON.stringify(next));
+      } catch {
+        showToast("Couldn't save — browser storage is full. Remove some attached images and try again.", "danger");
+      }
     }
     // Cloud sync is debounced: every edit saves instantly in this browser
     // and syncs to the account ~1 second after the last change.
@@ -807,6 +905,49 @@ export default function Home() {
       payroll tax, and EI payable showed negative). */
   const balanceByName = (name: string): number => balanceByNameLib(data?.accounts ?? [], ledger, name);
 
+  /* ---------- feature data (Planning / Revenue / Bank feeds /
+      Reconciliation / Custom reports) — stored in details, so older
+      copies that predate a feature simply read as empty. ---------- */
+  const budgets: Budget[] = data?.details.budgets ?? [];
+  const scenarios: Scenario[] = data?.details.scenarios ?? [];
+  const revSchedules: RevSchedule[] = data?.details.revSchedules ?? [];
+  const bankStatements: BankStatement[] = data?.details.bankStatements ?? [];
+  const reconRecords: ReconRecord[] = data?.details.reconRecords ?? [];
+  const periodLocks: PeriodLock[] = data?.details.periodLocks ?? [];
+  const savedReports: SavedReport[] = data?.details.savedReports ?? [];
+
+  /** Is a date inside a locked accounting period? (Unlocked periods
+      stay listed as history and don't count.) */
+  const isPeriodLocked = (dateStr: string): boolean =>
+    (data?.details.periodLocks ?? []).some((l) => l.period === dateStr.slice(0, 7) && !l.unlockedAt);
+
+  /**
+   * Period-lock guard for back-dated edits and postings. Returns true
+   * when the date is locked (and tells the user why) — callers must
+   * bail out when it returns true. Payroll calculations are never
+   * touched; only the posting of a pay run dated in a locked period
+   * is gated, the same as any other posting.
+   */
+  const guardLocked = (dateStr: string): boolean => {
+    if (!isPeriodLocked(dateStr)) return false;
+    showToast(
+      `Period ${dateStr.slice(0, 7)} is locked — reconciled periods can't be changed. Unlock it in Reconciliation first.`,
+      "danger"
+    );
+    return true;
+  };
+
+  /** Reconciliation status of one period (YYYY-MM): "reconciled" only
+      when the bank, AR, AP and income/expense tie-out checks for that
+      period are all recorded as reconciled. */
+  const reconStatusForPeriod = (period: string): "reconciled" | "outstanding" | "not-checked" => {
+    const recs = (data?.details.reconRecords ?? []).filter((r) => r.period === period);
+    if (recs.length === 0) return "not-checked";
+    const kinds: ReconRecord["kind"][] = ["bank", "ar", "ap", "tieout"];
+    const ok = kinds.every((k) => recs.some((r) => r.kind === k && r.status === "reconciled"));
+    return ok ? "reconciled" : "outstanding";
+  };
+
   const hstCollected = balanceByName("HST Payable");
   const hstItc = balanceByName("HST Receivable (ITC)");
   const hstOwing = round2(hstCollected - hstItc);
@@ -844,6 +985,29 @@ export default function Home() {
     return [...byMonth.entries()]
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([m, v]) => ({ month: m, inn: round2(v.inn), out: round2(v.out) }));
+  }, [ledger]);
+
+  /* ---------- journal entries (Books tab) ----------
+     Group ledger lines by their JE- reference so each manual journal
+     entry reads as one entry, with a "reversed" flag when a matching
+     JE-…-REV reversal exists. */
+  const journalGroups = useMemo(() => {
+    const map = new Map<string, { ref: string; date: string; description: string; debit: number; credit: number; lines: number; reversed: boolean }>();
+    for (const l of ledger) {
+      if (l.ref.startsWith("JE-") && l.ref.endsWith("-REV")) {
+        const orig = map.get(l.ref.slice(0, -4));
+        if (orig) orig.reversed = true;
+        continue;
+      }
+      if (!l.ref.startsWith("JE-")) continue;
+      const g = map.get(l.ref) ?? { ref: l.ref, date: l.date, description: l.description, debit: 0, credit: 0, lines: 0, reversed: false };
+      g.debit = round2(g.debit + l.debit);
+      g.credit = round2(g.credit + l.credit);
+      g.lines += 1;
+      if (l.date < g.date) g.date = l.date;
+      map.set(l.ref, g);
+    }
+    return [...map.values()].sort((a, b) => b.date.localeCompare(a.date) || b.ref.localeCompare(a.ref));
   }, [ledger]);
 
   /* ---------- ledger helpers ---------- */
@@ -947,12 +1111,155 @@ export default function Home() {
     data.accounts.filter((a) => a.type === "Equity").reduce((s, a) => s + acctBalance(a.code), 0)
   );
 
+  /* ---------- trial balance (Books tab) ----------
+     Each account contributes a debit or a credit balance according to
+     its natural direction; the two columns must agree to the cent. */
+  const trialRows = data.accounts.map((a) => {
+    const bal = acctBalance(a.code);
+    const debitNormal = a.type === "Asset" || a.type === "Expense";
+    const debit = debitNormal ? Math.max(0, bal) : Math.max(0, -bal);
+    const credit = debitNormal ? Math.max(0, -bal) : Math.max(0, bal);
+    return { account: a, debit: round2(debit), credit: round2(credit) };
+  });
+  const trialDebit = round2(trialRows.reduce((s, r) => s + r.debit, 0));
+  const trialCredit = round2(trialRows.reduce((s, r) => s + r.credit, 0));
+
+  /* ---------- financial planning (Planning tab) ----------
+     All figures come from the ledger — never from a sample. */
+  const trailing = (() => {
+    const end = today || "9999-12-31";
+    const start = today ? `${Number(today.slice(0, 4)) - 1}-${today.slice(5, 7)}-01` : "0000-01-01";
+    const revenue = round2(
+      data.accounts.filter((a) => a.type === "Income").reduce((s, a) => s + periodActivity(data.accounts, ledger, a.code, start, end), 0)
+    );
+    const expenses = round2(
+      data.accounts.filter((a) => a.type === "Expense").reduce((s, a) => s + periodActivity(data.accounts, ledger, a.code, start, end), 0)
+    );
+    return { revenue, expenses, net: round2(revenue - expenses), start, end };
+  })();
+
+  /** Cash-flow forecast: average monthly money in/out over the months
+      with bank activity (up to the last 6), projected forward; open
+      invoices land in month 1 as expected receipts, open bills as
+      expected payments. */
+  const forecast = (() => {
+    const months = new Map<string, { inn: number; out: number }>();
+    for (const l of ledger) {
+      if (!isBankCode(l.account.split(" ")[0])) continue;
+      const m = l.date.slice(0, 7);
+      const cur = months.get(m) ?? { inn: 0, out: 0 };
+      cur.inn += l.debit;
+      cur.out += l.credit;
+      months.set(m, cur);
+    }
+    const hist = [...months.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-6);
+    const avgIn = hist.length > 0 ? round2(hist.reduce((s, [, v]) => s + v.inn, 0) / hist.length) : 0;
+    const avgOut = hist.length > 0 ? round2(hist.reduce((s, [, v]) => s + v.out, 0) / hist.length) : 0;
+    const rows: { month: string; inn: number; out: number; net: number; cash: number }[] = [];
+    let running = cash;
+    const base = today ? today.slice(0, 7) : "";
+    for (let i = 1; i <= forecastMonths; i++) {
+      const d = base ? new Date(Number(base.slice(0, 4)), Number(base.slice(5, 7)) - 1 + i, 1) : null;
+      const label = d ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}` : `Month ${i}`;
+      const inn = round2(avgIn + (i === 1 ? openInvTotal : 0));
+      const out = round2(avgOut + (i === 1 ? openBillTotal : 0));
+      running = round2(running + inn - out);
+      rows.push({ month: label, inn, out, net: round2(inn - out), cash: running });
+    }
+    return { rows, avgIn, avgOut, monthsWithData: hist.length };
+  })();
+
+  /* ---------- reconciliation (Recon tab) ----------
+     Computed live from the ledger, the subledgers and the imported
+     statements — the tab itself only records the result. */
+  const recPeriod = reconPeriod || today.slice(0, 7);
+  const recStmt = bankStatements.find((s) => s.id === reconStmtId) ?? null;
+  const recPeriodEnd = recPeriod
+    ? (() => {
+        const [y, m] = recPeriod.split("-").map(Number);
+        const last = new Date(y, m, 0).getDate();
+        return `${recPeriod}-${String(last).padStart(2, "0")}`;
+      })()
+    : "";
+  const recBankBalance = recPeriod
+    ? round2(
+        data.accounts
+          .filter((a) => a.type === "Asset" && isBankCode(a.code))
+          .reduce((s, a) => s + accountBalanceAsOf(data.accounts, ledger, a.code, recPeriodEnd), 0)
+      )
+    : 0;
+  const recStmtLines = recStmt?.lines ?? [];
+  const recMatchedStmt = recStmtLines.filter((l) => l.status === "matched");
+  const recUnmatchedStmt = recStmtLines.filter((l) => l.status !== "matched");
+  const recUnmatchedStmtNet = round2(recUnmatchedStmt.reduce((s, l) => s + l.amount, 0));
+  const recLedgerBankInPeriod = recPeriod
+    ? ledger.filter((l) => isBankCode(l.account.split(" ")[0]) && l.date.slice(0, 7) === recPeriod)
+    : [];
+  const recMatchedLedgerIds = new Set(recMatchedStmt.map((l) => l.matchedLedgerId).filter(Boolean));
+  const recUnmatchedLedger = recLedgerBankInPeriod.filter((l) => !recMatchedLedgerIds.has(l.id));
+  const recUnmatchedLedgerNet = round2(recUnmatchedLedger.reduce((s, l) => s + l.debit - l.credit, 0));
+  const recStmtBalance = stmtBalance === "" ? null : parseFloat(stmtBalance);
+  /** Statement = books + unmatched statement lines − unmatched ledger
+      entries (deposits in transit and outstanding cheques). Zero
+      difference = reconciled. */
+  const recDifference =
+    recStmtBalance === null ? null : round2(recStmtBalance - (recBankBalance + recUnmatchedStmtNet - recUnmatchedLedgerNet));
+  const recArSubledger = openInvTotal;
+  const recArGl = balanceByName("Accounts Receivable");
+  const recArDiff = round2(recArSubledger - recArGl);
+  const recApSubledger = openBillTotal;
+  const recApGl = balanceByName("Accounts Payable");
+  const recApDiff = round2(recApSubledger - recApGl);
+  /** Income/expense tie-out: every ledger entry on an Income or
+      Expense account in the period must trace to a source document. */
+  const recTrace = (() => {
+    if (!recPeriod) return { total: 0, traced: 0, untraceable: [] as typeof ledger };
+    const inPeriod = ledger.filter(
+      (l) =>
+        l.date.slice(0, 7) === recPeriod &&
+        data.accounts.some((a) => `${a.code} ${a.name}` === l.account && (a.type === "Income" || a.type === "Expense"))
+    );
+    const classify = (l: (typeof ledger)[number]): string => {
+      if (l.ref === "OPEN") return "Opening balance";
+      if (l.ref.startsWith("INV-")) return "Invoice";
+      if (l.ref.startsWith("BILL-")) return "Bill";
+      if (l.ref.startsWith("PR-")) return "Pay run";
+      if (l.ref.startsWith("JE-")) return "Journal entry";
+      if (l.ref.startsWith("tx-") || data.transactions.some((t) => t.id === l.ref)) return "Transaction";
+      if (l.ref.startsWith("exp-") || data.expenses.some((e) => e.id === l.ref)) return "Expense";
+      return "Untraceable";
+    };
+    const untraceable = inPeriod.filter((l) => classify(l) === "Untraceable");
+    return { total: inPeriod.length, traced: inPeriod.length - untraceable.length, untraceable };
+  })();
+  /** AR/AP aging buckets for open invoices and bills. */
+  const aging = (items: { dueDate: string; total: number }[]) => {
+    const buckets = { current: 0, d30: 0, d60: 0, d90: 0, over90: 0 };
+    const now = today ? new Date(today + "T00:00:00").getTime() : Date.now();
+    for (const it of items) {
+      const due = new Date(it.dueDate + "T00:00:00").getTime();
+      const days = Math.floor((now - due) / 86400000);
+      if (days <= 0) buckets.current = round2(buckets.current + it.total);
+      else if (days <= 30) buckets.d30 = round2(buckets.d30 + it.total);
+      else if (days <= 60) buckets.d60 = round2(buckets.d60 + it.total);
+      else if (days <= 90) buckets.d90 = round2(buckets.d90 + it.total);
+      else buckets.over90 = round2(buckets.over90 + it.total);
+    }
+    return buckets;
+  };
+  const arAging = aging(openInvoices.map((i) => ({ dueDate: i.dueDate, total: i.total })));
+  const apAging = aging(openBills.map((b) => ({ dueDate: b.dueDate, total: b.total })));
+
   const NAV: [Tab, string][] = [
     ["overview", "Overview"],
     ["sales", "Sales"],
     ["expenses", "Expenses"],
     ["books", "Books"],
     ["payroll", "Payroll"],
+    ["planning", "Planning"],
+    ["revenue", "Revenue"],
+    ["bank-feeds", "Bank feeds"],
+    ["recon", "Reconciliation"],
     ["reports", "Reports"],
     ["setup", "Setup"],
   ];
@@ -1045,9 +1352,14 @@ export default function Home() {
                 </>
               )}
               {supabaseConfigured && !user && (
-                <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setAuthState("auth")}>
-                  Sign in
-                </button>
+                <>
+                  <span className="badge text-bg-warning text-dark" title="Guest mode — your books start empty and live only in this tab">
+                    Guest — books start empty
+                  </span>
+                  <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setAuthState("auth")}>
+                    Sign in
+                  </button>
+                </>
               )}
               <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setTab("setup")}>
                 Company &amp; Personal details
@@ -1073,8 +1385,8 @@ export default function Home() {
             {user
               ? `Saved to your account (${user.email}) and synced across devices. `
               : !supabaseConfigured
-                ? "Everything is saved in this browser only (localStorage). Account sign-in is being set up — your records will move to your account when it's ready. "
-                : "Everything is saved in this browser only (localStorage) until you sign in. "}
+                ? "Guest mode — your books start empty and live only in this tab; account sign-in is being set up. "
+                : "Guest mode — your books start empty and live only in this tab; sign in to save them to your account. "}
             {isFreshBooks(data)
               ? "Your books start empty — finish the setup above, or add your first record."
               : "Edit or delete any row, and add your own."}{" "}
@@ -1299,7 +1611,8 @@ export default function Home() {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-outline-success me-1"
-                                onClick={() =>
+                                onClick={() => {
+                                  if (guardLocked(today)) return;
                                   update(
                                     (d2) => {
                                       const x = d2.invoices.find((i) => i.id === inv.id);
@@ -1311,8 +1624,8 @@ export default function Home() {
                                       ]);
                                     },
                                     `Invoice ${inv.number} marked paid — ${fmt(inv.total)} received.`
-                                  )
-                                }
+                                  );
+                                }}
                               >
                                 Mark paid
                               </button>
@@ -1320,7 +1633,8 @@ export default function Home() {
                             <button
                               type="button"
                               className="btn btn-sm btn-outline-danger"
-                              onClick={() =>
+                              onClick={() => {
+                                if (guardLocked(inv.date) || guardLocked(today)) return;
                                 update(
                                   (d2) => {
                                     reverseRef(d2, inv.number, today, `delete invoice ${inv.number}`);
@@ -1328,8 +1642,8 @@ export default function Home() {
                                   },
                                   `Invoice ${inv.number} deleted — ledger entries reversed.`,
                                   "danger"
-                                )
-                              }
+                                );
+                              }}
                             >
                               Delete
                             </button>
@@ -1493,7 +1807,8 @@ export default function Home() {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-outline-success me-1"
-                                onClick={() =>
+                                onClick={() => {
+                                  if (guardLocked(today)) return;
                                   update(
                                     (d2) => {
                                       const x = d2.bills.find((i) => i.id === b.id);
@@ -1505,8 +1820,8 @@ export default function Home() {
                                       ]);
                                     },
                                     `Bill ${b.number} paid — ${fmt(b.total)}.`
-                                  )
-                                }
+                                  );
+                                }}
                               >
                                 Pay
                               </button>
@@ -1514,7 +1829,8 @@ export default function Home() {
                             <button
                               type="button"
                               className="btn btn-sm btn-outline-danger"
-                              onClick={() =>
+                              onClick={() => {
+                                if (guardLocked(b.date) || guardLocked(today)) return;
                                 update(
                                   (d2) => {
                                     reverseRef(d2, b.number, today, `delete bill ${b.number}`);
@@ -1522,8 +1838,8 @@ export default function Home() {
                                   },
                                   `Bill ${b.number} deleted — ledger entries reversed.`,
                                   "danger"
-                                )
-                              }
+                                );
+                              }}
                             >
                               Delete
                             </button>
@@ -1605,12 +1921,13 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-outline-danger"
-                            onClick={() =>
+                            onClick={() => {
+                              if (guardLocked(e.date) || guardLocked(today)) return;
                               update((d2) => {
                                 reverseRef(d2, e.id, today, `delete expense ${e.description}`);
                                 d2.expenses = d2.expenses.filter((x) => x.id !== e.id);
-                              })
-                            }
+                              });
+                            }}
                           >
                             Delete
                           </button>
@@ -1636,6 +1953,9 @@ export default function Home() {
                 </button>
                 <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "txn" })}>
                   + Add transaction
+                </button>
+                <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "journal" })}>
+                  + Journal entry
                 </button>
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => setModal({ kind: "account" })}>
                   + Add account
@@ -1718,6 +2038,130 @@ export default function Home() {
               </div>
             </div>
 
+            <h2 className="h5 mt-4 mb-3">Trial balance</h2>
+            <p className="text-muted small">
+              Every account&apos;s balance, split into debit and credit. The two totals must agree — if they
+              don&apos;t, something posted out of balance.
+            </p>
+            <div className="card mb-4">
+              <div className="table-responsive">
+                <table className="table table-hover mb-0">
+                  <thead>
+                    <tr>
+                      <th>Account</th>
+                      <th>Type</th>
+                      <th className="text-end">Debit</th>
+                      <th className="text-end">Credit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {trialRows.map((r) => (
+                      <tr key={r.account.id}>
+                        <td>
+                          {r.account.code} {r.account.name}
+                        </td>
+                        <td>{r.account.type}</td>
+                        <td className="text-end">{r.debit > 0 ? fmt(r.debit) : ""}</td>
+                        <td className="text-end">{r.credit > 0 ? fmt(r.credit) : ""}</td>
+                      </tr>
+                    ))}
+                    {trialRows.length === 0 && (
+                      <tr>
+                        <td colSpan={4} className="text-muted text-center py-3">
+                          Your books are empty — add accounts to see a trial balance.
+                        </td>
+                      </tr>
+                    )}
+                    <tr className="fw-bold border-top">
+                      <td colSpan={2}>Totals</td>
+                      <td className="text-end">{fmt(trialDebit)}</td>
+                      <td className="text-end">{fmt(trialCredit)}</td>
+                    </tr>
+                    <tr>
+                      <td colSpan={2}>Difference (should be $0.00)</td>
+                      <td colSpan={2} className={`text-end fw-bold ${round2(trialDebit - trialCredit) === 0 ? "text-success" : "text-danger"}`}>
+                        {fmt(round2(trialDebit - trialCredit))}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <h2 className="h5 mt-4 mb-3">Journal entries</h2>
+            <p className="text-muted small">
+              Full double-entry journals you posted by hand. Every journal must balance — debits equal credits —
+              before it saves. Reversing a journal posts the mirror image, so the original stays on the record.
+            </p>
+            <div className="card mb-4">
+              <div className="table-responsive">
+                <table className="table table-hover mb-0">
+                  <thead>
+                    <tr>
+                      <th>Ref</th>
+                      <th>Date</th>
+                      <th>Description</th>
+                      <th className="text-end">Debit</th>
+                      <th className="text-end">Credit</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {journalGroups.map((g) => (
+                      <tr key={g.ref}>
+                        <td>{g.ref}</td>
+                        <td>{dateLabel(g.date)}</td>
+                        <td>
+                          {g.description}
+                          <br />
+                          <small className="text-muted">
+                            {g.lines} lines
+                            {g.reversed ? " · Reversed" : ""}
+                          </small>
+                        </td>
+                        <td className="text-end">{fmt(g.debit)}</td>
+                        <td className="text-end">{fmt(g.credit)}</td>
+                        <td className="text-nowrap">
+                          {!g.reversed && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-outline-secondary"
+                              onClick={() => {
+                                if (guardLocked(g.date) || guardLocked(today)) return;
+                                update((d2) => {
+                                  reverseRef(d2, g.ref, today, `reverse journal ${g.ref}`);
+                                }, `Journal ${g.ref} reversed.`);
+                              }}
+                            >
+                              Reverse
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                    {journalGroups.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="text-muted text-center py-3">
+                          No journal entries yet — use “+ Journal entry” above to post one.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <CategoriesCard
+              revenueCategories={data.details.revenueCategories ?? []}
+              expenseCategories={data.details.expenseCategories ?? []}
+              onChange={(rev, exp) =>
+                update((d2) => {
+                  d2.details.revenueCategories = rev;
+                  d2.details.expenseCategories = exp;
+                }, "Categories updated.")
+              }
+            />
+
             {data.transactions.length > 0 && (
               <>
                 <h2 className="h5 mt-4 mb-3">Quick transactions</h2>
@@ -1736,12 +2180,13 @@ export default function Home() {
                         <button
                           type="button"
                           className="btn btn-sm btn-outline-danger"
-                          onClick={() =>
+                          onClick={() => {
+                            if (guardLocked(t.date) || guardLocked(today)) return;
                             update((d2) => {
                               reverseRef(d2, t.id, today, `delete transaction ${t.description}`);
                               d2.transactions = d2.transactions.filter((x) => x.id !== t.id);
-                            })
-                          }
+                            });
+                          }}
                         >
                           Delete
                         </button>
@@ -1884,7 +2329,11 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-success"
-                            onClick={() =>
+                            onClick={() => {
+                              // Period lock gates only the posting of a
+                              // pay run dated in a locked period — the
+                              // payroll calculation itself is untouched.
+                              if (run.status === "Approved" && guardLocked(run.date)) return;
                               update((d2) => {
                                 const r = d2.payRuns.find((x) => x.id === run.id);
                                 if (!r) return;
@@ -1942,8 +2391,8 @@ export default function Home() {
                                     payLines.map((l) => ({ date: postDate, description: l.description, account: l.account, debit: l.debit, credit: l.credit, ref: `PR-${r.id}` }))
                                   );
                                 }
-                              })
-                            }
+                              });
+                            }}
                           >
                             {run.status === "Approved" ? "Mark paid — post to ledger" : `Move to ${nextStatus[run.status]}`}
                           </button>
@@ -2003,14 +2452,1218 @@ export default function Home() {
           </section>
         )}
 
+        {tab === "planning" && (
+          <section>
+            <h2 className="h5 mb-1">Financial planning</h2>
+            <p className="text-muted small mb-4">
+              Budgets, a cash-flow forecast and what-if scenarios — all fed by the same ledger your reports use, so
+              the plan and the books can never drift apart. Nothing here is a sample: with empty books the forecast
+              is empty too.
+            </p>
+
+            <div className="row g-3">
+              <div className="col-md-6">
+                <div className="card h-100">
+                  <div className="card-body">
+                    <h3 className="h6">Budgets</h3>
+                    <p className="text-muted small">Set a monthly or annual budget per income or expense account, then watch the actuals land against it.</p>
+                    <BudgetForm
+                      accounts={data.accounts.filter((a) => a.type === "Income" || a.type === "Expense")}
+                      today={today}
+                      onSave={(b) =>
+                        update((d2) => {
+                          const list = d2.details.budgets ?? [];
+                          const i = list.findIndex(
+                            (x) => x.accountCode === b.accountCode && x.period === b.period && x.year === b.year && (x.month ?? -1) === (b.month ?? -1)
+                          );
+                          if (i >= 0) list[i] = { ...list[i], amount: b.amount };
+                          else list.push({ ...b, id: uid("bud") });
+                          d2.details.budgets = list;
+                        }, "Budget saved.")
+                      }
+                    />
+                    <div className="table-responsive mt-3">
+                      <table className="table table-sm mb-0">
+                        <thead>
+                          <tr>
+                            <th>Account</th>
+                            <th>Period</th>
+                            <th className="text-end">Budget</th>
+                            <th className="text-end">Actual</th>
+                            <th className="text-end">Variance</th>
+                            <th></th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {budgets.map((b) => {
+                            const [s, e] = budgetRange(b);
+                            const acct = data.accounts.find((a) => a.code === b.accountCode);
+                            const actual = periodActivity(data.accounts, ledger, b.accountCode, s, e);
+                            const variance = round2(actual - b.amount);
+                            const favourable = acct?.type === "Income" ? variance >= 0 : variance <= 0;
+                            return (
+                              <tr key={b.id}>
+                                <td>
+                                  {acct ? `${acct.code} ${acct.name}` : b.accountCode}
+                                </td>
+                                <td>
+                                  {b.period === "annual" ? `${b.year} (annual)` : `${monthName(b.month ?? 0)} ${b.year}`}
+                                </td>
+                                <td className="text-end">{fmt(b.amount)}</td>
+                                <td className="text-end">{fmt(actual)}</td>
+                                <td className={`text-end fw-bold ${variance === 0 ? "" : favourable ? "text-success" : "text-danger"}`}>
+                                  {variance > 0 ? "+" : ""}
+                                  {fmt(variance)}
+                                  <br />
+                                  <small className="text-muted">
+                                    {b.amount !== 0 ? `${Math.round((variance / b.amount) * 100)}%` : "—"}
+                                  </small>
+                                </td>
+                                <td>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-outline-danger"
+                                    onClick={() =>
+                                      update((d2) => {
+                                        d2.details.budgets = (d2.details.budgets ?? []).filter((x) => x.id !== b.id);
+                                      })
+                                    }
+                                  >
+                                    Delete
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                          {budgets.length === 0 && (
+                            <tr>
+                              <td colSpan={6} className="text-muted text-center py-3">
+                                No budgets yet — your books are empty until you add your first budget above.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="col-md-6">
+                <div className="card h-100">
+                  <div className="card-body">
+                    <h3 className="h6">Cash-flow forecast</h3>
+                    <p className="text-muted small">
+                      Average monthly money in {fmt(forecast.avgIn)} and out {fmt(forecast.avgOut)} over the last{" "}
+                      {forecast.monthsWithData} month{forecast.monthsWithData === 1 ? "" : "s"} with bank activity
+                      {forecast.monthsWithData === 0 ? " (none yet — add transactions or import a statement)" : ""}.
+                      Open invoices ({fmt(openInvTotal)}) and open bills ({fmt(openBillTotal)}) land in month 1.
+                    </p>
+                    <div className="d-flex gap-2 align-items-center mb-2">
+                      <label className="form-label mb-0 small" htmlFor="forecast-months">Project</label>
+                      <select
+                        id="forecast-months"
+                        className="form-select form-select-sm"
+                        style={{ maxWidth: 110 }}
+                        value={forecastMonths}
+                        onChange={(e) => setForecastMonths(Number(e.target.value))}
+                      >
+                        <option value={3}>3 months</option>
+                        <option value={6}>6 months</option>
+                        <option value={12}>12 months</option>
+                      </select>
+                    </div>
+                    <div className="table-responsive">
+                      <table className="table table-sm mb-0">
+                        <thead>
+                          <tr>
+                            <th>Month</th>
+                            <th className="text-end">Money in</th>
+                            <th className="text-end">Money out</th>
+                            <th className="text-end">Net</th>
+                            <th className="text-end">Projected cash</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {forecast.rows.map((r) => (
+                            <tr key={r.month} className={r.cash < 0 ? "table-danger" : ""}>
+                              <td>{r.month}</td>
+                              <td className="text-end">{fmt(r.inn)}</td>
+                              <td className="text-end">{fmt(r.out)}</td>
+                              <td className={`text-end ${r.net >= 0 ? "text-success" : "text-danger"}`}>{fmt(r.net)}</td>
+                              <td className="text-end fw-bold">{fmt(r.cash)}</td>
+                            </tr>
+                          ))}
+                          {forecast.rows.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="text-muted text-center py-3">
+                                No forecast yet.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                    {forecast.rows.some((r) => r.cash < 0) && (
+                      <p className="text-danger small mt-2 mb-0">
+                        The forecast dips below zero — projected cash runs out. That&apos;s a planning flag, not a
+                        prediction: averages don&apos;t know about one-off receipts or payments coming up.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="card mt-3">
+              <div className="card-body">
+                <h3 className="h6">What-if scenarios</h3>
+                <p className="text-muted small">
+                  Trailing 12 months from the ledger: revenue {fmt(trailing.revenue)}, expenses {fmt(trailing.expenses)},
+                  net {fmt(trailing.net)}. Shift either side and see the projected net income.
+                </p>
+                <ScenarioForm
+                  onSave={(s) =>
+                    update((d2) => {
+                      const list = d2.details.scenarios ?? [];
+                      list.push({ ...s, id: uid("scn") });
+                      d2.details.scenarios = list;
+                    }, "Scenario saved.")
+                  }
+                />
+                <div className="table-responsive mt-3">
+                  <table className="table table-sm mb-0">
+                    <thead>
+                      <tr>
+                        <th>Scenario</th>
+                        <th>Revenue shift</th>
+                        <th>Expense shift</th>
+                        <th className="text-end">Projected revenue</th>
+                        <th className="text-end">Projected expenses</th>
+                        <th className="text-end">Projected net</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {scenarios.map((s) => {
+                        const pRev = round2(trailing.revenue * (1 + s.revenueChangePct / 100));
+                        const pExp = round2(trailing.expenses * (1 + s.expenseChangePct / 100));
+                        const pNet = round2(pRev - pExp);
+                        return (
+                          <tr key={s.id}>
+                            <td>{s.name}</td>
+                            <td>{s.revenueChangePct > 0 ? "+" : ""}{s.revenueChangePct}%</td>
+                            <td>{s.expenseChangePct > 0 ? "+" : ""}{s.expenseChangePct}%</td>
+                            <td className="text-end">{fmt(pRev)}</td>
+                            <td className="text-end">{fmt(pExp)}</td>
+                            <td className={`text-end fw-bold ${pNet >= trailing.net ? "text-success" : "text-danger"}`}>{fmt(pNet)}</td>
+                            <td>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-outline-danger"
+                                onClick={() =>
+                                  update((d2) => {
+                                    d2.details.scenarios = (d2.details.scenarios ?? []).filter((x) => x.id !== s.id);
+                                  })
+                                }
+                              >
+                                Delete
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {scenarios.length === 0 && (
+                        <tr>
+                          <td colSpan={7} className="text-muted text-center py-3">
+                            No scenarios yet — try “revenue +10%, expenses −5%” above to see the shape of it.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {tab === "revenue" && (
+          <section>
+            <div className="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+              <div>
+                <h2 className="h5 mb-0">Revenue recognition</h2>
+                <p className="text-muted small mb-0">
+                  Some revenue is earned over time, not all at once — a 12-month support contract, a project paid
+                  up front. Recognised the IFRS 15 / ASC 606 way: the invoice first lands in Deferred Revenue
+                  (a liability — money you owe in work, not yet earned), then each slice moves to revenue as it is
+                  earned. Every recognition posts a real journal entry.
+                </p>
+              </div>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => setModal({ kind: "rev-schedule" })} disabled={data.invoices.length === 0}>
+                + New recognition schedule
+              </button>
+            </div>
+
+            <div className="row g-3 mb-3">
+              <div className="col-md-4">
+                <div className="card kpi-card h-100">
+                  <div className="card-body">
+                    <div className="text-muted small">Deferred revenue (unearned)</div>
+                    <div className="h4 mb-0">{fmt(balanceByName("Deferred Revenue"))}</div>
+                    <div className="text-muted small">Liability — work still owed to customers</div>
+                  </div>
+                </div>
+              </div>
+              <div className="col-md-4">
+                <div className="card kpi-card h-100">
+                  <div className="card-body">
+                    <div className="text-muted small">Earned from schedules</div>
+                    <div className="h4 mb-0">
+                      {fmt(
+                        revSchedules.reduce(
+                          (s, sc) =>
+                            s +
+                            sc.entries.filter((e) => e.status === "recognized").reduce((a, e) => a + e.amount, 0) +
+                            sc.milestones.filter((m) => m.status === "recognized").reduce((a, m) => a + m.amount, 0),
+                          0
+                        )
+                      )}
+                    </div>
+                    <div className="text-muted small">Recognised so far across all schedules</div>
+                  </div>
+                </div>
+              </div>
+              <div className="col-md-4">
+                <div className="card kpi-card h-100">
+                  <div className="card-body">
+                    <div className="text-muted small">Active schedules</div>
+                    <div className="h4 mb-0">{revSchedules.filter((s) => s.status === "active").length}</div>
+                    <div className="text-muted small">{revSchedules.filter((s) => s.status === "cancelled").length} cancelled</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {revSchedules.length === 0 && (
+              <div className="alert alert-info">
+                No recognition schedules yet — your books are empty here until you add one. Pick an invoice and
+                spread its revenue over the contract term, or recognise it at milestones.
+              </div>
+            )}
+            {revSchedules.map((s) => {
+              const earned =
+                s.entries.filter((e) => e.status === "recognized").reduce((a, e) => a + e.amount, 0) +
+                s.milestones.filter((m) => m.status === "recognized").reduce((a, m) => a + m.amount, 0);
+              const unearned = round2(s.total - earned);
+              const pct = s.total > 0 ? Math.round((earned / s.total) * 100) : 0;
+              return (
+                <div className="card mb-3" key={s.id}>
+                  <div className="card-body">
+                    <div className="d-flex justify-content-between align-items-start flex-wrap gap-2">
+                      <div>
+                        <strong>
+                          {s.invoiceNumber} — {s.description}
+                        </strong>{" "}
+                        <span className={`badge ${s.status === "active" ? "bg-success" : "bg-secondary"}`}>{s.status}</span>
+                        <div className="text-muted small">
+                          {s.customerName} · {s.method === "monthly" ? `${s.months} monthly slices` : "milestone-based"} ·{" "}
+                          {dateLabel(s.startDate)} → {dateLabel(s.endDate)} · Total {fmt(s.total)}
+                        </div>
+                      </div>
+                      <div className="text-end">
+                        <div>
+                          Earned <strong>{fmt(earned)}</strong> · Unearned <strong>{fmt(unearned)}</strong>
+                        </div>
+                        <div className="progress progress-thin mt-1" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Revenue recognised">
+                          <div className="progress-bar bg-success" style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    </div>
+                    <div className="table-responsive mt-3">
+                      <table className="table table-sm mb-0">
+                        <thead>
+                          <tr>
+                            <th>{s.method === "monthly" ? "Slice" : "Milestone"}</th>
+                            <th>Date</th>
+                            <th className="text-end">Amount</th>
+                            <th>Status</th>
+                            <th></th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {s.method === "monthly"
+                            ? s.entries.map((e, i) => (
+                                <tr key={e.id}>
+                                  <td>Month {i + 1}</td>
+                                  <td>{dateLabel(e.date)}</td>
+                                  <td className="text-end">{fmt(e.amount)}</td>
+                                  <td>
+                                    <span className={`badge ${e.status === "recognized" ? "bg-success" : "bg-warning text-dark"}`}>
+                                      {e.status === "recognized" ? "Recognised" : "Scheduled"}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    {s.status === "active" && e.status !== "recognized" && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-outline-success"
+                                        onClick={() => {
+                                          if (guardLocked(e.date)) return;
+                                          update((d2) => {
+                                            const sc = (d2.details.revSchedules ?? []).find((x) => x.id === s.id);
+                                            if (!sc) return;
+                                            const en = sc.entries.find((x) => x.id === e.id);
+                                            if (!en || en.status === "recognized") return;
+                                            const ref = `REV-${s.id.slice(4, 10).toUpperCase()}-${en.id.slice(-4).toUpperCase()}`;
+                                            postEntries(d2, [
+                                              { date: en.date, description: `Revenue recognised — ${sc.description}`, account: sc.deferredAccount, debit: en.amount, credit: 0, ref },
+                                              { date: en.date, description: `Revenue recognised — ${sc.description}`, account: sc.revenueAccount, debit: 0, credit: en.amount, ref },
+                                            ]);
+                                            en.status = "recognized";
+                                            en.ledgerRef = ref;
+                                          }, `Recognised ${fmt(e.amount)} — Dr Deferred Revenue / Cr Revenue.`);
+                                        }}
+                                      >
+                                        Recognise
+                                      </button>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))
+                            : s.milestones.map((m) => (
+                                <tr key={m.id}>
+                                  <td>{m.label}</td>
+                                  <td>{dateLabel(m.date)}</td>
+                                  <td className="text-end">{fmt(m.amount)}</td>
+                                  <td>
+                                    <span className={`badge ${m.status === "recognized" ? "bg-success" : "bg-warning text-dark"}`}>
+                                      {m.status === "recognized" ? "Recognised" : "Pending"}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    {s.status === "active" && m.status !== "recognized" && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-outline-success"
+                                        onClick={() => {
+                                          if (guardLocked(m.date)) return;
+                                          update((d2) => {
+                                            const sc = (d2.details.revSchedules ?? []).find((x) => x.id === s.id);
+                                            if (!sc) return;
+                                            const ms = sc.milestones.find((x) => x.id === m.id);
+                                            if (!ms || ms.status === "recognized") return;
+                                            const ref = `REV-${s.id.slice(4, 10).toUpperCase()}-${ms.id.slice(-4).toUpperCase()}`;
+                                            postEntries(d2, [
+                                              { date: ms.date, description: `Revenue recognised — ${sc.description} (${ms.label})`, account: sc.deferredAccount, debit: ms.amount, credit: 0, ref },
+                                              { date: ms.date, description: `Revenue recognised — ${sc.description} (${ms.label})`, account: sc.revenueAccount, debit: 0, credit: ms.amount, ref },
+                                            ]);
+                                            ms.status = "recognized";
+                                            ms.ledgerRef = ref;
+                                          }, `Recognised ${fmt(m.amount)} — Dr Deferred Revenue / Cr Revenue.`);
+                                        }}
+                                      >
+                                        Recognise
+                                      </button>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {s.status === "active" && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline-danger mt-3"
+                        onClick={() => {
+                          if (guardLocked(today)) return;
+                          update((d2) => {
+                            const sc = (d2.details.revSchedules ?? []).find((x) => x.id === s.id);
+                            if (!sc || sc.status !== "active") return;
+                            const earnedSoFar =
+                              sc.entries.filter((e) => e.status === "recognized").reduce((a, e) => a + e.amount, 0) +
+                              sc.milestones.filter((m) => m.status === "recognized").reduce((a, m) => a + m.amount, 0);
+                            const left = round2(sc.total - earnedSoFar);
+                            if (left > 0) {
+                              postEntries(d2, [
+                                { date: today, description: `Schedule cancelled — ${sc.description} (unearned returned to revenue)`, account: sc.deferredAccount, debit: left, credit: 0, ref: `REV-${s.id.slice(4, 10).toUpperCase()}-CXL` },
+                                { date: today, description: `Schedule cancelled — ${sc.description} (unearned returned to revenue)`, account: sc.revenueAccount, debit: 0, credit: left, ref: `REV-${s.id.slice(4, 10).toUpperCase()}-CXL` },
+                              ]);
+                            }
+                            sc.status = "cancelled";
+                          }, "Schedule cancelled — unearned balance returned to revenue.");
+                        }}
+                      >
+                        Cancel schedule
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        )}
+
+        {tab === "bank-feeds" && (
+          <section>
+            <h2 className="h5 mb-1">Bank feeds</h2>
+            <p className="text-muted small mb-4">
+              A direct bank feed pulls your transactions in automatically. This app does not have one yet — here is
+              the honest state of it, what turning one on takes, and the import that works today.
+            </p>
+
+            <div className="row g-3">
+              <div className="col-md-6">
+                <div className="card h-100">
+                  <div className="card-body">
+                    <h3 className="h6">
+                      Direct feed status: <span className="badge text-bg-warning text-dark">Not connected</span>
+                    </h3>
+                    <p className="mb-2">
+                      No bank is connected, and no bank login has ever been asked for or stored. Banks don&apos;t
+                      let apps log in as you — a direct feed runs through a third-party aggregator:
+                    </p>
+                    <ul className="mb-2">
+                      <li>
+                        <strong>Plaid</strong> — works with US and Canadian banks.
+                      </li>
+                      <li>
+                        <strong>Flinks</strong> — built for Canadian banks.
+                      </li>
+                    </ul>
+                    <p className="mb-2">Turning a direct feed on needs the owner to:</p>
+                    <ol className="mb-2">
+                      <li>Create an account with Plaid or Flinks (their sandbox is free for testing; production is usually paid, per connected account).</li>
+                      <li>Copy the aggregator&apos;s API keys into this app&apos;s hosting settings (Vercel environment variables) — never into the app itself, and never a bank password.</li>
+                      <li>Connect each bank once through the aggregator&apos;s secure window, which the bank itself shows.</li>
+                    </ol>
+                    <p className="text-muted small mb-3">
+                      The app itself will never ask for your bank username or password, and it will never store one.
+                      If any screen ever asks for it, don&apos;t enter it.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn btn-outline-primary btn-sm"
+                      onClick={async () => {
+                        const checklist = [
+                          "Bank feed setup — Accounting & Payroll",
+                          "1. Create a Plaid (US + Canada) or Flinks (Canadian banks) account.",
+                          "2. Copy the aggregator API keys into the Vercel environment variables.",
+                          "3. Connect each bank once through the aggregator's secure window.",
+                          "The app never asks for or stores bank logins.",
+                        ].join("\n");
+                        try {
+                          await navigator.clipboard.writeText(checklist);
+                          setChecklistCopied(true);
+                          window.setTimeout(() => setChecklistCopied(false), 3000);
+                        } catch {
+                          showToast("Could not copy — your browser blocked clipboard access.", "danger");
+                        }
+                      }}
+                    >
+                      {checklistCopied ? "Checklist copied ✓" : "Copy setup checklist"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div className="col-md-6">
+                <div className="card h-100 border-success">
+                  <div className="card-body">
+                    <h3 className="h6">What works today — import a statement</h3>
+                    <p className="mb-2">
+                      Until a direct feed is set up, the working path is the bank-statement import: a photo of the
+                      statement (read by OCR in your browser) or a .csv export from your bank. You review every
+                      line before anything is saved, and every imported line is kept for reconciliation.
+                    </p>
+                    <p className="text-muted small mb-3">
+                      {bankStatements.length === 0
+                        ? "No statements imported yet."
+                        : `${bankStatements.length} statement${bankStatements.length === 1 ? "" : "s"} imported — see Reconciliation to match them against the ledger.`}
+                    </p>
+                    <span className="d-flex gap-2 flex-wrap">
+                      <button type="button" className="btn btn-success btn-sm" onClick={() => setModal({ kind: "statement-import" })}>
+                        Import bank statement
+                      </button>
+                      <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setTab("recon")}>
+                        Go to Reconciliation
+                      </button>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {tab === "recon" && (
+          <section>
+            <div className="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+              <div>
+                <h2 className="h5 mb-0">Reconciliation</h2>
+                <p className="text-muted small mb-0">
+                  One workflow that ties every transaction together: the bank statement against the ledger, the
+                  customer and vendor subledgers against their control accounts, and every income and expense entry
+                  against its source document. Reports are only as good as this page.
+                </p>
+              </div>
+              <span className="d-flex gap-2 align-items-center">
+                <label className="form-label mb-0 small" htmlFor="recon-period">Period</label>
+                <input
+                  id="recon-period"
+                  type="month"
+                  className="form-control form-control-sm"
+                  style={{ maxWidth: 170 }}
+                  value={recPeriod}
+                  onChange={(e) => {
+                    setReconPeriod(e.target.value);
+                    setReconStmtId("");
+                    setStmtBalance("");
+                  }}
+                />
+              </span>
+            </div>
+
+            {recPeriod === "" ? (
+              <div className="alert alert-info">Pick a period above to reconcile it.</div>
+            ) : (
+              <>
+                <div className="alert alert-light border d-flex justify-content-between align-items-center flex-wrap gap-2">
+                  <span>
+                    Period <strong>{recPeriod}</strong> — reconciliation status:{" "}
+                    <span
+                      className={`badge ${
+                        reconStatusForPeriod(recPeriod) === "reconciled"
+                          ? "bg-success"
+                          : reconStatusForPeriod(recPeriod) === "outstanding"
+                            ? "bg-warning text-dark"
+                            : "bg-secondary"
+                      }`}
+                    >
+                      {reconStatusForPeriod(recPeriod) === "reconciled"
+                        ? "Fully reconciled"
+                        : reconStatusForPeriod(recPeriod) === "outstanding"
+                          ? "Items outstanding"
+                          : "Not checked yet"}
+                    </span>
+                  </span>
+                  <span className="text-muted small">
+                    {isPeriodLocked(recPeriod) ? "🔒 This period is locked against back-dated edits." : "Not locked."}
+                  </span>
+                </div>
+
+                <div className="card mb-3">
+                  <div className="card-body">
+                    <h3 className="h6">Bank reconciliation</h3>
+                    {bankStatements.length === 0 ? (
+                      <p className="text-muted small mb-0">
+                        No bank statements imported yet — import one from Bank feeds or Books, then match it here.
+                        Until then there is nothing to reconcile against.
+                      </p>
+                    ) : (
+                      <>
+                        <div className="row g-2 mb-3">
+                          <div className="col-md-5">
+                            <label className="form-label small" htmlFor="recon-stmt">Statement</label>
+                            <select
+                              id="recon-stmt"
+                              className="form-select form-select-sm"
+                              value={reconStmtId}
+                              onChange={(e) => setReconStmtId(e.target.value)}
+                            >
+                              <option value="">Choose a statement…</option>
+                              {bankStatements.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.name} — {s.lines.length} lines, imported {s.importedAt || "—"}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="col-md-4">
+                            <label className="form-label small" htmlFor="recon-stmt-bal">Statement ending balance (CAD)</label>
+                            <input
+                              id="recon-stmt-bal"
+                              type="number"
+                              step="0.01"
+                              className="form-control form-control-sm"
+                              placeholder="e.g. 80250.00"
+                              value={stmtBalance}
+                              onChange={(e) => setStmtBalance(e.target.value)}
+                            />
+                          </div>
+                          <div className="col-md-3 d-flex align-items-end">
+                            <button
+                              type="button"
+                              className="btn btn-outline-primary btn-sm"
+                              disabled={!recStmt}
+                              onClick={() => {
+                                if (!recStmt) return;
+                                const used = new Set(
+                                  recStmt.lines.filter((l) => l.status === "matched" && l.matchedLedgerId).map((l) => l.matchedLedgerId as string)
+                                );
+                                const candidates = ledger.filter(
+                                  (l) => isBankCode(l.account.split(" ")[0]) && l.date.slice(0, 7) === recPeriod
+                                );
+                                const matches = new Map<string, string>();
+                                for (const line of recStmt.lines) {
+                                  if (line.status === "matched") continue;
+                                  const hit = candidates.find(
+                                    (l) =>
+                                      !used.has(l.id) &&
+                                      round2(l.debit - l.credit) === round2(line.amount) &&
+                                      Math.abs(new Date(l.date + "T00:00:00").getTime() - new Date(line.date + "T00:00:00").getTime()) <=
+                                        3 * 86400000
+                                  );
+                                  if (hit) {
+                                    matches.set(line.id, hit.id);
+                                    used.add(hit.id);
+                                  }
+                                }
+                                if (matches.size === 0) {
+                                  showToast("Auto-match found nothing — amounts or dates don't line up. Match the rest by hand below.", "info");
+                                  return;
+                                }
+                                update((d2) => {
+                                  const st = (d2.details.bankStatements ?? []).find((s) => s.id === recStmt.id);
+                                  if (!st) return;
+                                  for (const line of st.lines) {
+                                    const m = matches.get(line.id);
+                                    if (m) {
+                                      line.status = "matched";
+                                      line.matchedLedgerId = m;
+                                    }
+                                  }
+                                }, `Auto-matched ${matches.size} statement line${matches.size === 1 ? "" : "s"} to ledger entries.`);
+                              }}
+                            >
+                              Auto-match
+                            </button>
+                          </div>
+                        </div>
+
+                        {recStmt && (
+                          <>
+                            <div className="table-responsive" style={{ maxHeight: 320, overflowY: "auto" }}>
+                              <table className="table table-sm mb-0">
+                                <thead>
+                                  <tr>
+                                    <th>Date</th>
+                                    <th>Description</th>
+                                    <th className="text-end">Amount</th>
+                                    <th>Status</th>
+                                    <th>Match to ledger</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {recStmtLines.map((line) => {
+                                    const matchedEntry = line.matchedLedgerId
+                                      ? ledger.find((l) => l.id === line.matchedLedgerId)
+                                      : undefined;
+                                    return (
+                                      <tr key={line.id} className={line.status === "matched" ? "" : "table-warning"}>
+                                        <td>{dateLabel(line.date)}</td>
+                                        <td>{line.description}</td>
+                                        <td className={`text-end ${line.amount >= 0 ? "text-success" : "text-danger"}`}>{fmt(line.amount)}</td>
+                                        <td>
+                                          <span className={`badge ${line.status === "matched" ? "bg-success" : "bg-warning text-dark"}`}>
+                                            {line.status === "matched" ? "Matched" : "Unmatched"}
+                                          </span>
+                                          {matchedEntry && (
+                                            <small className="text-muted d-block">
+                                              → {dateLabel(matchedEntry.date)} · {matchedEntry.description}
+                                            </small>
+                                          )}
+                                        </td>
+                                        <td>
+                                          {line.status === "matched" ? (
+                                            <button
+                                              type="button"
+                                              className="btn btn-sm btn-outline-secondary"
+                                              onClick={() =>
+                                                update((d2) => {
+                                                  const st = (d2.details.bankStatements ?? []).find((s) => s.id === recStmt.id);
+                                                  const ln = st?.lines.find((x) => x.id === line.id);
+                                                  if (ln) {
+                                                    ln.status = "unmatched";
+                                                    ln.matchedLedgerId = undefined;
+                                                  }
+                                                }, "Match removed — line is unmatched again.")
+                                              }
+                                            >
+                                              Unmatch
+                                            </button>
+                                          ) : (
+                                            <span className="d-flex gap-1">
+                                              <select
+                                                className="form-select form-select-sm"
+                                                style={{ maxWidth: 220 }}
+                                                value={manualMatchSel[line.id] ?? ""}
+                                                onChange={(e) => setManualMatchSel((m) => ({ ...m, [line.id]: e.target.value }))}
+                                                aria-label="Ledger entry to match"
+                                              >
+                                                <option value="">Pick a ledger entry…</option>
+                                                {recUnmatchedLedger.map((l) => (
+                                                  <option key={l.id} value={l.id}>
+                                                    {dateLabel(l.date)} · {fmt(round2(l.debit - l.credit))} · {l.description}
+                                                  </option>
+                                                ))}
+                                              </select>
+                                              <button
+                                                type="button"
+                                                className="btn btn-sm btn-outline-primary"
+                                                disabled={!manualMatchSel[line.id]}
+                                                onClick={() => {
+                                                  const ledgerId = manualMatchSel[line.id];
+                                                  if (!ledgerId) return;
+                                                  update((d2) => {
+                                                    const st = (d2.details.bankStatements ?? []).find((s) => s.id === recStmt.id);
+                                                    const ln = st?.lines.find((x) => x.id === line.id);
+                                                    if (ln) {
+                                                      ln.status = "matched";
+                                                      ln.matchedLedgerId = ledgerId;
+                                                    }
+                                                  }, "Statement line matched to the ledger.");
+                                                }}
+                                              >
+                                                Match
+                                              </button>
+                                            </span>
+                                          )}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+
+                            <dl className="row mt-3 mb-0">
+                              <dt className="col-7">Statement ending balance</dt>
+                              <dd className="col-5 text-end">{recStmtBalance === null ? "— enter it above" : fmt(recStmtBalance)}</dd>
+                              <dt className="col-7">Ledger bank balance at {recPeriodEnd}</dt>
+                              <dd className="col-5 text-end">{fmt(recBankBalance)}</dd>
+                              <dt className="col-7">Unmatched statement lines ({recUnmatchedStmt.length})</dt>
+                              <dd className="col-5 text-end">{fmt(recUnmatchedStmtNet)}</dd>
+                              <dt className="col-7">Unmatched ledger entries ({recUnmatchedLedger.length})</dt>
+                              <dd className="col-5 text-end">{fmt(recUnmatchedLedgerNet)}</dd>
+                              <dt className="col-7 fw-bold">Difference (should be $0.00)</dt>
+                              <dd className={`col-5 text-end fw-bold ${recDifference === null ? "" : recDifference === 0 ? "text-success" : "text-danger"}`}>
+                                {recDifference === null ? "—" : fmt(recDifference)}
+                              </dd>
+                            </dl>
+                            <div className="d-flex gap-2 mt-3 flex-wrap">
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={recDifference === null || recDifference !== 0}
+                                onClick={() =>
+                                  update((d2) => {
+                                    const list = d2.details.reconRecords ?? [];
+                                    const i = list.findIndex((r) => r.period === recPeriod && r.kind === "bank");
+                                    const rec: ReconRecord = {
+                                      id: uid("rec"),
+                                      period: recPeriod,
+                                      kind: "bank",
+                                      statementId: recStmt.id,
+                                      statementBalance: recStmtBalance ?? undefined,
+                                      ledgerBalance: recBankBalance,
+                                      difference: 0,
+                                      status: "reconciled",
+                                      matchedCount: recMatchedStmt.length,
+                                      unmatchedCount: recUnmatchedStmt.length,
+                                      completedAt: today,
+                                    };
+                                    if (i >= 0) list[i] = { ...rec, id: list[i].id };
+                                    else list.push(rec);
+                                    d2.details.reconRecords = list;
+                                  }, `Bank reconciliation for ${recPeriod} recorded — difference $0.00.`)
+                                }
+                              >
+                                Mark bank reconciled
+                              </button>
+                              {recDifference !== null && recDifference !== 0 && (
+                                <span className="text-muted small align-self-center">
+                                  The difference isn&apos;t zero yet — match the outstanding items above first.
+                                </span>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="row g-3">
+                  <div className="col-md-6">
+                    <div className="card h-100">
+                      <div className="card-body">
+                        <h3 className="h6">AR / AP tie-out</h3>
+                        <p className="text-muted small">
+                          What customers owe and what you owe vendors must tie to the control accounts in the ledger.
+                        </p>
+                        <dl className="row mb-0">
+                          <dt className="col-7">Customers owe (open invoices)</dt>
+                          <dd className="col-5 text-end">{fmt(recArSubledger)}</dd>
+                          <dt className="col-7">Accounts Receivable (ledger)</dt>
+                          <dd className="col-5 text-end">{fmt(recArGl)}</dd>
+                          <dt className="col-7 fw-bold">AR difference</dt>
+                          <dd className={`col-5 text-end fw-bold ${recArDiff === 0 ? "text-success" : "text-danger"}`}>{fmt(recArDiff)}</dd>
+                          <dt className="col-7">Vendors owed (open bills)</dt>
+                          <dd className="col-5 text-end">{fmt(recApSubledger)}</dd>
+                          <dt className="col-7">Accounts Payable (ledger)</dt>
+                          <dd className="col-5 text-end">{fmt(recApGl)}</dd>
+                          <dt className="col-7 fw-bold">AP difference</dt>
+                          <dd className={`col-5 text-end fw-bold ${recApDiff === 0 ? "text-success" : "text-danger"}`}>{fmt(recApDiff)}</dd>
+                        </dl>
+                        <button
+                          type="button"
+                          className="btn btn-outline-primary btn-sm mt-3"
+                          onClick={() =>
+                            update((d2) => {
+                              const list = d2.details.reconRecords ?? [];
+                              const upsert = (kind: "ar" | "ap", diff: number, matched: number) => {
+                                const i = list.findIndex((r) => r.period === recPeriod && r.kind === kind);
+                                const rec: ReconRecord = {
+                                  id: uid("rec"),
+                                  period: recPeriod,
+                                  kind,
+                                  difference: diff,
+                                  status: diff === 0 ? "reconciled" : "outstanding",
+                                  matchedCount: matched,
+                                  unmatchedCount: diff === 0 ? 0 : 1,
+                                  completedAt: today,
+                                };
+                                if (i >= 0) list[i] = { ...rec, id: list[i].id };
+                                else list.push(rec);
+                              };
+                              upsert("ar", recArDiff, openInvoices.length);
+                              upsert("ap", recApDiff, openBills.length);
+                              d2.details.reconRecords = list;
+                            }, `AR/AP tie-out for ${recPeriod} recorded.`)
+                          }
+                        >
+                          Save AR / AP tie-out
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="col-md-6">
+                    <div className="card h-100">
+                      <div className="card-body">
+                        <h3 className="h6">Income &amp; expense tie-out</h3>
+                        <p className="text-muted small">
+                          Every income and expense entry in {recPeriod} must trace to a source document — invoice,
+                          bill, receipt, journal entry or pay run. Nothing reaches a report without a traceable source.
+                        </p>
+                        <dl className="row mb-0">
+                          <dt className="col-7">Income / expense entries</dt>
+                          <dd className="col-5 text-end">{recTrace.total}</dd>
+                          <dt className="col-7">Traced to a source</dt>
+                          <dd className="col-5 text-end">{recTrace.traced}</dd>
+                          <dt className="col-7 fw-bold">Untraceable</dt>
+                          <dd className={`col-5 text-end fw-bold ${recTrace.untraceable.length === 0 ? "text-success" : "text-danger"}`}>
+                            {recTrace.untraceable.length}
+                          </dd>
+                        </dl>
+                        {recTrace.untraceable.length > 0 && (
+                          <ul className="small mt-2 mb-0">
+                            {recTrace.untraceable.slice(0, 5).map((l) => (
+                              <li key={l.id}>
+                                {dateLabel(l.date)} — {l.description} · {l.account} · ref “{l.ref || "—"}”
+                              </li>
+                            ))}
+                            {recTrace.untraceable.length > 5 && <li>…and {recTrace.untraceable.length - 5} more.</li>}
+                          </ul>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-outline-primary btn-sm mt-3"
+                          onClick={() =>
+                            update((d2) => {
+                              const list = d2.details.reconRecords ?? [];
+                              const i = list.findIndex((r) => r.period === recPeriod && r.kind === "tieout");
+                              const rec: ReconRecord = {
+                                id: uid("rec"),
+                                period: recPeriod,
+                                kind: "tieout",
+                                difference: 0,
+                                status: recTrace.untraceable.length === 0 ? "reconciled" : "outstanding",
+                                matchedCount: recTrace.traced,
+                                unmatchedCount: recTrace.untraceable.length,
+                                note: `${recTrace.untraceable.length} untraceable income/expense entries`,
+                                completedAt: today,
+                              };
+                              if (i >= 0) list[i] = { ...rec, id: list[i].id };
+                              else list.push(rec);
+                              d2.details.reconRecords = list;
+                            }, `Income/expense tie-out for ${recPeriod} recorded.`)
+                          }
+                        >
+                          Save income / expense tie-out
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="card mt-3">
+                  <div className="card-body">
+                    <h3 className="h6">Reports tied to this period</h3>
+                    <p className="text-muted small">
+                      Every report below is built from the reconciled ledger, and each one carries this period&apos;s
+                      reconciliation status — a report is never shown as final while items are outstanding.
+                    </p>
+                    <div className="row g-3">
+                      <div className="col-md-6">
+                        <h4 className="h6 small fw-bold">HST / GST return — {recPeriod}</h4>
+                        <dl className="row mb-0 small">
+                          <dt className="col-7">HST collected on sales</dt>
+                          <dd className="col-5 text-end">{fmt(hstCollected)}</dd>
+                          <dt className="col-7">HST paid (input tax credits)</dt>
+                          <dd className="col-5 text-end">{fmt(hstItc)}</dd>
+                          <dt className="col-7 fw-bold">Net HST owing</dt>
+                          <dd className="col-5 text-end fw-bold">{fmt(hstOwing)}</dd>
+                        </dl>
+                        <p className="text-muted small mt-1 mb-0">
+                          Status: {reconStatusForPeriod(recPeriod) === "reconciled" ? "fully reconciled" : "items outstanding — file only after reconciling"}.
+                        </p>
+                      </div>
+                      <div className="col-md-6">
+                        <h4 className="h6 small fw-bold">Payroll remittance &amp; T4</h4>
+                        <dl className="row mb-0 small">
+                          <dt className="col-7">CPP / EI / income tax payable</dt>
+                          <dd className="col-5 text-end">{fmt(deductionsPayable)}</dd>
+                          <dt className="col-7">Next remittance due</dt>
+                          <dd className="col-5 text-end">{nextRemittance ?? "—"}</dd>
+                          <dt className="col-7">Paid pay runs (T4 year to date)</dt>
+                          <dd className="col-5 text-end">{data.payRuns.filter((r) => r.status === "Paid").length}</dd>
+                        </dl>
+                        <p className="text-muted small mt-1 mb-0">
+                          Totals trace back to the paid pay runs and the reconciled ledger. Payroll tax figures are
+                          estimates from simplified CRA brackets.
+                        </p>
+                      </div>
+                      <div className="col-md-6">
+                        <h4 className="h6 small fw-bold">AR / AP aging</h4>
+                        <table className="table table-sm mb-0">
+                          <thead>
+                            <tr>
+                              <th></th>
+                              <th className="text-end">Current</th>
+                              <th className="text-end">1–30d</th>
+                              <th className="text-end">31–60d</th>
+                              <th className="text-end">61–90d</th>
+                              <th className="text-end">90d+</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr>
+                              <td>Receivable</td>
+                              <td className="text-end">{fmt(arAging.current)}</td>
+                              <td className="text-end">{fmt(arAging.d30)}</td>
+                              <td className="text-end">{fmt(arAging.d60)}</td>
+                              <td className="text-end">{fmt(arAging.d90)}</td>
+                              <td className="text-end">{fmt(arAging.over90)}</td>
+                            </tr>
+                            <tr>
+                              <td>Payable</td>
+                              <td className="text-end">{fmt(apAging.current)}</td>
+                              <td className="text-end">{fmt(apAging.d30)}</td>
+                              <td className="text-end">{fmt(apAging.d60)}</td>
+                              <td className="text-end">{fmt(apAging.d90)}</td>
+                              <td className="text-end">{fmt(apAging.over90)}</td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                      <div className="col-md-6">
+                        <h4 className="h6 small fw-bold">Budget variance — {recPeriod}</h4>
+                        {budgets.filter((b) => {
+                          const [s, e] = budgetRange(b);
+                          return s.slice(0, 7) === recPeriod || (b.period === "annual" && Number(s.slice(0, 4)) === Number(recPeriod.slice(0, 4)));
+                        }).length === 0 ? (
+                          <p className="text-muted small mb-0">No budgets cover this period — set one in Planning.</p>
+                        ) : (
+                          <table className="table table-sm mb-0">
+                            <thead>
+                              <tr>
+                                <th>Account</th>
+                                <th className="text-end">Budget</th>
+                                <th className="text-end">Actual</th>
+                                <th className="text-end">Variance</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {budgets
+                                .filter((b) => {
+                                  const [s] = budgetRange(b);
+                                  return s.slice(0, 7) === recPeriod || (b.period === "annual" && Number(s.slice(0, 4)) === Number(recPeriod.slice(0, 4)));
+                                })
+                                .map((b) => {
+                                  const [s, e] = budgetRange(b);
+                                  const actual = periodActivity(data.accounts, ledger, b.accountCode, s, e);
+                                  const acct = data.accounts.find((a) => a.code === b.accountCode);
+                                  return (
+                                    <tr key={b.id}>
+                                      <td>{acct ? acct.name : b.accountCode}</td>
+                                      <td className="text-end">{fmt(b.amount)}</td>
+                                      <td className="text-end">{fmt(actual)}</td>
+                                      <td className="text-end">{fmt(round2(actual - b.amount))}</td>
+                                    </tr>
+                                  );
+                                })}
+                            </tbody>
+                          </table>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="card mt-3">
+                  <div className="card-body">
+                    <h3 className="h6">Period lock</h3>
+                    <p className="text-muted small">
+                      Once {recPeriod || "a period"} is reconciled, lock it: no back-dated edits or postings can
+                      change it afterwards, so a reconciled report can&apos;t silently change. Unlocking needs a
+                      reason, and every unlock is logged here.
+                    </p>
+                    {(() => {
+                      const active = periodLocks.find((l) => l.period === recPeriod && !l.unlockedAt);
+                      const bankRec = reconRecords.some((r) => r.period === recPeriod && r.kind === "bank" && r.status === "reconciled");
+                      if (active) {
+                        return (
+                          <div>
+                            <p className="mb-2">
+                              <span className="badge bg-secondary">🔒 Locked {dateLabel(active.lockedAt)}</span>
+                            </p>
+                            <div className="d-flex gap-2 flex-wrap">
+                              <input
+                                className="form-control form-control-sm"
+                                style={{ maxWidth: 320 }}
+                                placeholder="Reason for unlocking (required)"
+                                value={unlockReason}
+                                onChange={(e) => setUnlockReason(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-outline-danger btn-sm"
+                                disabled={!unlockReason.trim()}
+                                onClick={() => {
+                                  update((d2) => {
+                                    const locks = d2.details.periodLocks ?? [];
+                                    const lk = locks.find((l) => l.period === recPeriod && !l.unlockedAt);
+                                    if (!lk) return;
+                                    lk.unlockedAt = today;
+                                    lk.unlockLog.push({ at: today, reason: unlockReason.trim() });
+                                    d2.details.periodLocks = locks;
+                                  }, `Period ${recPeriod} unlocked — reason logged.`);
+                                  setUnlockReason("");
+                                }}
+                              >
+                                Unlock period
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={!bankRec}
+                            onClick={() =>
+                              update((d2) => {
+                                const locks = d2.details.periodLocks ?? [];
+                                locks.push({ period: recPeriod, lockedAt: today, unlockLog: [] });
+                                d2.details.periodLocks = locks;
+                              }, `Period ${recPeriod} locked.`)
+                            }
+                          >
+                            Lock {recPeriod || "period"}
+                          </button>
+                          {!bankRec && (
+                            <span className="text-muted small ms-2">
+                              Locking needs a reconciled bank statement for this period first.
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
+                    {periodLocks.length > 0 && (
+                      <div className="table-responsive mt-3">
+                        <table className="table table-sm mb-0">
+                          <thead>
+                            <tr>
+                              <th>Period</th>
+                              <th>Locked</th>
+                              <th>Unlocked</th>
+                              <th>Unlock reasons</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {[...periodLocks].sort((a, b) => b.period.localeCompare(a.period)).map((l) => (
+                              <tr key={l.period + (l.lockedAt || "")}>
+                                <td>{l.period}</td>
+                                <td>{dateLabel(l.lockedAt)}</td>
+                                <td>{l.unlockedAt ? dateLabel(l.unlockedAt) : "— still locked"}</td>
+                                <td>
+                                  {l.unlockLog.length === 0
+                                    ? "—"
+                                    : l.unlockLog.map((u, i) => (
+                                        <div key={i} className="small">
+                                          {dateLabel(u.at)} — {u.reason}
+                                        </div>
+                                      ))}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+          </section>
+        )}
+
         {tab === "reports" && (
           <section>
+            <CustomReportBuilder
+              accounts={data.accounts}
+              ledger={ledger}
+              today={today}
+              reconStatusForPeriod={reconStatusForPeriod}
+              savedReports={savedReports}
+              onSaveReport={(r) =>
+                update((d2) => {
+                  const list = d2.details.savedReports ?? [];
+                  const i = list.findIndex((x) => x.id === r.id);
+                  if (i >= 0) list[i] = r;
+                  else list.push(r);
+                  d2.details.savedReports = list;
+                }, `Report “${r.name}” saved.`)
+              }
+              onDeleteReport={(id) =>
+                update((d2) => {
+                  d2.details.savedReports = (d2.details.savedReports ?? []).filter((x) => x.id !== id);
+                }, "Saved report deleted.")
+              }
+            />
+
             <div className="row g-3">
               <div className="col-md-6">
                 <div className="card h-100">
                   <div className="card-body">
                     <h2 className="h5">Profit &amp; loss</h2>
                     <p className="text-muted small">From the general ledger.</p>
+                    <p className="small mb-2">
+                      Reconciliation status (this month): <ReconBadge status={reconStatusForPeriod(today.slice(0, 7))} />
+                    </p>
                     <table className="table table-sm">
                       <tbody>
                         {data.accounts
@@ -2051,6 +3704,9 @@ export default function Home() {
                   <div className="card-body">
                     <h2 className="h5">Balance sheet snapshot</h2>
                     <p className="text-muted small">Assets should equal liabilities + equity + net income.</p>
+                    <p className="small mb-2">
+                      Reconciliation status (this month): <ReconBadge status={reconStatusForPeriod(today.slice(0, 7))} />
+                    </p>
                     <table className="table table-sm">
                       <tbody>
                         <tr>
@@ -2346,6 +4002,11 @@ export default function Home() {
             })
           }
           onSave={(vals) => {
+            if (guardLocked(vals.date)) return;
+            if (modal.id) {
+              const old = data.invoices.find((i) => i.id === modal.id);
+              if (old && guardLocked(old.date)) return;
+            }
             update((d2) => {
               if (modal.id) {
                 const old = d2.invoices.find((i) => i.id === modal.id);
@@ -2391,6 +4052,11 @@ export default function Home() {
             })
           }
           onSave={(vals) => {
+            if (guardLocked(vals.date)) return;
+            if (modal.id) {
+              const old = data.bills.find((b) => b.id === modal.id);
+              if (old && guardLocked(old.date)) return;
+            }
             update((d2) => {
               if (modal.id) {
                 const old = d2.bills.find((b) => b.id === modal.id);
@@ -2430,6 +4096,11 @@ export default function Home() {
           expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
           onClose={() => setModal(null)}
           onSave={(vals) => {
+            if (guardLocked(vals.date)) return;
+            if (modal.id) {
+              const old = data.expenses.find((e) => e.id === modal.id);
+              if (old && guardLocked(old.date)) return;
+            }
             update((d2) => {
               const post = (ex: Expense) =>
                 postEntries(d2, [
@@ -2460,6 +4131,7 @@ export default function Home() {
           expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
           onClose={() => setModal(null)}
           onSave={(vals) => {
+            if (guardLocked(vals.date)) return;
             update((d2) => {
               const t: Txn = { id: uid("tx"), ...vals };
               d2.transactions.push(t);
@@ -2481,14 +4153,134 @@ export default function Home() {
       </Modal>
     )}
 
+    {modal?.kind === "journal" && (
+      <Modal title="New journal entry" onClose={() => setModal(null)} wide>
+        <JournalForm
+          accounts={data.accounts}
+          today={today}
+          onClose={() => setModal(null)}
+          onSave={(vals) => {
+            if (guardLocked(vals.date)) return;
+            update((d2) => {
+              const nums = d2.ledger
+                .filter((l) => l.ref.startsWith("JE-") && !l.ref.endsWith("-REV"))
+                .map((l) => parseInt(l.ref.slice(3), 10) || 0);
+              const ref = `JE-${Math.max(0, ...nums) + 1}`;
+              postEntries(
+                d2,
+                vals.lines.map((ln) => ({ date: vals.date, description: vals.description, account: ln.account, debit: ln.debit, credit: ln.credit, ref }))
+              );
+            }, "Journal entry posted — debits equal credits.");
+            setModal(null);
+          }}
+        />
+      </Modal>
+    )}
+
+    {modal?.kind === "rev-schedule" && (
+      <Modal title="New recognition schedule" onClose={() => setModal(null)} wide>
+        <RevScheduleForm
+          invoices={data.invoices.filter((i) => !revSchedules.some((s) => s.invoiceId === i.id && s.status === "active"))}
+          incomeAccounts={data.accounts.filter((a) => a.type === "Income").map((a) => `${a.code} ${a.name}`)}
+          revenueAccountFor={(inv) => revenueLabel(data, inv.lines[0]?.desc ?? "")}
+          onClose={() => setModal(null)}
+          onSave={(vals) => {
+            if (guardLocked(vals.startDate)) return;
+            update((d2) => {
+              const inv = d2.invoices.find((i) => i.id === vals.invoiceId);
+              if (!inv) return;
+              const schedId = uid("rev");
+              const deferred = ensureAccount(d2, "Deferred Revenue", "Liability", "Other Current Liability");
+              const baseRef = `REV-${schedId.slice(4, 10).toUpperCase()}`;
+              // Reclassify the full amount: revenue → deferred, dated
+              // when the contract period starts.
+              postEntries(d2, [
+                { date: vals.startDate, description: `Deferred revenue — ${inv.number} (${vals.description})`, account: vals.revenueAccount, debit: inv.subtotal, credit: 0, ref: baseRef },
+                { date: vals.startDate, description: `Deferred revenue — ${inv.number} (${vals.description})`, account: deferred, debit: 0, credit: inv.subtotal, ref: baseRef },
+              ]);
+              let entries: RevSchedule["entries"] = [];
+              let milestones: RevSchedule["milestones"] = [];
+              let endDate = vals.startDate;
+              if (vals.method === "monthly") {
+                const per = round2(inv.subtotal / vals.months);
+                let assigned = 0;
+                for (let i = 0; i < vals.months; i++) {
+                  const dt = new Date(
+                    Number(vals.startDate.slice(0, 4)),
+                    Number(vals.startDate.slice(5, 7)) - 1 + i,
+                    Number(vals.startDate.slice(8, 10))
+                  );
+                  const iso = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+                  const amt = i === vals.months - 1 ? round2(inv.subtotal - assigned) : per;
+                  assigned = round2(assigned + amt);
+                  entries.push({ id: uid("re"), date: iso, amount: amt, status: "scheduled" });
+                  endDate = iso;
+                }
+              } else {
+                milestones = vals.milestones.map((m) => ({ id: uid("rm"), label: m.label, date: m.date, amount: m.amount, status: "pending" as const }));
+                endDate = milestones.map((m) => m.date).sort().pop() ?? vals.startDate;
+              }
+              const list = d2.details.revSchedules ?? [];
+              list.push({
+                id: schedId,
+                invoiceId: inv.id,
+                invoiceNumber: inv.number,
+                customerName: d2.customers.find((c) => c.id === inv.customerId)?.name ?? "",
+                description: vals.description,
+                total: inv.subtotal,
+                method: vals.method,
+                startDate: vals.startDate,
+                endDate,
+                months: vals.method === "monthly" ? vals.months : 0,
+                deferredAccount: deferred,
+                revenueAccount: vals.revenueAccount,
+                entries,
+                milestones,
+                status: "active",
+                createdAt: today,
+              });
+              d2.details.revSchedules = list;
+            }, "Recognition schedule created — full amount moved to Deferred Revenue.");
+            setModal(null);
+          }}
+        />
+      </Modal>
+    )}
+
     {modal?.kind === "statement-import" && (
       <StatementImportModal
         incomeAccounts={data.accounts.filter((a) => a.type === "Income").map((a) => `${a.code} ${a.name}`)}
         expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
         onClose={() => setModal(null)}
-        onImport={(txns) => {
+        onStatement={(stmt) => {
+          // The statement itself is always kept for reconciliation —
+          // even lines dated in a locked period, which are recorded
+          // but not posted (see onImport below).
           update((d2) => {
-            for (const v of txns) {
+            const statements = d2.details.bankStatements ?? [];
+            statements.push({
+              id: uid("stmt"),
+              name: stmt.name,
+              importedAt: today,
+              lines: stmt.lines.map((l) => ({ id: uid("sl"), ...l, status: "unmatched" as const })),
+            });
+            d2.details.bankStatements = statements;
+          });
+        }}
+        onImport={(txns) => {
+          // Lines dated in a locked period are recorded on the
+          // statement above but never posted to the ledger.
+          const locked = txns.filter((v) => isPeriodLocked(v.date));
+          const postable = txns.filter((v) => !isPeriodLocked(v.date));
+          if (locked.length > 0) {
+            showToast(
+              `${locked.length} statement line${locked.length === 1 ? " is" : "s are"} dated in a locked period — recorded on the statement for reconciliation, but not posted. Unlock the period in Reconciliation to post ${locked.length === 1 ? "it" : "them"}.`,
+              "info"
+            );
+          }
+          if (postable.length === 0) return;
+          update((d2) => {
+            for (const v of postable) {
               const t: Txn = { id: uid("tx"), date: v.date, account: v.account, description: v.description, amount: v.amount, kind: v.kind, category: "Bank import", source: v.source };
               d2.transactions.push(t);
               if (v.kind === "income") {
@@ -2503,7 +4295,7 @@ export default function Home() {
                 ]);
               }
             }
-          }, `Imported ${txns.length} bank transaction${txns.length === 1 ? "" : "s"} — posted to the ledger.`);
+          }, `Imported ${postable.length} bank transaction${postable.length === 1 ? "" : "s"} — posted to the ledger.`);
         }}
       />
     )}
@@ -2517,8 +4309,18 @@ export default function Home() {
         expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
         onClose={() => setModal(null)}
         onImport={(cands, source) => {
+          // Records dated in a locked period are skipped, not posted.
+          const locked = cands.filter((c) => c.date && isPeriodLocked(c.date));
+          if (locked.length > 0) {
+            showToast(
+              `${locked.length} record${locked.length === 1 ? " is" : "s are"} dated in a locked period — skipped. Unlock the period in Reconciliation to import ${locked.length === 1 ? "it" : "them"}.`,
+              "info"
+            );
+          }
+          const usable = cands.filter((c) => !(c.date && isPeriodLocked(c.date)));
+          if (usable.length === 0) return;
           update((d2) => {
-            for (const c of cands) {
+            for (const c of usable) {
               if (c.kind === "invoice") {
                 let cust = d2.customers.find((x) => x.name.toLowerCase() === c.party.toLowerCase());
                 if (!cust && c.party) {
@@ -2679,6 +4481,14 @@ export default function Home() {
 }
 
 /* ================= form + document components ================= */
+
+/** Reconciliation status badge, shared by Reports, the custom report
+    builder and the Recon tab. */
+function ReconBadge({ status }: { status: "reconciled" | "outstanding" | "not-checked" }) {
+  if (status === "reconciled") return <span className="badge bg-success">Fully reconciled</span>;
+  if (status === "outstanding") return <span className="badge bg-warning text-dark">Items outstanding</span>;
+  return <span className="badge bg-secondary">Not checked yet</span>;
+}
 
 function Modal({ title, onClose, wide, children }: { title: string; onClose: () => void; wide?: boolean; children: ReactNode }) {
   return (
@@ -3215,11 +5025,15 @@ function StatementImportModal({
   incomeAccounts,
   expenseAccounts,
   onImport,
+  onStatement,
   onClose,
 }: {
   incomeAccounts: string[];
   expenseAccounts: string[];
   onImport: (txns: { date: string; description: string; amount: number; kind: "income" | "expense"; account: string; source: string }[]) => void;
+  /** The raw statement lines, kept for bank reconciliation — signed:
+      positive = money in, negative = money out. */
+  onStatement?: (stmt: { name: string; lines: { date: string; description: string; amount: number }[] }) => void;
   onClose: () => void;
 }) {
   const [fileName, setFileName] = useState("");
@@ -3468,6 +5282,14 @@ function StatementImportModal({
                 className="btn btn-primary"
                 disabled={selected.length === 0 || selected.some((r) => !r.date || r.amount <= 0 || !r.account)}
                 onClick={() => {
+                  onStatement?.({
+                    name: fileName,
+                    lines: selected.map((r) => ({
+                      date: r.date,
+                      description: r.description.trim(),
+                      amount: round2(r.txnKind === "income" ? r.amount : -r.amount),
+                    })),
+                  });
                   onImport(selected.map((r) => ({ date: r.date, description: r.description.trim(), amount: round2(r.amount), kind: r.txnKind, account: r.account, source: `Bank statement import — ${fileName}` })));
                   onClose();
                 }}
@@ -3931,6 +5753,927 @@ function AccountForm({ initial, onSave, onClose }: { initial?: Account; onSave: 
       </F>
       <FormActions onClose={onClose} saveLabel={initial ? "Save changes" : "Add account"} />
     </form>
+  );
+}
+
+/* ---------- financial planning: budget form ---------- */
+
+function BudgetForm({
+  accounts,
+  today,
+  onSave,
+}: {
+  accounts: Account[];
+  today: string;
+  onSave: (b: Omit<Budget, "id">) => void;
+}) {
+  const [accountCode, setAccountCode] = useState(accounts[0]?.code ?? "");
+  const [period, setPeriod] = useState<"monthly" | "annual">("monthly");
+  const [year, setYear] = useState("");
+  const [month, setMonth] = useState("");
+  const [amount, setAmount] = useState("");
+  const [err, setErr] = useState("");
+  const yearVal = year || (today ? today.slice(0, 4) : "");
+  const monthVal = month === "" ? (today ? Number(today.slice(5, 7)) - 1 : 0) : Number(month);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const amt = parseFloat(amount);
+    if (!accountCode) {
+      setErr("Pick an account first.");
+      return;
+    }
+    if (isNaN(amt) || amt <= 0) {
+      setErr("Enter a budget amount greater than $0.");
+      return;
+    }
+    const y = parseInt(yearVal, 10);
+    if (isNaN(y) || y < 2000 || y > 2100) {
+      setErr("Enter a year (e.g. 2026).");
+      return;
+    }
+    onSave({ accountCode, period, year: y, month: period === "monthly" ? monthVal : undefined, amount: round2(amt) });
+    setAmount("");
+    setErr("");
+  };
+  return (
+    <form onSubmit={submit}>
+      <div className="row g-2">
+        <div className="col-md-6">
+          <F label="Account">
+            <select className="form-select" value={accountCode} onChange={(e) => setAccountCode(e.target.value)}>
+              {accounts.map((a) => (
+                <option key={a.id} value={a.code}>
+                  {a.code} {a.name} ({a.type})
+                </option>
+              ))}
+            </select>
+          </F>
+        </div>
+        <div className="col-md-3">
+          <F label="Period">
+            <select className="form-select" value={period} onChange={(e) => setPeriod(e.target.value as "monthly" | "annual")}>
+              <option value="monthly">Monthly</option>
+              <option value="annual">Annual</option>
+            </select>
+          </F>
+        </div>
+        <div className="col-md-3">
+          <F label="Year">
+            <input className="form-control" inputMode="numeric" value={yearVal} onChange={(e) => setYear(e.target.value.replace(/\D/g, "").slice(0, 4))} />
+          </F>
+        </div>
+        {period === "monthly" && (
+          <div className="col-md-6">
+            <F label="Month">
+              <select className="form-select" value={monthVal} onChange={(e) => setMonth(e.target.value)}>
+                {Array.from({ length: 12 }, (_, i) => (
+                  <option key={i} value={i}>
+                    {monthName(i)}
+                  </option>
+                ))}
+              </select>
+            </F>
+          </div>
+        )}
+        <div className="col-md-6">
+          <F label="Budget amount (CAD) *" error={err}>
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              className={`form-control ${err ? "is-invalid" : ""}`}
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              placeholder="e.g. 5000"
+            />
+          </F>
+        </div>
+      </div>
+      <button type="submit" className="btn btn-primary btn-sm">
+        Save budget
+      </button>
+      <p className="text-muted small mt-2 mb-0">Saving a budget for an account and period that already has one replaces it.</p>
+    </form>
+  );
+}
+
+/* ---------- financial planning: what-if scenario form ---------- */
+
+function ScenarioForm({ onSave }: { onSave: (s: Omit<Scenario, "id">) => void }) {
+  const [name, setName] = useState("");
+  const [rev, setRev] = useState("10");
+  const [exp, setExp] = useState("-5");
+  const [err, setErr] = useState("");
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const r = parseFloat(rev);
+    const x = parseFloat(exp);
+    if (!name.trim()) {
+      setErr("Give the scenario a name.");
+      return;
+    }
+    if (isNaN(r) || isNaN(x)) {
+      setErr("Both shifts need a number (e.g. 10 or -5).");
+      return;
+    }
+    onSave({ name: name.trim(), revenueChangePct: r, expenseChangePct: x });
+    setName("");
+    setErr("");
+  };
+  return (
+    <form onSubmit={submit} className="row g-2 align-items-end">
+      <div className="col-md-4">
+        <F label="Scenario name *" error={err}>
+          <input className={`form-control ${err ? "is-invalid" : ""}`} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Busy winter" />
+        </F>
+      </div>
+      <div className="col-md-3">
+        <F label="Revenue shift %">
+          <input type="number" step="0.5" className="form-control" value={rev} onChange={(e) => setRev(e.target.value)} />
+        </F>
+      </div>
+      <div className="col-md-3">
+        <F label="Expense shift %">
+          <input type="number" step="0.5" className="form-control" value={exp} onChange={(e) => setExp(e.target.value)} />
+        </F>
+      </div>
+      <div className="col-md-2">
+        <button type="submit" className="btn btn-primary btn-sm w-100">
+          Save scenario
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/* ---------- accounting depth: manual journal entry ---------- */
+
+function JournalForm({
+  accounts,
+  today,
+  onSave,
+  onClose,
+}: {
+  accounts: Account[];
+  today: string;
+  onSave: (v: { date: string; description: string; lines: { account: string; debit: number; credit: number }[] }) => void;
+  onClose: () => void;
+}) {
+  const label = (a: Account) => `${a.code} ${a.name}`;
+  const [date, setDate] = useState(today);
+  const [description, setDescription] = useState("");
+  const [lines, setLines] = useState<{ account: string; debit: string; credit: string }[]>([
+    { account: accounts[0] ? label(accounts[0]) : "", debit: "", credit: "" },
+    { account: accounts[1] ? label(accounts[1]) : accounts[0] ? label(accounts[0]) : "", debit: "", credit: "" },
+  ]);
+  const [err, setErr] = useState("");
+  const setLine = (i: number, patch: Partial<{ account: string; debit: string; credit: string }>) =>
+    setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
+  const totalDebit = round2(lines.reduce((s, l) => s + (parseFloat(l.debit) || 0), 0));
+  const totalCredit = round2(lines.reduce((s, l) => s + (parseFloat(l.credit) || 0), 0));
+  const balanced = totalDebit > 0 && totalDebit === totalCredit;
+  const bothSides = lines.some((l) => (parseFloat(l.debit) || 0) > 0 && (parseFloat(l.credit) || 0) > 0);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!description.trim()) {
+      setErr("Description is required.");
+      return;
+    }
+    if (bothSides) {
+      setErr("Each line is either a debit or a credit — not both.");
+      return;
+    }
+    const parsed = lines
+      .map((l) => ({ account: l.account, debit: round2(parseFloat(l.debit) || 0), credit: round2(parseFloat(l.credit) || 0) }))
+      .filter((l) => l.account && (l.debit > 0 || l.credit > 0));
+    if (parsed.length < 2) {
+      setErr("A journal needs at least two lines with amounts.");
+      return;
+    }
+    if (!balanced) {
+      setErr("Debits must equal credits before a journal can save.");
+      return;
+    }
+    onSave({ date: date || today, description: description.trim(), lines: parsed });
+  };
+  return (
+    <form onSubmit={submit}>
+      <F label="Description *" error={err}>
+        <input className={`form-control ${err ? "is-invalid" : ""}`} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="e.g. Year-end accrual" autoFocus />
+      </F>
+      <div className="row mb-2">
+        <div className="col-md-6">
+          <F label="Date">
+            <input type="date" className="form-control" value={date} onChange={(e) => setDate(e.target.value)} />
+          </F>
+        </div>
+        <div className="col-md-6 d-flex align-items-end gap-2">
+          <span className="small">
+            Debits <strong>{fmt(totalDebit)}</strong> · Credits <strong>{fmt(totalCredit)}</strong>{" "}
+            <span className={balanced ? "text-success fw-bold" : "text-danger fw-bold"}>{balanced ? "✓ Balanced" : "— not balanced yet"}</span>
+          </span>
+        </div>
+      </div>
+      {lines.map((l, i) => (
+        <div className="row g-2 mb-2" key={i}>
+          <div className="col-md-6">
+            <select className="form-select" value={l.account} onChange={(e) => setLine(i, { account: e.target.value })} aria-label={`Line ${i + 1} account`}>
+              {accounts.map((a) => (
+                <option key={a.id} value={label(a)}>
+                  {label(a)} ({a.type})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="col-md-2">
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              className="form-control"
+              placeholder="Debit"
+              value={l.debit}
+              onChange={(e) => setLine(i, { debit: e.target.value, credit: e.target.value ? "" : l.credit })}
+              aria-label={`Line ${i + 1} debit`}
+            />
+          </div>
+          <div className="col-md-2">
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              className="form-control"
+              placeholder="Credit"
+              value={l.credit}
+              onChange={(e) => setLine(i, { credit: e.target.value, debit: e.target.value ? "" : l.debit })}
+              aria-label={`Line ${i + 1} credit`}
+            />
+          </div>
+          <div className="col-md-2">
+            <button type="button" className="btn btn-outline-danger btn-sm" disabled={lines.length <= 2} onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))}>
+              Remove
+            </button>
+          </div>
+        </div>
+      ))}
+      <button
+        type="button"
+        className="btn btn-outline-primary btn-sm mb-3"
+        onClick={() => setLines((ls) => [...ls, { account: accounts[0] ? label(accounts[0]) : "", debit: "", credit: "" }])}
+      >
+        + Add line
+      </button>
+      <FormActions onClose={onClose} saveLabel="Post journal entry" />
+    </form>
+  );
+}
+
+/* ---------- revenue recognition: schedule form ---------- */
+
+function RevScheduleForm({
+  invoices,
+  incomeAccounts,
+  revenueAccountFor,
+  onSave,
+  onClose,
+}: {
+  invoices: Invoice[];
+  incomeAccounts: string[];
+  revenueAccountFor: (inv: Invoice) => string;
+  onSave: (v: {
+    invoiceId: string;
+    description: string;
+    method: "monthly" | "milestone";
+    startDate: string;
+    months: number;
+    milestones: { label: string; amount: number; date: string }[];
+    revenueAccount: string;
+  }) => void;
+  onClose: () => void;
+}) {
+  const [invoiceId, setInvoiceId] = useState(invoices[0]?.id ?? "");
+  const inv = invoices.find((i) => i.id === invoiceId);
+  const [description, setDescription] = useState("");
+  const [method, setMethod] = useState<"monthly" | "milestone">("monthly");
+  const [startDate, setStartDate] = useState("");
+  const [months, setMonths] = useState("12");
+  const [milestones, setMilestones] = useState<{ label: string; amount: string; date: string }[]>([{ label: "", amount: "", date: "" }]);
+  const [revenueAccount, setRevenueAccount] = useState("");
+  const [err, setErr] = useState("");
+  /* Keep the description and revenue account in step with the chosen
+     invoice — the effect only runs when the invoice changes, so the
+     user's own edits are never clobbered. */
+  useEffect(() => {
+    if (!inv) return;
+    setDescription(inv.lines[0]?.desc ?? "");
+    setRevenueAccount(revenueAccountFor(inv));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [invoiceId]);
+  const milestoneTotal = round2(milestones.reduce((s, m) => s + (parseFloat(m.amount) || 0), 0));
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!inv) {
+      setErr("Pick an invoice first.");
+      return;
+    }
+    if (!startDate) {
+      setErr("Pick the date the contract period starts.");
+      return;
+    }
+    if (!revenueAccount) {
+      setErr("Pick the revenue account the invoice was posted to.");
+      return;
+    }
+    if (method === "monthly") {
+      const n = parseInt(months, 10);
+      if (isNaN(n) || n < 2 || n > 60) {
+        setErr("Monthly schedules run 2 to 60 months.");
+        return;
+      }
+      onSave({ invoiceId: inv.id, description: description.trim() || inv.lines[0]?.desc || inv.number, method, startDate, months: n, milestones: [], revenueAccount });
+      return;
+    }
+    const parsed = milestones.map((m) => ({ label: m.label.trim(), amount: round2(parseFloat(m.amount) || 0), date: m.date }));
+    if (parsed.some((m) => !m.label || m.amount <= 0 || !m.date)) {
+      setErr("Every milestone needs a label, an amount over $0, and a date.");
+      return;
+    }
+    if (Math.abs(round2(parsed.reduce((s, m) => s + m.amount, 0)) - inv.subtotal) > 0.01) {
+      setErr(`Milestones must add up to the invoice's revenue (${fmt(inv.subtotal)}) — they add up to ${fmt(milestoneTotal)}.`);
+      return;
+    }
+    onSave({ invoiceId: inv.id, description: description.trim() || inv.lines[0]?.desc || inv.number, method, startDate, months: 0, milestones: parsed, revenueAccount });
+  };
+  if (invoices.length === 0) {
+    return (
+      <div>
+        <p className="text-muted">Every invoice already has an active recognition schedule — or there are no invoices yet. Add an invoice first.</p>
+        <FormActions onClose={onClose} saveLabel="Done" />
+      </div>
+    );
+  }
+  return (
+    <form onSubmit={submit}>
+      <F label="Invoice *" error={err}>
+        <select className="form-select" value={invoiceId} onChange={(e) => setInvoiceId(e.target.value)}>
+          {invoices.map((i) => (
+            <option key={i.id} value={i.id}>
+              {i.number} — {fmt(i.subtotal)} revenue · {i.date}
+            </option>
+          ))}
+        </select>
+      </F>
+      {inv && (
+        <p className="text-muted small">
+          Revenue on this invoice: <strong>{fmt(inv.subtotal)}</strong> (HST {fmt(inv.hst)} is not revenue — it stays
+          in HST Payable). The full {fmt(inv.subtotal)} moves to Deferred Revenue when you save, then comes back as
+          revenue slice by slice.
+        </p>
+      )}
+      <F label="Description">
+        <input className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} />
+      </F>
+      <div className="row">
+        <div className="col-md-6">
+          <F label="Method">
+            <select className="form-select" value={method} onChange={(e) => setMethod(e.target.value as "monthly" | "milestone")}>
+              <option value="monthly">Monthly — equal slices over a term</option>
+              <option value="milestone">Milestone — recognise at agreed points</option>
+            </select>
+          </F>
+        </div>
+        <div className="col-md-6">
+          <F label="Contract start date *">
+            <input type="date" className="form-control" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+          </F>
+        </div>
+      </div>
+      {method === "monthly" ? (
+        <F label="Term (months)">
+          <input type="number" min="2" max="60" className="form-control" value={months} onChange={(e) => setMonths(e.target.value)} />
+        </F>
+      ) : (
+        <>
+          {milestones.map((m, i) => (
+            <div className="row g-2 mb-2" key={i}>
+              <div className="col-md-5">
+                <input className="form-control" placeholder="Milestone label, e.g. Delivery" value={m.label} onChange={(e) => setMilestones((ms) => ms.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))} aria-label={`Milestone ${i + 1} label`} />
+              </div>
+              <div className="col-md-3">
+                <input type="number" min="0" step="0.01" className="form-control" placeholder="Amount" value={m.amount} onChange={(e) => setMilestones((ms) => ms.map((x, j) => (j === i ? { ...x, amount: e.target.value } : x)))} aria-label={`Milestone ${i + 1} amount`} />
+              </div>
+              <div className="col-md-3">
+                <input type="date" className="form-control" value={m.date} onChange={(e) => setMilestones((ms) => ms.map((x, j) => (j === i ? { ...x, date: e.target.value } : x)))} aria-label={`Milestone ${i + 1} date`} />
+              </div>
+              <div className="col-md-1">
+                <button type="button" className="btn btn-outline-danger btn-sm" disabled={milestones.length <= 1} onClick={() => setMilestones((ms) => ms.filter((_, j) => j !== i))}>
+                  ×
+                </button>
+              </div>
+            </div>
+          ))}
+          <button type="button" className="btn btn-outline-primary btn-sm mb-2" onClick={() => setMilestones((ms) => [...ms, { label: "", amount: "", date: "" }])}>
+            + Add milestone
+          </button>
+          <p className="small mb-0">
+            Milestones total <strong>{fmt(milestoneTotal)}</strong>
+            {inv ? ` — must equal ${fmt(inv.subtotal)}` : ""}
+          </p>
+        </>
+      )}
+      <F label="Revenue account (where the invoice posted its revenue)">
+        <select className="form-select" value={revenueAccount} onChange={(e) => setRevenueAccount(e.target.value)}>
+          {incomeAccounts.map((a) => (
+            <option key={a} value={a}>
+              {a}
+            </option>
+          ))}
+        </select>
+      </F>
+      <p className="text-muted small">Deferred Revenue is created automatically if it isn&apos;t in the chart yet.</p>
+      <FormActions onClose={onClose} saveLabel="Create schedule" />
+    </form>
+  );
+}
+
+/* ---------- accounting depth: revenue & expense categories ---------- */
+
+function CategoriesCard({
+  revenueCategories,
+  expenseCategories,
+  onChange,
+}: {
+  revenueCategories: { name: string; opening?: number }[];
+  expenseCategories: { name: string; opening?: number }[];
+  onChange: (rev: { name: string; opening?: number }[], exp: { name: string; opening?: number }[]) => void;
+}) {
+  const [newRev, setNewRev] = useState("");
+  const [newExp, setNewExp] = useState("");
+  const add = (list: { name: string }[], name: string, which: "rev" | "exp") => {
+    const n = name.trim();
+    if (!n) return;
+    if (which === "rev") onChange([...list.map((c) => ({ name: c.name })), { name: n }], expenseCategories);
+    else onChange(revenueCategories, [...list.map((c) => ({ name: c.name })), { name: n }]);
+  };
+  return (
+    <div className="card mb-4">
+      <div className="card-body">
+        <h2 className="h5">Categories</h2>
+        <p className="text-muted small">
+          The revenue and expense categories from setup. Add a category here and it is available everywhere the
+          books ask for one.
+        </p>
+        <div className="row g-3">
+          <div className="col-md-6">
+            <h3 className="h6">Revenue categories</h3>
+            <ul className="list-group list-group-flush mb-2">
+              {revenueCategories.map((c, i) => (
+                <li key={i} className="list-group-item d-flex justify-content-between align-items-center py-1 px-0">
+                  {c.name}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline-danger"
+                    onClick={() => onChange(revenueCategories.filter((_, j) => j !== i), expenseCategories)}
+                  >
+                    Delete
+                  </button>
+                </li>
+              ))}
+              {revenueCategories.length === 0 && <li className="list-group-item text-muted px-0">No revenue categories yet.</li>}
+            </ul>
+            <span className="d-flex gap-2">
+              <input className="form-control form-control-sm" placeholder="New revenue category" value={newRev} onChange={(e) => setNewRev(e.target.value)} aria-label="New revenue category" />
+              <button
+                type="button"
+                className="btn btn-outline-primary btn-sm"
+                onClick={() => {
+                  add(revenueCategories, newRev, "rev");
+                  setNewRev("");
+                }}
+              >
+                Add
+              </button>
+            </span>
+          </div>
+          <div className="col-md-6">
+            <h3 className="h6">Expense categories</h3>
+            <ul className="list-group list-group-flush mb-2">
+              {expenseCategories.map((c, i) => (
+                <li key={i} className="list-group-item d-flex justify-content-between align-items-center py-1 px-0">
+                  {c.name}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline-danger"
+                    onClick={() => onChange(revenueCategories, expenseCategories.filter((_, j) => j !== i))}
+                  >
+                    Delete
+                  </button>
+                </li>
+              ))}
+              {expenseCategories.length === 0 && <li className="list-group-item text-muted px-0">No expense categories yet.</li>}
+            </ul>
+            <span className="d-flex gap-2">
+              <input className="form-control form-control-sm" placeholder="New expense category" value={newExp} onChange={(e) => setNewExp(e.target.value)} aria-label="New expense category" />
+              <button
+                type="button"
+                className="btn btn-outline-primary btn-sm"
+                onClick={() => {
+                  add(expenseCategories, newExp, "exp");
+                  setNewExp("");
+                }}
+              >
+                Add
+              </button>
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- reports: custom report builder ---------- */
+
+interface BuilderRow {
+  key: string;
+  account: string;
+  type: string;
+  month: string;
+  debit: number;
+  credit: number;
+  balance: number;
+}
+
+const BUILDER_COLUMNS = [
+  { key: "account", label: "Account" },
+  { key: "type", label: "Type" },
+  { key: "month", label: "Month" },
+  { key: "debit", label: "Debit" },
+  { key: "credit", label: "Credit" },
+  { key: "balance", label: "Balance" },
+] as const;
+
+function CustomReportBuilder({
+  accounts,
+  ledger,
+  today,
+  reconStatusForPeriod,
+  savedReports,
+  onSaveReport,
+  onDeleteReport,
+}: {
+  accounts: Account[];
+  ledger: LedgerEntry[];
+  today: string;
+  reconStatusForPeriod: (period: string) => "reconciled" | "outstanding" | "not-checked";
+  savedReports: SavedReport[];
+  onSaveReport: (r: SavedReport) => void;
+  onDeleteReport: (id: string) => void;
+}) {
+  const [type, setType] = useState<SavedReportType>("pl");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [columns, setColumns] = useState<string[]>(["account", "type", "debit", "credit", "balance"]);
+  const [groupBy, setGroupBy] = useState<"account" | "type" | "month">("account");
+  const [sortBy, setSortBy] = useState<"name" | "amount-desc" | "amount-asc">("name");
+  const [reportName, setReportName] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [err, setErr] = useState("");
+
+  const start = startDate || "0000-01-01";
+  const end = endDate || "9999-12-31";
+  const typeFiltered = accounts.filter((a) => {
+    if (type === "pl") return a.type === "Income" || a.type === "Expense";
+    if (type === "bs") return a.type === "Asset" || a.type === "Liability" || a.type === "Equity";
+    if (type === "cashflow") return a.type === "Asset" && isBankCode(a.code);
+    return true;
+  });
+  const chosen = selected.length === 0 ? typeFiltered : typeFiltered.filter((a) => selected.includes(a.code));
+
+  const natural = (a: Account, debit: number, credit: number): number => {
+    const net = round2(debit - credit);
+    return a.type === "Liability" || a.type === "Equity" || a.type === "Income" ? round2(-net) : net;
+  };
+
+  const rows: BuilderRow[] = [];
+  for (const a of chosen) {
+    const label = `${a.code} ${a.name}`;
+    const entries = ledger.filter((l) => l.account === label && l.date >= start && l.date <= end);
+    if (groupBy === "month") {
+      const byMonth = new Map<string, { debit: number; credit: number }>();
+      for (const l of entries) {
+        const m = l.date.slice(0, 7);
+        const cur = byMonth.get(m) ?? { debit: 0, credit: 0 };
+        cur.debit += l.debit;
+        cur.credit += l.credit;
+        byMonth.set(m, cur);
+      }
+      for (const [m, v] of [...byMonth.entries()].sort()) {
+        rows.push({
+          key: `${a.code}-${m}`,
+          account: label,
+          type: a.type,
+          month: m,
+          debit: round2(v.debit),
+          credit: round2(v.credit),
+          balance: natural(a, v.debit, v.credit),
+        });
+      }
+    } else {
+      const debit = round2(entries.reduce((s, l) => s + l.debit, 0));
+      const credit = round2(entries.reduce((s, l) => s + l.credit, 0));
+      rows.push({ key: a.code, account: label, type: a.type, month: "", debit, credit, balance: natural(a, debit, credit) });
+    }
+  }
+  const sorted = [...rows].sort((a, b) => {
+    if (sortBy === "amount-desc") return b.balance - a.balance;
+    if (sortBy === "amount-asc") return a.balance - b.balance;
+    if (groupBy === "type") return a.type.localeCompare(b.type) || a.account.localeCompare(b.account);
+    return a.account.localeCompare(b.account) || a.month.localeCompare(b.month);
+  });
+  const totalDebit = round2(sorted.reduce((s, r) => s + r.debit, 0));
+  const totalCredit = round2(sorted.reduce((s, r) => s + r.credit, 0));
+  const totalBalance = round2(sorted.reduce((s, r) => s + r.balance, 0));
+
+  /** Months the chosen range covers (capped at 24, for the status line). */
+  const rangeMonths: string[] = [];
+  if (startDate && endDate) {
+    let y = Number(startDate.slice(0, 4));
+    let m = Number(startDate.slice(5, 7));
+    const endKey = endDate.slice(0, 7);
+    while (`${y}-${String(m).padStart(2, "0")}` <= endKey && rangeMonths.length < 24) {
+      rangeMonths.push(`${y}-${String(m).padStart(2, "0")}`);
+      m += 1;
+      if (m > 12) {
+        m = 1;
+        y += 1;
+      }
+    }
+  } else if (today) {
+    rangeMonths.push(today.slice(0, 7));
+  }
+  const rangeStatus =
+    rangeMonths.length === 0
+      ? "not-checked"
+      : rangeMonths.every((mo) => reconStatusForPeriod(mo) === "reconciled")
+        ? "reconciled"
+        : rangeMonths.some((mo) => reconStatusForPeriod(mo) === "outstanding")
+          ? "outstanding"
+          : "not-checked";
+
+  const shownColumns = BUILDER_COLUMNS.filter((c) => columns.includes(c.key));
+  const cell = (r: BuilderRow, key: string): string => {
+    if (key === "account") return r.account;
+    if (key === "type") return r.type;
+    if (key === "month") return r.month || "—";
+    if (key === "debit") return r.debit > 0 ? fmt(r.debit) : "";
+    if (key === "credit") return r.credit > 0 ? fmt(r.credit) : "";
+    return fmt(r.balance);
+  };
+
+  const exportCsv = () => {
+    const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+    const header = shownColumns.map((c) => esc(c.label)).join(",");
+    const lines = sorted.map((r) => shownColumns.map((c) => esc(cell(r, c.key))).join(","));
+    const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(reportName || "custom-report").replace(/[^A-Za-z0-9-_]+/g, "-")}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const save = () => {
+    if (!reportName.trim()) {
+      setErr("Name the report before saving it.");
+      return;
+    }
+    setErr("");
+    onSaveReport({
+      id: editingId ?? uid("rep"),
+      name: reportName.trim(),
+      type,
+      startDate,
+      endDate,
+      accountCodes: selected,
+      groupBy,
+      sortBy,
+      columns,
+      createdAt: today,
+    });
+    setEditingId(null);
+  };
+
+  const load = (r: SavedReport) => {
+    setType(r.type);
+    setStartDate(r.startDate);
+    setEndDate(r.endDate);
+    setSelected(r.accountCodes);
+    setGroupBy(r.groupBy);
+    setSortBy(r.sortBy);
+    setColumns(r.columns);
+    setReportName(r.name);
+    setEditingId(r.id);
+  };
+
+  const toggle = (list: string[], key: string, set: (v: string[]) => void) =>
+    set(list.includes(key) ? list.filter((x) => x !== key) : [...list, key]);
+
+  return (
+    <div className="card mb-3">
+      <div className="card-body">
+        <h2 className="h5">Custom report builder</h2>
+        <p className="text-muted small">
+          Pick a report, a date range and the accounts — the preview builds live from the ledger, and it carries the
+          reconciliation status of the months it covers, so a report is never presented as final while items are
+          outstanding.
+        </p>
+        <div className="row g-2 mb-3">
+          <div className="col-md-3">
+            <F label="Report type">
+              <select
+                className="form-select"
+                value={type}
+                onChange={(e) => {
+                  setType(e.target.value as SavedReportType);
+                  setSelected([]);
+                }}
+              >
+                <option value="pl">Profit &amp; loss</option>
+                <option value="bs">Balance sheet</option>
+                <option value="cashflow">Cash flow</option>
+                <option value="trial">Trial balance</option>
+                <option value="custom">Custom</option>
+              </select>
+            </F>
+          </div>
+          <div className="col-md-3">
+            <F label="From">
+              <input type="date" className="form-control" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+            </F>
+          </div>
+          <div className="col-md-3">
+            <F label="To">
+              <input type="date" className="form-control" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+            </F>
+          </div>
+          <div className="col-md-3">
+            <F label="Group by">
+              <select className="form-select" value={groupBy} onChange={(e) => setGroupBy(e.target.value as "account" | "type" | "month")}>
+                <option value="account">Account</option>
+                <option value="type">Account type</option>
+                <option value="month">Month</option>
+              </select>
+            </F>
+          </div>
+          <div className="col-md-3">
+            <F label="Sort by">
+              <select className="form-select" value={sortBy} onChange={(e) => setSortBy(e.target.value as "name" | "amount-desc" | "amount-asc")}>
+                <option value="name">Name</option>
+                <option value="amount-desc">Amount — largest first</option>
+                <option value="amount-asc">Amount — smallest first</option>
+              </select>
+            </F>
+          </div>
+          <div className="col-md-9">
+            <F label="Columns">
+              <span className="d-flex flex-wrap gap-3">
+                {BUILDER_COLUMNS.map((c) => (
+                  <label key={c.key} className="form-check-label small">
+                    <input
+                      type="checkbox"
+                      className="form-check-input me-1"
+                      checked={columns.includes(c.key)}
+                      onChange={() => toggle(columns, c.key, setColumns)}
+                    />
+                    {c.label}
+                  </label>
+                ))}
+              </span>
+            </F>
+          </div>
+        </div>
+        <div className="mb-3">
+          <span className="form-label small d-block">Accounts (none ticked = all in this report type)</span>
+          <div className="d-flex flex-wrap gap-3">
+            {typeFiltered.map((a) => (
+              <label key={a.id} className="form-check-label small">
+                <input
+                  type="checkbox"
+                  className="form-check-input me-1"
+                  checked={selected.includes(a.code)}
+                  onChange={() => toggle(selected, a.code, setSelected)}
+                />
+                {a.code} {a.name}
+              </label>
+            ))}
+            {typeFiltered.length === 0 && <span className="text-muted small">No accounts in this report type yet.</span>}
+          </div>
+        </div>
+
+        <p className="small mb-2">
+          Reconciliation status for this range: <ReconBadge status={rangeStatus} />
+          {rangeStatus !== "reconciled" && (
+            <span className="text-muted"> — reconcile the months in Reconciliation before treating this report as final.</span>
+          )}
+        </p>
+        <div className="print-area">
+          <div className="table-responsive" style={{ maxHeight: 380, overflowY: "auto" }}>
+            <table className="table table-sm mb-0">
+              <thead>
+                <tr>
+                  {shownColumns.map((c) => (
+                    <th key={c.key} className={c.key === "debit" || c.key === "credit" || c.key === "balance" ? "text-end" : ""}>
+                      {c.label}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {sorted.map((r) => (
+                  <tr key={r.key}>
+                    {shownColumns.map((c) => (
+                      <td key={c.key} className={c.key === "debit" || c.key === "credit" || c.key === "balance" ? "text-end" : ""}>
+                        {cell(r, c.key)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+                {sorted.length === 0 && (
+                  <tr>
+                    <td colSpan={shownColumns.length} className="text-muted text-center py-3">
+                      Nothing in this range yet — your books are empty here until you add records.
+                    </td>
+                  </tr>
+                )}
+                {sorted.length > 0 && (
+                  <tr className="fw-bold border-top">
+                    {shownColumns.map((c) => (
+                      <td key={c.key} className={c.key === "debit" || c.key === "credit" || c.key === "balance" ? "text-end" : ""}>
+                        {c.key === "account" ? "Totals" : c.key === "debit" ? fmt(totalDebit) : c.key === "credit" ? fmt(totalCredit) : c.key === "balance" ? fmt(totalBalance) : ""}
+                      </td>
+                    ))}
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="d-flex flex-wrap gap-2 mt-3 align-items-end">
+          <span>
+            <label className="form-label small mb-0" htmlFor="builder-name">Report name</label>
+            <input
+              id="builder-name"
+              className={`form-control form-control-sm ${err ? "is-invalid" : ""}`}
+              style={{ maxWidth: 240 }}
+              value={reportName}
+              onChange={(e) => setReportName(e.target.value)}
+              placeholder="e.g. November P&L"
+            />
+            {err && <small className="text-danger d-block">{err}</small>}
+          </span>
+          <button type="button" className="btn btn-primary btn-sm" onClick={save}>
+            {editingId ? "Save changes" : "Save report"}
+          </button>
+          <button type="button" className="btn btn-outline-primary btn-sm" onClick={exportCsv} disabled={sorted.length === 0}>
+            Export CSV
+          </button>
+          <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => window.print()} disabled={sorted.length === 0}>
+            Print / PDF
+          </button>
+        </div>
+
+        {savedReports.length > 0 && (
+          <div className="mt-3">
+            <h3 className="h6">Saved reports</h3>
+            <ul className="list-group list-group-flush">
+              {savedReports.map((r) => (
+                <li key={r.id} className="list-group-item d-flex justify-content-between align-items-center gap-2 px-0">
+                  <span>
+                    <strong>{r.name}</strong>{" "}
+                    <small className="text-muted">
+                      {r.type === "pl" ? "Profit & loss" : r.type === "bs" ? "Balance sheet" : r.type === "cashflow" ? "Cash flow" : r.type === "trial" ? "Trial balance" : "Custom"}
+                      {r.startDate || r.endDate ? ` · ${r.startDate || "…"} → ${r.endDate || "…"}` : " · all dates"} · grouped by {r.groupBy}
+                    </small>
+                  </span>
+                  <span className="text-nowrap">
+                    <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => load(r)}>
+                      Load
+                    </button>
+                    <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => onDeleteReport(r.id)}>
+                      Delete
+                    </button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -4600,8 +7343,8 @@ function DemoDataCard({ onLoad }: { onLoad: () => void }) {
       <div className="card-body">
         <h3 className="h6">Demo data</h3>
         <p className="text-muted small">
-          Curious how the app looks with books in it? Load a sample company (Allied Informatics) or a sample personal
-          profile. This replaces the current books for this profile — anything you haven&apos;t saved elsewhere is lost.
+          Curious how the app looks with books in it? Load a sample company (Demo Consulting Ltd.) or a sample personal
+          profile. Every name, company and figure in the demo is fictional sample data. This replaces the current books for this profile — anything you haven&apos;t saved elsewhere is lost.
         </p>
         {confirm ? (
           <span className="d-inline-flex gap-2">

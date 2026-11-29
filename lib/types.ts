@@ -158,6 +158,23 @@ export interface ProfileDetails {
   liabilities?: LiabilityItem[];
   bankAccounts?: BankAccountItem[];
   incorporationDocs?: IncorporationDoc[];
+  /* ---- feature data (stored here, in the profiles.details JSONB, so
+      it syncs through the existing cloud save/load with no migration
+      and no new tables — see lib/cloud.ts normalizeAppData) ---- */
+  /** Financial-planning budgets (feature: Planning tab). */
+  budgets?: Budget[];
+  /** What-if scenarios (feature: Planning tab). */
+  scenarios?: Scenario[];
+  /** Revenue-recognition schedules (feature: Revenue tab). */
+  revSchedules?: RevSchedule[];
+  /** Imported bank statements, kept for reconciliation. */
+  bankStatements?: BankStatement[];
+  /** Completed reconciliation checks, one per period × kind. */
+  reconRecords?: ReconRecord[];
+  /** Locked accounting periods. */
+  periodLocks?: PeriodLock[];
+  /** Named reports saved from the custom report builder. */
+  savedReports?: SavedReport[];
 }
 
 export interface Customer {
@@ -311,6 +328,137 @@ export interface LedgerEntry {
   debit: number;
   credit: number;
   ref: string;
+}
+
+/* ---------- Financial planning ---------- */
+
+/** A budget line: one chart account, one period. `month` is 0-based
+    (0 = January) and only set when period is "monthly". */
+export interface Budget {
+  id: string;
+  accountCode: string;
+  period: "monthly" | "annual";
+  year: number;
+  month?: number;
+  amount: number;
+}
+
+/** A what-if scenario: percentage shifts applied to trailing actuals. */
+export interface Scenario {
+  id: string;
+  name: string;
+  revenueChangePct: number;
+  expenseChangePct: number;
+}
+
+/* ---------- Revenue recognition (IFRS 15 / ASC 606 style) ---------- */
+
+export type RevMethod = "monthly" | "milestone";
+
+export interface RevScheduleEntry {
+  id: string;
+  date: string; // due date for this slice
+  amount: number;
+  status: "scheduled" | "recognized";
+  ledgerRef?: string;
+}
+
+export interface RevMilestone {
+  id: string;
+  label: string;
+  date: string;
+  amount: number;
+  status: "pending" | "recognized";
+  ledgerRef?: string;
+}
+
+/** A contract's revenue, recognised over time instead of all at once.
+    Created from an invoice: the full amount is first reclassified from
+    the revenue account to Deferred Revenue, then each slice is
+    recognised (Dr Deferred Revenue / Cr Revenue) as it is earned. */
+export interface RevSchedule {
+  id: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  customerName: string;
+  description: string;
+  total: number;
+  method: RevMethod;
+  startDate: string;
+  endDate: string;
+  months: number; // monthly method only
+  deferredAccount: string; // "code name" label
+  revenueAccount: string; // "code name" label
+  entries: RevScheduleEntry[]; // monthly method
+  milestones: RevMilestone[]; // milestone method
+  status: "active" | "cancelled";
+  createdAt: string;
+}
+
+/* ---------- Bank statements & reconciliation ---------- */
+
+/** One line of an imported bank statement. Amount is signed:
+    positive = money in, negative = money out. `matchedLedgerId` is
+    the ledger entry this line was matched to, if any. */
+export interface BankStatementLine {
+  id: string;
+  date: string;
+  description: string;
+  amount: number;
+  matchedLedgerId?: string;
+  status: "matched" | "unmatched";
+}
+
+export interface BankStatement {
+  id: string;
+  name: string; // file name / source
+  importedAt: string;
+  lines: BankStatementLine[];
+}
+
+export type ReconKind = "bank" | "ar" | "ap" | "tieout";
+
+/** A completed reconciliation check for one period (YYYY-MM). */
+export interface ReconRecord {
+  id: string;
+  period: string;
+  kind: ReconKind;
+  statementId?: string;
+  statementBalance?: number;
+  ledgerBalance?: number;
+  difference: number;
+  status: "reconciled" | "outstanding";
+  matchedCount: number;
+  unmatchedCount: number;
+  note?: string;
+  completedAt: string;
+}
+
+/** A locked accounting period. Locked periods reject back-dated
+    edits and postings; unlocking requires a reason, which is logged.
+    Unlocked periods stay in the list as history (`unlockedAt` set). */
+export interface PeriodLock {
+  period: string; // YYYY-MM
+  lockedAt: string;
+  unlockedAt?: string;
+  unlockLog: { at: string; reason: string }[];
+}
+
+/* ---------- Custom report builder ---------- */
+
+export type SavedReportType = "pl" | "bs" | "cashflow" | "trial" | "custom";
+
+export interface SavedReport {
+  id: string;
+  name: string;
+  type: SavedReportType;
+  startDate: string;
+  endDate: string;
+  accountCodes: string[]; // [] = all accounts
+  groupBy: "account" | "type" | "month";
+  sortBy: "name" | "amount-desc" | "amount-asc";
+  columns: string[]; // subset of: account, type, debit, credit, balance
+  createdAt: string;
 }
 
 export interface AppData {

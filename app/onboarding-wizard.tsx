@@ -867,14 +867,14 @@ export function OnboardingWizard({
             hint="The official name on your registration — it goes on legal documents."
             help="Your legal name is the name the business is registered under. For a sole proprietor it's usually your own name; for a corporation it's the name on the certificate of incorporation."
           >
-            <input className="form-control" value={draft.legalName} placeholder="e.g. Atkins International Inc." onChange={(e) => set({ legalName: e.target.value })} />
+            <input className="form-control" value={draft.legalName} placeholder="e.g. Demo Consulting Ltd." onChange={(e) => set({ legalName: e.target.value })} />
           </WF>
           <WF
             label="Operating name"
             hint="The name customers see — often the same as the legal name."
             help="Your operating name (or “trade name”) is what you put on invoices and your website. If you trade under the legal name, just repeat it here."
           >
-            <input className="form-control" value={draft.operatingName} placeholder="e.g. Allied Informatics" onChange={(e) => set({ operatingName: e.target.value })} />
+            <input className="form-control" value={draft.operatingName} placeholder="e.g. Demo Consulting Ltd." onChange={(e) => set({ operatingName: e.target.value })} />
           </WF>
           <PresetSelect
             label="Business type"
@@ -888,17 +888,17 @@ export function OnboardingWizard({
             onOtherChange={(v) => set({ businessTypeOther: v })}
           />
           <WF label="Business address" help="Where the business is based. It prints on invoices so customers know where to find you.">
-            <input className="form-control" value={draft.companyAddress} placeholder="e.g. Suite 3101, 1 Quarrington Lane, North York, ON M3C 0S4" onChange={(e) => set({ companyAddress: e.target.value })} />
+            <input className="form-control" value={draft.companyAddress} placeholder="e.g. 123 Sample Street, Toronto, ON M1M 1M1" onChange={(e) => set({ companyAddress: e.target.value })} />
           </WF>
           <div className="row">
             <div className="col-md-6">
               <WF label="Business phone" help="The number customers and suppliers call you on.">
-                <input className="form-control" value={draft.companyPhone} placeholder="e.g. +1 647-857-8018" onChange={(e) => set({ companyPhone: e.target.value })} />
+                <input className="form-control" value={draft.companyPhone} placeholder="e.g. +1 416-555-0100" onChange={(e) => set({ companyPhone: e.target.value })} />
               </WF>
             </div>
             <div className="col-md-6">
               <WF label="Business email" help="The email for invoices and bills.">
-                <input type="email" className="form-control" value={draft.companyEmail} placeholder="e.g. hello@alliedinformatics.com" onChange={(e) => set({ companyEmail: e.target.value })} />
+                <input type="email" className="form-control" value={draft.companyEmail} placeholder="e.g. hello@democonsulting.example" onChange={(e) => set({ companyEmail: e.target.value })} />
               </WF>
             </div>
           </div>
@@ -929,16 +929,16 @@ export function OnboardingWizard({
       ) : (
         <>
           <WF label="Full name" hint="Your name, as it should appear on your documents." help="This is the name that shows at the top of your personal reports and documents.">
-            <input className="form-control" value={draft.fullName} placeholder="e.g. Rakesh Tumma" onChange={(e) => set({ fullName: e.target.value })} />
+            <input className="form-control" value={draft.fullName} placeholder="e.g. Alex Morgan" onChange={(e) => set({ fullName: e.target.value })} />
           </WF>
           <WF label="Email" help="Where we reach you about your books.">
-            <input type="email" className="form-control" value={draft.email} placeholder="e.g. tumma.rakesh@gmail.com" onChange={(e) => set({ email: e.target.value })} />
+            <input type="email" className="form-control" value={draft.email} placeholder="e.g. alex.morgan@example.com" onChange={(e) => set({ email: e.target.value })} />
           </WF>
           <WF label="Phone" help="A number where you can be reached.">
-            <input className="form-control" value={draft.phone} placeholder="e.g. +1 647-857-8018" onChange={(e) => set({ phone: e.target.value })} />
+            <input className="form-control" value={draft.phone} placeholder="e.g. +1 416-555-0100" onChange={(e) => set({ phone: e.target.value })} />
           </WF>
           <WF label="Address" help="Your home address, for your records.">
-            <input className="form-control" value={draft.address} placeholder="e.g. Suite 3101, 1 Quarrington Lane, North York, ON M3C 0S4" onChange={(e) => set({ address: e.target.value })} />
+            <input className="form-control" value={draft.address} placeholder="e.g. 123 Sample Street, Toronto, ON M1M 1M1" onChange={(e) => set({ address: e.target.value })} />
           </WF>
         </>
       )}
@@ -1257,7 +1257,7 @@ export function OnboardingWizard({
         Only what belongs to the business — not your house or personal car. Small everyday items don&apos;t need
         listing. The value is what it was worth (or what you owed) on your business start date.
       </p>
-      {itemRows<AssetItem>("Assets — what the business owns", draft.assets, ASSET_TYPES, (v) => set({ assets: v }), "e.g. MacBook Pro", "Value")}
+      {itemRows<AssetItem>("Assets — what the business owns", draft.assets, ASSET_TYPES, (v) => set({ assets: v }), "e.g. Laptop", "Value")}
       {itemRows<LiabilityItem>("Liabilities — what the business owes", draft.liabilities, LIABILITY_TYPES, (v) => set({ liabilities: v }), "e.g. Business loan — TD", "Amount owed")}
     </div>
   );
@@ -1295,7 +1295,7 @@ export function OnboardingWizard({
         </div>
         <div className="col-md-6">
           <WF label="Directors" help="The people on the board — one per line or separated by commas.">
-            <input className="form-control" value={draft.directors} placeholder="e.g. Rakesh Tumma" onChange={(e) => set({ directors: e.target.value })} />
+            <input className="form-control" value={draft.directors} placeholder="e.g. Alex Morgan" onChange={(e) => set({ directors: e.target.value })} />
           </WF>
         </div>
       </div>

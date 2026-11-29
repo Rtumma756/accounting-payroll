@@ -81,25 +81,30 @@ export function stubFor(emp: Employee): PayStub {
   return { employeeId: emp.id, name: emp.name, gross, cpp: d.cpp, ei: d.ei, fedTax: d.fedTax, provTax: d.provTax, net };
 }
 
-/* ---------- Demo seed: Allied Informatics (Company profile) ---------- */
+/* ---------- Demo seed: Demo Consulting Ltd. (Company profile) ----------
+   ALL of this is fictional sample data — dummy company, dummy people,
+   dummy clients and round sample figures — so the demo never shows
+   real names, real businesses or real activity. Guest mode never loads
+   it automatically; it only appears when the user explicitly chooses
+   "Load demo data" in Setup. */
 
-export const TARGET_CASH = 86670.55;
-export const TARGET_PAYROLL_GROSS = 26607.69;
-export const TARGET_PAYROLL_NET = 18762.61;
+export const TARGET_CASH = 80000;
+export const TARGET_PAYROLL_GROSS = 26000;
+export const TARGET_PAYROLL_NET = 19000;
 
 const companyDetails: ProfileDetails = {
-  fullName: "Rakesh Tumma",
-  email: "tumma.rakesh@gmail.com",
-  phone: "+1 647-857-8018",
-  address: "Suite 3101, 1 Quarrington Lane, North York, ON M3C 0S4",
+  fullName: "Alex Morgan",
+  email: "alex.morgan@example.com",
+  phone: "+1 416-555-0100",
+  address: "123 Sample Street, Toronto, ON M1M 1M1",
   role: "Owner / Director",
-  legalName: "Atkins International Inc.",
-  operatingName: "Allied Informatics",
-  businessNumber: "11311999RC0001",
-  hstNumber: "81311 1999 RT0001",
-  companyAddress: "Suite 3101, 1 Quarrington Lane, North York, ON M3C 0S4",
-  companyPhone: "+1 647-857-8018",
-  companyEmail: "rakesh@alliedinformatics.com",
+  legalName: "Demo Consulting Ltd.",
+  operatingName: "Demo Consulting Ltd.",
+  businessNumber: "123456789RC0001",
+  hstNumber: "12345 6789 RT0001",
+  companyAddress: "123 Sample Street, Toronto, ON M1M 1M1",
+  companyPhone: "+1 416-555-0100",
+  companyEmail: "hello@democonsulting.example",
   fiscalYearEnd: "December 31",
   payrollAccount: "RP0001",
   currency: "CAD",
@@ -128,35 +133,35 @@ const accounts: Account[] = [
 ];
 
 const customers: Customer[] = [
-  { id: "c1", name: "Merak Systems", email: "accounts@meraksystems.com", phone: "+1 519-555-0142", address: "Guelph, ON" },
-  { id: "c2", name: "Focus Infotech", email: "billing@focusinfotech.com", phone: "+1 416-555-0187", address: "Toronto, ON" },
-  { id: "c3", name: "Go4green", email: "finance@go4green.ca", phone: "+1 905-555-0119", address: "Mississauga, ON" },
-  { id: "c4", name: "SCIC", email: "finance@scic.ca", phone: "+1 613-555-0163", address: "Ottawa, ON" },
+  { id: "c1", name: "Northwind Traders", email: "accounts@northwind.example", phone: "+1 416-555-0142", address: "Toronto, ON" },
+  { id: "c2", name: "Harbourview Logistics", email: "billing@harbourview.example", phone: "+1 416-555-0187", address: "Toronto, ON" },
+  { id: "c3", name: "BlueMountain Media", email: "finance@bluemountain.example", phone: "+1 905-555-0119", address: "Mississauga, ON" },
+  { id: "c4", name: "Lakeside Health Group", email: "finance@lakeside.example", phone: "+1 613-555-0163", address: "Ottawa, ON" },
 ];
 
 const vendors: Vendor[] = [
-  { id: "v1", name: "Bell Canada", email: "billing@bell.ca", phone: "310-BELL", category: "Telecom" },
-  { id: "v2", name: "Microsoft", email: "billing@microsoft.com", phone: "+1 800-555-0148", category: "Software" },
-  { id: "v3", name: "QuickBooks", email: "billing@quickbooks.ca", phone: "+1 800-555-0129", category: "Software" },
-  { id: "v4", name: "Staples", email: "orders@staples.ca", phone: "+1 800-555-0177", category: "Office supplies" },
-  { id: "v5", name: "Rogers", email: "billing@rogers.com", phone: "1-888-ROGERS1", category: "Telecom" },
+  { id: "v1", name: "TrueNorth Telecom", email: "billing@truenorth.example", phone: "+1 416-555-0101", category: "Telecom" },
+  { id: "v2", name: "CloudSuite Software", email: "billing@cloudsuite.example", phone: "+1 416-555-0148", category: "Software" },
+  { id: "v3", name: "LedgerPro Accounting", email: "billing@ledgerpro.example", phone: "+1 416-555-0129", category: "Software" },
+  { id: "v4", name: "Maple Office Supply", email: "orders@mapleoffice.example", phone: "+1 416-555-0177", category: "Office supplies" },
+  { id: "v5", name: "Metro Mobile", email: "billing@metromobile.example", phone: "+1 416-555-0113", category: "Telecom" },
 ];
 
 const products: Product[] = [
-  { id: "p1", name: "OIC Integration", description: "Oracle Integration Cloud delivery", price: 8500, taxable: true },
-  { id: "p2", name: "Boomi Support", description: "Monthly Boomi platform support", price: 7200, taxable: true },
-  { id: "p3", name: "EBS Support", description: "Oracle EBS support hours", price: 6400, taxable: true },
-  { id: "p4", name: "PMO Consulting", description: "Program management office consulting", price: 5600, taxable: true },
-  { id: "p5", name: "Integration Review", description: "Integration architecture review", price: 3800, taxable: true },
+  { id: "p1", name: "Website Development", description: "Website build and launch", price: 8500, taxable: true },
+  { id: "p2", name: "Monthly IT Support", description: "Monthly IT support retainer", price: 7200, taxable: true },
+  { id: "p3", name: "Cloud Migration", description: "Cloud migration hours", price: 6400, taxable: true },
+  { id: "p4", name: "Business Consulting", description: "Business consulting", price: 5600, taxable: true },
+  { id: "p5", name: "Systems Review", description: "Systems and process review", price: 3800, taxable: true },
 ];
 
 const employees: Employee[] = [
-  { id: "e1", name: "Rakesh Tumma", email: "rakesh@alliedinformatics.com", role: "Owner / Director", type: "salary", salary: 6500, hourlyRate: 0, hours: 0 },
-  { id: "e2", name: "Padmaja Penmatsa", email: "padmaja@alliedinformatics.com", role: "Operations Lead", type: "salary", salary: 5200, hourlyRate: 0, hours: 0 },
-  { id: "e3", name: "Nagendra Kumar", email: "nagendra@alliedinformatics.com", role: "Integration Consultant", type: "salary", salary: 4800, hourlyRate: 0, hours: 0 },
-  { id: "e4", name: "Aleksandar Tanasic", email: "aleksandar@alliedinformatics.com", role: "Developer", type: "salary", salary: 4100, hourlyRate: 0, hours: 0 },
-  { id: "e5", name: "Sravan Kumar", email: "sravan@example.com", role: "Support Analyst", type: "hourly", salary: 0, hourlyRate: 20, hours: 160 },
-  { id: "e6", name: "Priya Sharma", email: "priya@example.com", role: "Contract Bookkeeper", type: "contractor", salary: 2807.69, hourlyRate: 0, hours: 0 },
+  { id: "e1", name: "Alex Morgan", email: "alex.morgan@democonsulting.example", role: "Owner / Director", type: "salary", salary: 6000, hourlyRate: 0, hours: 0 },
+  { id: "e2", name: "Jordan Lee", email: "jordan.lee@democonsulting.example", role: "Operations Lead", type: "salary", salary: 5000, hourlyRate: 0, hours: 0 },
+  { id: "e3", name: "Casey Patel", email: "casey.patel@democonsulting.example", role: "Consultant", type: "salary", salary: 4500, hourlyRate: 0, hours: 0 },
+  { id: "e4", name: "Sam Rivera", email: "sam.rivera@democonsulting.example", role: "Developer", type: "salary", salary: 4000, hourlyRate: 0, hours: 0 },
+  { id: "e5", name: "Taylor Nguyen", email: "taylor.nguyen@democonsulting.example", role: "Support Analyst", type: "hourly", salary: 0, hourlyRate: 25, hours: 160 },
+  { id: "e6", name: "Jamie Chen", email: "jamie.chen@democonsulting.example", role: "Contract Bookkeeper", type: "contractor", salary: 2500, hourlyRate: 0, hours: 0 },
 ];
 
 function inv(
@@ -215,7 +220,7 @@ function bill(
 
 /** Build the November pay run. Stubs use the simplified CRA-bracket
     estimate, then a proportional top-up to tax so the demo totals land
-    exactly on gross $26,607.69 / net $18,762.61. */
+    exactly on gross $26,000 / net $19,000. */
 function buildPayRun(period: string, date: string, status: PayRun["status"], id: string): PayRun {
   const stubs: PayStub[] = employees.map(stubFor);
   const gross = round2(stubs.reduce((s, x) => s + x.gross, 0));
@@ -235,24 +240,24 @@ function buildPayRun(period: string, date: string, status: PayRun["status"], id:
 
 export function seedCompany(): AppData {
   const invoices: Invoice[] = [
-    inv("INV-1001", "c1", "2026-11-03", "2026-12-03", "OIC Integration — Phase 2", 8500, "Paid"),
-    inv("INV-1002", "c2", "2026-11-05", "2026-12-05", "Boomi Support — July", 7200, "Paid"),
-    inv("INV-1003", "c3", "2026-11-07", "2026-12-07", "EBS Support — August", 6400, "Paid"),
-    inv("INV-1004", "c4", "2026-11-10", "2026-12-10", "PMO Consulting — September", 5600, "Paid"),
-    inv("INV-1005", "c1", "2026-11-18", "2026-12-18", "Integration Review", 3800, "Unpaid"),
+    inv("INV-1001", "c1", "2026-11-03", "2026-12-03", "Website Development — Phase 2", 8500, "Paid"),
+    inv("INV-1002", "c2", "2026-11-05", "2026-12-05", "Monthly IT Support — July", 7200, "Paid"),
+    inv("INV-1003", "c3", "2026-11-07", "2026-12-07", "Cloud Migration — August", 6400, "Paid"),
+    inv("INV-1004", "c4", "2026-11-10", "2026-12-10", "Business Consulting — September", 5600, "Paid"),
+    inv("INV-1005", "c1", "2026-11-18", "2026-12-18", "Systems Review", 3800, "Unpaid"),
     inv("INV-1006", "c2", "2026-11-24", "2026-12-24", "Support — October", 2800, "Unpaid"),
   ];
   const bills: Bill[] = [
     bill("BILL-2001", "v1", "2026-11-02", "2026-12-02", "Internet & phone — November", 1900, "Paid", "5300 Software & Subscriptions"),
-    bill("BILL-2002", "v2", "2026-11-04", "2026-12-04", "Microsoft 365 — November", 1770, "Paid", "5300 Software & Subscriptions"),
-    bill("BILL-2003", "v3", "2026-11-06", "2026-12-06", "QuickBooks subscription — November", 2400, "Paid", "5300 Software & Subscriptions"),
+    bill("BILL-2002", "v2", "2026-11-04", "2026-12-04", "CloudSuite subscription — November", 1770, "Paid", "5300 Software & Subscriptions"),
+    bill("BILL-2003", "v3", "2026-11-06", "2026-12-06", "LedgerPro subscription — November", 2400, "Paid", "5300 Software & Subscriptions"),
     bill("BILL-2004", "v4", "2026-11-12", "2026-12-12", "Office supplies", 1500, "Unpaid", "5200 Office Expenses"),
     bill("BILL-2005", "v5", "2026-11-15", "2026-12-15", "Mobile — November", 1300, "Unpaid", "5300 Software & Subscriptions"),
   ];
   const expenses: Expense[] = [
     { id: uid("exp"), date: "2026-11-09", description: "Client visit — travel", category: "Travel", amount: 450, account: "5400 Travel & Meals" },
     { id: uid("exp"), date: "2026-11-14", description: "Team lunch", category: "Meals", amount: 120, account: "5400 Travel & Meals" },
-    { id: uid("exp"), date: "2026-11-20", description: "Zoom subscription", category: "Software", amount: 89, account: "5300 Software & Subscriptions" },
+    { id: uid("exp"), date: "2026-11-20", description: "Video conferencing — November", category: "Software", amount: 89, account: "5300 Software & Subscriptions" },
   ];
 
   const novRun = buildPayRun("November 2026", "2026-11-27", "Paid", "pr-nov");
@@ -373,14 +378,14 @@ export function emptyData(profile: ProfileKey): AppData {
   };
 }
 
-/* ---------- Personal profile: light sample ---------- */
+/* ---------- Personal profile: light sample (also fictional) ---------- */
 
 export function seedPersonal(): AppData {
   const details: ProfileDetails = {
-    fullName: "Rakesh Tumma",
-    email: "tumma.rakesh@gmail.com",
-    phone: "+1 647-857-8018",
-    address: "Suite 3101, 1 Quarrington Lane, North York, ON M3C 0S4",
+    fullName: "Alex Morgan",
+    email: "alex.morgan@example.com",
+    phone: "+1 416-555-0100",
+    address: "123 Sample Street, Toronto, ON M1M 1M1",
     role: "Individual",
     legalName: "",
     operatingName: "",
@@ -399,8 +404,8 @@ export function seedPersonal(): AppData {
   };
   post("2026-11-01", "Opening balance", "1000 Cash — Bank", 12000, 0, "OPEN");
   post("2026-11-01", "Opening balance", "3000 Owner's Equity", 0, 12000, "OPEN");
-  post("2026-11-15", "Salary — Merak Systems", "1000 Cash — Bank", 6500, 0, "PAY");
-  post("2026-11-15", "Salary — Merak Systems", "4000 Consulting Revenue", 0, 6500, "PAY");
+  post("2026-11-15", "Salary — Demo Consulting Ltd.", "1000 Cash — Bank", 6000, 0, "PAY");
+  post("2026-11-15", "Salary — Demo Consulting Ltd.", "4000 Consulting Revenue", 0, 6000, "PAY");
   post("2026-11-01", "Rent — November", "5200 Office Expenses", 2400, 0, "EXP");
   post("2026-11-01", "Rent — November", "1000 Cash — Bank", 0, 2400, "EXP");
   post("2026-11-08", "Groceries", "5200 Office Expenses", 320, 0, "EXP");
@@ -411,7 +416,7 @@ export function seedPersonal(): AppData {
   return {
     details,
     customers: [],
-    vendors: [{ id: "v1", name: "Landlord — One Crosstown", email: "", phone: "647-438-8110", category: "Housing" }],
+    vendors: [{ id: "v1", name: "Landlord — Sample Apartments", email: "", phone: "+1 416-555-0199", category: "Housing" }],
     products: [],
     accounts: accounts.map((a) => ({ ...a })),
     employees: [],
@@ -423,7 +428,7 @@ export function seedPersonal(): AppData {
       { id: uid("exp"), date: "2026-11-12", description: "Car insurance", category: "Transport", amount: 210, account: "5200 Office Expenses" },
     ],
     transactions: [
-      { id: uid("tx"), date: "2026-11-15", account: "1000 Cash — Bank", description: "Salary — Merak Systems", amount: 6500, kind: "income", category: "Salary" },
+      { id: uid("tx"), date: "2026-11-15", account: "1000 Cash — Bank", description: "Salary — Demo Consulting Ltd.", amount: 6000, kind: "income", category: "Salary" },
       { id: uid("tx"), date: "2026-11-01", account: "1000 Cash — Bank", description: "Rent — November", amount: 2400, kind: "expense", category: "Housing" },
       { id: uid("tx"), date: "2026-11-08", account: "1000 Cash — Bank", description: "Groceries", amount: 320, kind: "expense", category: "Food" },
     ],

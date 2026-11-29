@@ -29,12 +29,14 @@ lives in the browser (localStorage).
 
 ## Demo data
 
-Seeded once with demo company "Allied Informatics": 19 accounts, 6 invoices,
-5 bills, 6 employees, 1 paid November pay run (gross $26,607.69 / net
-$18,762.61), cash $86,670.55, HST collected $4,459 / owing $3,305.90, demo
+Seeded once with demo company "Demo Consulting Ltd." — every name, company and figure in the demo is fictional sample data: 19 accounts, 6 invoices,
+5 bills, 6 employees, 1 paid November pay run (gross $26,000 / net
+$19,000), cash $80,000, HST collected $4,459 / owing $3,305.90, demo
 remittance due Dec 15, 2026. Every seeded row is editable or deletable, and
 "Reset demo data" restores the seed. Payroll tax figures are estimates from
-simplified CRA brackets — verify before remitting.
+simplified CRA brackets — verify before remitting. Guest mode never loads the
+demo automatically — it only appears when the user explicitly chooses
+"Load demo data".
 
 ## Run
 

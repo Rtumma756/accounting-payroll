@@ -37,9 +37,22 @@ type Db = SupabaseClient;
  */
 export function normalizeAppData(d: AppData): AppData {
   const arr = <T,>(v: T[] | undefined | null): T[] => (Array.isArray(v) ? v : []);
+  // Feature data lives in details (see types.ts): older copies predate
+  // it, so default every new array to [] here — the same repair rule
+  // as invoices/bills above.
+  const details = {
+    ...d.details,
+    budgets: arr(d.details.budgets),
+    scenarios: arr(d.details.scenarios),
+    revSchedules: arr(d.details.revSchedules),
+    bankStatements: arr(d.details.bankStatements),
+    reconRecords: arr(d.details.reconRecords),
+    periodLocks: arr(d.details.periodLocks),
+    savedReports: arr(d.details.savedReports),
+  };
   return {
     ...d,
-    details: { ...d.details },
+    details,
     customers: arr(d.customers),
     vendors: arr(d.vendors),
     products: arr(d.products),
