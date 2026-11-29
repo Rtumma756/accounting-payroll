@@ -1,0 +1,266 @@
+/**
+ * Cloud data layer: Supabase Postgres (one table per entity, row-level
+ * security so every user only ever sees their own rows) + Supabase Storage
+ * for image files.
+ *
+ * The app keeps its in-memory AppData model exactly as-is; this module
+ * translates between AppData and the normalized tables on load/save.
+ * Images are NEVER stored as data URLs in the database: the file bytes go
+ * to the `attachments` Storage bucket and only the storage path is kept in
+ * the `attachments` table. The bucket is PRIVATE, so in-memory
+ * Attachment.dataUrl holds a time-limited signed URL (7 days) derived from
+ * the storage path — or a local data URL for a freshly attached image that
+ * has not been uploaded yet.
+ */
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type {
+  AppData,
+  Attachment,
+  Bill,
+  Invoice,
+  ProfileDetails,
+  ProfileKey,
+} from "./types";
+import { seedCompany, seedPersonal } from "./seed";
+
+export const ATTACHMENTS_BUCKET = "attachments";
+
+type Db = SupabaseClient;
+
+function rowBase(userId: string, profile: ProfileKey) {
+  return { user_id: userId, profile_key: profile };
+}
+
+async function replaceTable<T extends Record<string, unknown>>(
+  db: Db,
+  table: string,
+  userId: string,
+  profile: ProfileKey,
+  rows: T[]
+): Promise<void> {
+  const del = await db.from(table).delete().eq("user_id", userId).eq("profile_key", profile);
+  if (del.error) throw new Error(`Could not clear ${table}: ${del.error.message}`);
+  if (rows.length === 0) return;
+  const ins = await db.from(table).insert(rows as never);
+  if (ins.error) throw new Error(`Could not save ${table}: ${ins.error.message}`);
+}
+
+/** Signed URL for an attachment in the private bucket (valid 7 days). */
+export async function attachmentSignedUrl(db: Db, storagePath: string): Promise<string> {
+  const { data, error } = await db.storage.from(ATTACHMENTS_BUCKET).createSignedUrl(storagePath, 60 * 60 * 24 * 7);
+  if (error || !data?.signedUrl) return "";
+  return data.signedUrl;
+}
+
+/** Backwards-compatible name: resolves to a signed URL. */
+export const attachmentPublicUrl = attachmentSignedUrl;
+
+function isDataUrl(u: string): boolean {
+  return u.startsWith("data:");
+}
+
+/** Upload a freshly attached image (currently a data URL) to Storage. Returns the storage path. */
+export async function uploadAttachmentImage(
+  db: Db,
+  userId: string,
+  profile: ProfileKey,
+  ownerType: "invoice" | "bill",
+  ownerId: string,
+  att: Attachment
+): Promise<string> {
+  const path = `${userId}/${profile}/${ownerType}/${ownerId}/${att.id}.jpg`;
+  const res = await fetch(att.dataUrl);
+  const blob = await res.blob();
+  const up = await db.storage.from(ATTACHMENTS_BUCKET).upload(path, blob, {
+    contentType: "image/jpeg",
+    upsert: true,
+  });
+  if (up.error) throw new Error(`Could not upload ${att.name}: ${up.error.message}`);
+  return path;
+}
+
+/**
+ * Load one profile's books from the cloud. Returns null when the account
+ * has no data for this profile yet (fresh account → seed it).
+ */
+export async function loadCloudData(db: Db, userId: string, profile: ProfileKey): Promise<AppData | null> {
+  const [prof, customers, vendors, products, accounts, employees, invoices, bills, expenses, txns, payRuns, ledger, atts] =
+    await Promise.all([
+      db.from("profiles").select("details").eq("user_id", userId).eq("profile_key", profile).maybeSingle(),
+      db.from("customers").select("*").eq("user_id", userId).eq("profile_key", profile),
+      db.from("vendors").select("*").eq("user_id", userId).eq("profile_key", profile),
+      db.from("products").select("*").eq("user_id", userId).eq("profile_key", profile),
+      db.from("accounts").select("*").eq("user_id", userId).eq("profile_key", profile),
+      db.from("employees").select("*").eq("user_id", userId).eq("profile_key", profile),
+      db.from("invoices").select("*").eq("user_id", userId).eq("profile_key", profile),
+      db.from("bills").select("*").eq("user_id", userId).eq("profile_key", profile),
+      db.from("expenses").select("*").eq("user_id", userId).eq("profile_key", profile),
+      db.from("transactions").select("*").eq("user_id", userId).eq("profile_key", profile),
+      db.from("pay_runs").select("*").eq("user_id", userId).eq("profile_key", profile),
+      db.from("ledger_entries").select("*").eq("user_id", userId).eq("profile_key", profile).order("date", { ascending: true }),
+      db.from("attachments").select("*").eq("user_id", userId).eq("profile_key", profile),
+    ]);
+  for (const [name, res] of [
+    ["profiles", prof],
+    ["customers", customers],
+    ["vendors", vendors],
+    ["products", products],
+    ["accounts", accounts],
+    ["employees", employees],
+    ["invoices", invoices],
+    ["bills", bills],
+    ["expenses", expenses],
+    ["transactions", txns],
+    ["pay_runs", payRuns],
+    ["ledger_entries", ledger],
+    ["attachments", atts],
+  ] as const) {
+    if (res.error) throw new Error(`Could not load ${name}: ${res.error.message}`);
+  }
+  if (!prof.data) return null;
+  const details = prof.data.details as ProfileDetails;
+
+  const attsByOwner = new Map<string, Attachment[]>();
+  const urlJobs: Promise<void>[] = [];
+  for (const a of atts.data ?? []) {
+    const att: Attachment = {
+      id: a.id,
+      name: a.name,
+      dataUrl: "",
+      addedAt: a.added_at,
+      ocrText: a.ocr_text ?? undefined,
+      storagePath: a.storage_path ?? undefined,
+    };
+    if (a.storage_path) {
+      urlJobs.push(
+        attachmentSignedUrl(db, a.storage_path).then((u) => {
+          att.dataUrl = u;
+        })
+      );
+    }
+    const key = `${a.owner_type}:${a.owner_id}`;
+    const list = attsByOwner.get(key) ?? [];
+    list.push(att);
+    attsByOwner.set(key, list);
+  }
+  await Promise.all(urlJobs);
+
+  const data: AppData = {
+    details,
+    customers: (customers.data ?? []).map((c) => ({ id: c.id, name: c.name, email: c.email ?? "", phone: c.phone ?? "", address: c.address ?? "" })),
+    vendors: (vendors.data ?? []).map((v) => ({ id: v.id, name: v.name, email: v.email ?? "", phone: v.phone ?? "", category: v.category ?? "" })),
+    products: (products.data ?? []).map((p) => ({ id: p.id, name: p.name, description: p.description ?? "", price: p.price, taxable: p.taxable })),
+    accounts: (accounts.data ?? []).map((a) => ({ id: a.id, code: a.code, name: a.name, type: a.type })),
+    employees: (employees.data ?? []).map((e) => ({
+      id: e.id, name: e.name, email: e.email ?? "", role: e.role ?? "", type: e.type,
+      salary: e.salary, hourlyRate: e.hourly_rate, hours: e.hours,
+    })),
+    invoices: (invoices.data ?? []).map((i): Invoice => ({
+      id: i.id, number: i.number, customerId: i.customer_id, date: i.date, dueDate: i.due_date,
+      lines: (i.lines as Invoice["lines"]) ?? [], subtotal: i.subtotal, hst: i.hst, total: i.total,
+      status: i.status, attachments: attsByOwner.get(`invoice:${i.id}`) ?? [], source: i.source ?? undefined,
+    })),
+    bills: (bills.data ?? []).map((b): Bill => ({
+      id: b.id, number: b.number, vendorId: b.vendor_id, date: b.date, dueDate: b.due_date,
+      description: b.description, subtotal: b.subtotal, hst: b.hst, total: b.total, status: b.status,
+      expenseAccount: b.expense_account, attachments: attsByOwner.get(`bill:${b.id}`) ?? [], source: b.source ?? undefined,
+    })),
+    expenses: (expenses.data ?? []).map((e) => ({ id: e.id, date: e.date, description: e.description, category: e.category ?? "", amount: e.amount, account: e.account })),
+    transactions: (txns.data ?? []).map((t) => ({ id: t.id, date: t.date, account: t.account, description: t.description, amount: t.amount, kind: t.kind, category: t.category ?? "", source: t.source ?? undefined })),
+    payRuns: (payRuns.data ?? []).map((r) => ({ id: r.id, period: r.period, date: r.date, status: r.status, stubs: (r.stubs as never) ?? [], gross: r.gross, net: r.net })),
+    ledger: (ledger.data ?? []).map((l) => ({ id: l.id, date: l.date, description: l.description, account: l.account, debit: l.debit, credit: l.credit, ref: l.ref ?? "" })),
+  };
+  return data;
+}
+
+/**
+ * Save one profile's books to the cloud. Uploads any attached images that
+ * still only exist as data URLs, then replaces each table's rows for this
+ * profile. Returns the data with storage paths filled in (callers should
+ * keep using the returned copy).
+ */
+export async function saveCloudData(db: Db, userId: string, profile: ProfileKey, data: AppData): Promise<AppData> {
+  // 1. Upload pending images.
+  const uploads: { att: Attachment; ownerType: "invoice" | "bill"; ownerId: string }[] = [];
+  for (const inv of data.invoices) {
+    for (const a of inv.attachments) {
+      if (!a.storagePath && a.dataUrl && isDataUrl(a.dataUrl)) uploads.push({ att: a, ownerType: "invoice", ownerId: inv.id });
+    }
+  }
+  for (const b of data.bills) {
+    for (const a of b.attachments) {
+      if (!a.storagePath && a.dataUrl && isDataUrl(a.dataUrl)) uploads.push({ att: a, ownerType: "bill", ownerId: b.id });
+    }
+  }
+  const next: AppData = JSON.parse(JSON.stringify(data));
+  for (const u of uploads) {
+    const path = await uploadAttachmentImage(db, userId, profile, u.ownerType, u.ownerId, u.att);
+    const list =
+      u.ownerType === "invoice"
+        ? next.invoices.find((i) => i.id === u.ownerId)?.attachments
+        : next.bills.find((b) => b.id === u.ownerId)?.attachments;
+    const target = list?.find((a) => a.id === u.att.id);
+    if (target) {
+      target.storagePath = path;
+      target.dataUrl = await attachmentSignedUrl(db, path);
+    }
+  }
+
+  // 2. Upsert the profile row (details).
+  const prof = await db.from("profiles").upsert({ ...rowBase(userId, profile), details: next.details, updated_at: new Date().toISOString() });
+  if (prof.error) throw new Error(`Could not save profile: ${prof.error.message}`);
+
+  // 3. Replace each child table.
+  const base = rowBase(userId, profile);
+  await replaceTable(db, "customers", userId, profile, next.customers.map((c) => ({ ...base, ...c })));
+  await replaceTable(db, "vendors", userId, profile, next.vendors.map((v) => ({ ...base, ...v })));
+  await replaceTable(db, "products", userId, profile, next.products.map((p) => ({ ...base, ...p })));
+  await replaceTable(db, "accounts", userId, profile, next.accounts.map((a) => ({ ...base, ...a })));
+  await replaceTable(db, "employees", userId, profile, next.employees.map((e) => ({
+    ...base, id: e.id, name: e.name, email: e.email, role: e.role, type: e.type,
+    salary: e.salary, hourly_rate: e.hourlyRate, hours: e.hours,
+  })));
+  await replaceTable(db, "invoices", userId, profile, next.invoices.map((i) => ({
+    ...base, id: i.id, number: i.number, customer_id: i.customerId, date: i.date, due_date: i.dueDate,
+    lines: i.lines, subtotal: i.subtotal, hst: i.hst, total: i.total, status: i.status, source: i.source ?? null,
+  })));
+  await replaceTable(db, "bills", userId, profile, next.bills.map((b) => ({
+    ...base, id: b.id, number: b.number, vendor_id: b.vendorId, date: b.date, due_date: b.dueDate,
+    description: b.description, subtotal: b.subtotal, hst: b.hst, total: b.total, status: b.status,
+    expense_account: b.expenseAccount, source: b.source ?? null,
+  })));
+  await replaceTable(db, "expenses", userId, profile, next.expenses.map((e) => ({ ...base, ...e })));
+  await replaceTable(db, "transactions", userId, profile, next.transactions.map((t) => ({ ...base, ...t })));
+  await replaceTable(db, "pay_runs", userId, profile, next.payRuns.map((r) => ({
+    ...base, id: r.id, period: r.period, date: r.date, status: r.status, stubs: r.stubs, gross: r.gross, net: r.net,
+  })));
+  await replaceTable(db, "ledger_entries", userId, profile, next.ledger.map((l) => ({ ...base, ...l })));
+  const attRows = [
+    ...next.invoices.flatMap((i) =>
+      i.attachments.map((a) => ({
+        ...base, id: a.id, owner_type: "invoice", owner_id: i.id, name: a.name,
+        storage_path: a.storagePath ?? null, size_bytes: null, added_at: a.addedAt, ocr_text: a.ocrText ?? null,
+      }))
+    ),
+    ...next.bills.flatMap((b) =>
+      b.attachments.map((a) => ({
+        ...base, id: a.id, owner_type: "bill", owner_id: b.id, name: a.name,
+        storage_path: a.storagePath ?? null, size_bytes: null, added_at: a.addedAt, ocr_text: a.ocrText ?? null,
+      }))
+    ),
+  ];
+  await replaceTable(db, "attachments", userId, profile, attRows);
+  return next;
+}
+
+/** Does the cloud already hold data for this profile? */
+export async function hasCloudData(db: Db, userId: string, profile: ProfileKey): Promise<boolean> {
+  const res = await db.from("profiles").select("user_id").eq("user_id", userId).eq("profile_key", profile).maybeSingle();
+  if (res.error) throw new Error(`Could not check cloud data: ${res.error.message}`);
+  return res.data !== null;
+}
+
+/** The demo books a fresh account starts with. */
+export function seedFor(profile: ProfileKey): AppData {
+  return profile === "company" ? seedCompany() : seedPersonal();
+}

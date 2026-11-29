@@ -72,6 +72,22 @@ export interface InvoiceLine {
   rate: number;
 }
 
+/** A photo attached to a bill or invoice (receipt, supplier invoice, etc.).
+    Stored as a downscaled JPEG data URL alongside the record, so it
+    survives reloads with the bill/invoice it belongs to. */
+export interface Attachment {
+  id: string;
+  name: string;
+  /** Downscaled JPEG data URL (max ~1200px on the long edge). */
+  dataUrl: string;
+  addedAt: string; // ISO date
+  /** OCR text read from this image, when the user ran "Read details". */
+  ocrText?: string;
+  /** Supabase Storage path (cloud accounts only). When set, the image file
+      lives in Storage and dataUrl is the public URL, not embedded bytes. */
+  storagePath?: string;
+}
+
 export interface Invoice {
   id: string;
   number: string;
@@ -83,6 +99,9 @@ export interface Invoice {
   hst: number;
   total: number;
   status: "Unpaid" | "Paid" | "Overdue";
+  attachments: Attachment[];
+  /** Where this record came from, e.g. "Imported from bills-nov.xlsx". */
+  source?: string;
 }
 
 export interface Bill {
@@ -97,6 +116,9 @@ export interface Bill {
   total: number;
   status: "Unpaid" | "Paid";
   expenseAccount: string;
+  attachments: Attachment[];
+  /** Where this record came from, e.g. "Imported from bills-nov.xlsx". */
+  source?: string;
 }
 
 export interface Expense {
@@ -116,6 +138,8 @@ export interface Txn {
   amount: number;
   kind: "income" | "expense";
   category: string;
+  /** Where this record came from, e.g. "Bank statement import — RBC Nov 2026.csv". */
+  source?: string;
 }
 
 export interface PayStub {

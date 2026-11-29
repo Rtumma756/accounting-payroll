@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type {
   Account,
   AppData,
+  Attachment,
   Bill,
   Customer,
   Employee,
@@ -19,6 +20,33 @@ import type {
   Vendor,
 } from "@/lib/types";
 import { fmt, HST_RATE, round2, uid } from "@/lib/types";
+import { dataUrlBytes, formatBytes, makeAttachment, processImageFile } from "@/lib/attachments";
+import {
+  parseBankCsv,
+  bankCsvRowsWithMapping,
+  parseInvoiceText,
+  parseStatementText,
+  type CsvColumn,
+  type ParsedInvoiceDoc,
+  type ParsedStatementRow,
+} from "@/lib/extract";
+import { runOcr } from "@/lib/ocr";
+import {
+  detectColumns,
+  documentTextToCandidates,
+  flagDuplicates,
+  gridToCandidates,
+  parseDocxFile,
+  parsePdfFile,
+  parseSpreadsheetFile,
+  type CandidateKind,
+  type CandidateRecord,
+  type ColumnRole,
+  type ImportColumn,
+} from "@/lib/importers";
+import { supabase, supabaseConfigured } from "@/lib/supabase";
+import { loadCloudData, saveCloudData, seedFor } from "@/lib/cloud";
+import type { User } from "@supabase/supabase-js";
 import { grossFor, seedCompany, seedPersonal, stubFor } from "@/lib/seed";
 
 type Tab = "overview" | "sales" | "expenses" | "books" | "payroll" | "reports" | "setup";
@@ -32,9 +60,11 @@ type ModalState =
   | { kind: "invoice"; id?: string }
   | { kind: "bill"; id?: string }
   | { kind: "expense"; id?: string }
-  | { kind: "txn" };
+  | { kind: "txn" }
+  | { kind: "statement-import" }
+  | { kind: "import-records" };
 
-type DocState = { kind: "invoice"; id: string } | { kind: "stub"; runId: string; employeeId: string };
+type DocState = { kind: "invoice"; id: string } | { kind: "bill"; id: string } | { kind: "stub"; runId: string; employeeId: string };
 
 const KEY = (p: ProfileKey) => `ap-${p}-v1`;
 
@@ -52,6 +82,17 @@ function loadProfile(p: ProfileKey): AppData {
     /* storage unavailable */
   }
   return d;
+}
+
+/** Browser copy only — no seeding. Used to offer migration on first sign-in. */
+function readLocalProfile(p: ProfileKey): AppData | null {
+  try {
+    const raw = localStorage.getItem(KEY(p));
+    if (raw) return JSON.parse(raw) as AppData;
+  } catch {
+    /* ignore */
+  }
+  return null;
 }
 
 function monthLabel(iso: string): string {
@@ -207,6 +248,107 @@ function Stepper({ steps, current }: { steps: string[]; current: number }) {
   );
 }
 
+/* ---------- account sign-in (Supabase Auth) ---------- */
+
+function AuthCard({ onLocal }: { onLocal: () => void }) {
+  const [mode, setMode] = useState<"in" | "up">("in");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!supabase) return;
+    setError("");
+    setNotice("");
+    if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
+      setError("Enter a valid email address.");
+      return;
+    }
+    if (password.length < 6) {
+      setError("Password must be at least 6 characters.");
+      return;
+    }
+    setBusy(true);
+    try {
+      if (mode === "up") {
+        const { data, error: err } = await supabase.auth.signUp({ email: email.trim(), password });
+        if (err) throw err;
+        if (data.session) {
+          // Signed in immediately (email confirmation off).
+          return;
+        }
+        setNotice("Account created — check your email to confirm it, then sign in.");
+      } else {
+        const { error: err } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+        if (err) throw err;
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sign-in failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <main className="container py-5" style={{ maxWidth: 480 }}>
+      <div className="card p-4 shadow-sm">
+        <h1 className="h4">Accounting &amp; Payroll</h1>
+        <p className="text-muted">
+          Sign in to keep your books in your account — synced across devices, safe if you clear the
+          browser or change phones.
+        </p>
+        {!supabaseConfigured && (
+          <div className="alert alert-warning">
+            Account sign-in is being set up — for now your records are saved in this browser only.
+          </div>
+        )}
+        <form onSubmit={submit}>
+          <div className="mb-3">
+            <label className="form-label" htmlFor="auth-email">Email</label>
+            <input
+              id="auth-email"
+              type="email"
+              className="form-control"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              autoComplete="email"
+              autoFocus
+            />
+          </div>
+          <div className="mb-3">
+            <label className="form-label" htmlFor="auth-password">Password</label>
+            <input
+              id="auth-password"
+              type="password"
+              className="form-control"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoComplete={mode === "up" ? "new-password" : "current-password"}
+            />
+          </div>
+          {error && <div className="alert alert-danger py-2">{error}</div>}
+          {notice && <div className="alert alert-info py-2">{notice}</div>}
+          <button type="submit" className="btn btn-primary w-100" disabled={busy || !supabaseConfigured}>
+            {busy ? "Please wait…" : mode === "up" ? "Create account" : "Sign in"}
+          </button>
+        </form>
+        <div className="d-flex justify-content-between mt-3">
+          <button type="button" className="btn btn-link p-0" onClick={() => setMode(mode === "in" ? "up" : "in")}>
+            {mode === "in" ? "No account yet? Create one" : "Already have an account? Sign in"}
+          </button>
+        </div>
+        <hr />
+        <button type="button" className="btn btn-outline-secondary w-100" onClick={onLocal}>
+          Continue without an account — records stay in this browser only
+        </button>
+      </div>
+    </main>
+  );
+}
+
 export default function Home() {
   const [profile, setProfile] = useState<ProfileKey>("company");
   const [data, setData] = useState<AppData | null>(null);
@@ -218,10 +360,162 @@ export default function Home() {
   const [toasts, setToasts] = useState<{ id: string; text: string; kind: string }[]>([]);
   const [theme, setTheme] = useState<"light" | "dark" | "auto">("auto");
 
+  /* ---------- accounts (Supabase) ---------- */
+  const [user, setUser] = useState<User | null>(null);
+  const [authState, setAuthState] = useState<"loading" | "auth" | "ready">("loading");
+  const [cloudStatus, setCloudStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [migration, setMigration] = useState<AppData | null>(null);
+  const dataRef = useRef<AppData | null>(null);
+  const userRef = useRef<User | null>(null);
+  const profileRef = useRef<ProfileKey>(profile);
+  const cloudTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+  useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
+
   const showToast = (text: string, kind: "success" | "danger" | "info" = "success") => {
     const id = uid("toast");
     setToasts((t) => [...t, { id, text, kind }]);
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
+  };
+
+  /* Sign-in state: when Supabase is configured, the session decides whether
+     the books come from the cloud or the browser. Without env vars the app
+     stays in local mode and shows a "being set up" notice. */
+  useEffect(() => {
+    if (!supabaseConfigured || !supabase) {
+      setAuthState("ready");
+      return;
+    }
+    let cancelled = false;
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (cancelled) return;
+      setUser(session?.user ?? null);
+      setAuthState(session ? "ready" : "auth");
+    });
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null);
+      setAuthState(session ? "ready" : "auth");
+    });
+    return () => {
+      cancelled = true;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  const loadProfileData = async (p: ProfileKey, u: User | null) => {
+    setData(null);
+    setMigration(null);
+    if (u && supabase) {
+      try {
+        const cloud = await loadCloudData(supabase, u.id, p);
+        if (cloud) {
+          dataRef.current = cloud;
+          setData(cloud);
+          try {
+            localStorage.setItem(KEY(p), JSON.stringify(cloud));
+          } catch {
+            /* ignore */
+          }
+          setCloudStatus("saved");
+          return;
+        }
+        // Fresh account: offer to move this browser's records in first.
+        const local = readLocalProfile(p);
+        if (local && (local.invoices.length > 0 || local.bills.length > 0 || local.transactions.length > 0)) {
+          dataRef.current = local;
+          setData(local);
+          setMigration(local);
+          return;
+        }
+        const fresh = seedFor(p);
+        dataRef.current = fresh;
+        setData(fresh);
+        await saveCloudData(supabase, u.id, p, fresh);
+        setCloudStatus("saved");
+      } catch (e) {
+        showToast(e instanceof Error ? `Could not load your account data: ${e.message}` : "Could not load your account data.", "danger");
+        setData(loadProfile(p));
+      }
+    } else {
+      setData(loadProfile(p));
+    }
+  };
+
+  const syncCloud = async () => {
+    const db = supabase;
+    const u = userRef.current;
+    const snapshot = dataRef.current;
+    if (!db || !u || !snapshot) return;
+    try {
+      const updated = await saveCloudData(db, u.id, profileRef.current, snapshot);
+      dataRef.current = updated;
+      setData(updated);
+      try {
+        localStorage.setItem(KEY(profileRef.current), JSON.stringify(updated));
+      } catch {
+        /* ignore */
+      }
+      setCloudStatus("saved");
+    } catch (e) {
+      setCloudStatus("error");
+      showToast(
+        e instanceof Error
+          ? `Sync failed — your changes are kept in this browser: ${e.message}`
+          : "Sync failed — your changes are kept in this browser.",
+        "danger"
+      );
+    }
+  };
+
+  const migrateLocal = async () => {
+    if (!migration || !user || !supabase) return;
+    setCloudStatus("saving");
+    try {
+      const updated = await saveCloudData(supabase, user.id, profile, migration);
+      dataRef.current = updated;
+      setData(updated);
+      try {
+        localStorage.setItem(KEY(profile), JSON.stringify(updated));
+      } catch {
+        /* ignore */
+      }
+      setCloudStatus("saved");
+      setMigration(null);
+      showToast("Your browser records are now in your account.");
+    } catch (e) {
+      setCloudStatus("error");
+      showToast(e instanceof Error ? `Move failed: ${e.message}` : "Move failed.", "danger");
+    }
+  };
+
+  const startFresh = async () => {
+    if (!user || !supabase) return;
+    const fresh = seedFor(profile);
+    setCloudStatus("saving");
+    try {
+      await saveCloudData(supabase, user.id, profile, fresh);
+      dataRef.current = fresh;
+      setData(fresh);
+      setCloudStatus("saved");
+      setMigration(null);
+    } catch (e) {
+      setCloudStatus("error");
+      showToast(e instanceof Error ? `Could not set up the demo data: ${e.message}` : "Could not set up the demo data.", "danger");
+    }
+  };
+
+  const signOut = async () => {
+    if (supabase) await supabase.auth.signOut();
+    setUser(null);
+    setData(null);
+    setAuthState("auth");
   };
 
   useEffect(() => {
@@ -268,19 +562,32 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    setData(loadProfile(profile));
+    if (authState === "loading") return;
     setTab("overview");
     setModal(null);
     setDoc(null);
     setConfirmReset(false);
-  }, [profile]);
+    void loadProfileData(profile, user);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profile, authState]);
 
   const save = (next: AppData) => {
     setData(next);
+    dataRef.current = next;
     try {
       localStorage.setItem(KEY(profile), JSON.stringify(next));
     } catch {
-      /* storage unavailable */
+      // Most likely the ~5 MB localStorage quota — attached images are the
+      // usual cause. The in-memory data still shows, but tell the user the
+      // save did not stick so nothing is silently lost on reload.
+      showToast("Couldn't save — browser storage is full. Remove some attached images and try again.", "danger");
+    }
+    // Cloud sync is debounced: every edit saves instantly in this browser
+    // and syncs to the account ~1 second after the last change.
+    if (user && supabase) {
+      setCloudStatus("saving");
+      if (cloudTimer.current) window.clearTimeout(cloudTimer.current);
+      cloudTimer.current = window.setTimeout(() => void syncCloud(), 1200);
     }
   };
 
@@ -375,6 +682,18 @@ export default function Home() {
   };
 
   const [today, setToday] = useState("2026-11-28");
+
+  if (authState === "loading") {
+    return (
+      <main className="container py-5">
+        <p className="text-muted">Loading…</p>
+      </main>
+    );
+  }
+
+  if (authState === "auth") {
+    return <AuthCard onLocal={() => setAuthState("ready")} />;
+  }
 
   if (!data) {
     return (
@@ -511,6 +830,34 @@ export default function Home() {
               >
                 Theme: {theme === "auto" ? "Auto" : theme === "light" ? "Light" : "Dark"}
               </button>
+              {supabaseConfigured && user && (
+                <>
+                  <span className="small text-muted d-none d-md-inline" title={user.email}>
+                    {user.email}
+                  </span>
+                  {cloudStatus !== "idle" && (
+                    <span
+                      className={`badge ${
+                        cloudStatus === "error"
+                          ? "text-bg-danger"
+                          : cloudStatus === "saving"
+                            ? "text-bg-warning text-dark"
+                            : "text-bg-success"
+                      }`}
+                    >
+                      {cloudStatus === "saving" ? "Syncing…" : cloudStatus === "error" ? "Sync failed — saved in this browser" : "✓ Synced to your account"}
+                    </span>
+                  )}
+                  <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => void signOut()}>
+                    Sign out
+                  </button>
+                </>
+              )}
+              {supabaseConfigured && !user && (
+                <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setAuthState("auth")}>
+                  Sign in
+                </button>
+              )}
               <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setTab("setup")}>
                 Company &amp; Personal details
               </button>
@@ -546,7 +893,12 @@ export default function Home() {
             {profile === "company"
               ? "Company bookkeeping for " + displayName + ". "
               : "Personal bookkeeping — your own money, kept separate from the company. "}
-            Everything is saved in this browser only (localStorage). Demo figures are samples — edit or delete any
+            {user
+              ? `Saved to your account (${user.email}) and synced across devices. `
+              : !supabaseConfigured
+                ? "Everything is saved in this browser only (localStorage). Account sign-in is being set up — your records will move to your account when it's ready. "
+                : "Everything is saved in this browser only (localStorage) until you sign in. "}
+            Demo figures are samples — edit or delete any
             row, and add your own. Payroll tax figures are estimates from simplified CRA brackets; verify before
             remitting.
           </p>
@@ -618,6 +970,15 @@ export default function Home() {
               </div>
             </div>
 
+            <div className="d-flex gap-2 flex-wrap mb-4">
+              <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "import-records" })}>
+                ⇪ Import records (.xlsx / .csv / .pdf / .docx)
+              </button>
+              <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "statement-import" })}>
+                Import bank statement
+              </button>
+            </div>
+
             <div className="row g-3">
               <div className="col-md-7">
                 <div className="card h-100">
@@ -683,6 +1044,9 @@ export default function Home() {
               <h2 className="h5 mb-0">Invoices</h2>
               <span className="d-flex gap-2 align-items-center">
                 <SearchBox value={invSort.query} onChange={invSort.setQuery} placeholder="Search invoices…" />
+                <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "import-records" })}>
+                  Import records
+                </button>
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => setModal({ kind: "invoice" })}>
                   + Add invoice
                 </button>
@@ -709,7 +1073,14 @@ export default function Home() {
                       const cust = data.customers.find((c) => c.id === inv.customerId);
                       return (
                         <tr key={inv.id}>
-                          <td>{inv.number}</td>
+                          <td>
+                            {inv.number}
+                            {(inv.attachments?.length ?? 0) > 0 && (
+                              <span className="badge bg-secondary ms-1" title={`${inv.attachments.length} image${inv.attachments.length === 1 ? "" : "s"} attached`}>
+                                📎 {inv.attachments.length}
+                              </span>
+                            )}
+                          </td>
                           <td>{cust?.name ?? "—"}</td>
                           <td>{dateLabel(inv.date)}</td>
                           <td>{dateLabel(inv.dueDate)}</td>
@@ -725,6 +1096,11 @@ export default function Home() {
                             <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setDoc({ kind: "invoice", id: inv.id })}>
                               View
                             </button>
+                            {inv.status !== "Paid" && (
+                              <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setModal({ kind: "invoice", id: inv.id })}>
+                                Edit
+                              </button>
+                            )}
                             {inv.status !== "Paid" && (
                               <button
                                 type="button"
@@ -864,6 +1240,9 @@ export default function Home() {
               <h2 className="h5 mb-0">Bills</h2>
               <span className="d-flex gap-2 align-items-center">
                 <SearchBox value={billSort.query} onChange={billSort.setQuery} placeholder="Search bills…" />
+                <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "import-records" })}>
+                  Import records
+                </button>
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => setModal({ kind: "bill" })}>
                   + Add bill
                 </button>
@@ -890,7 +1269,14 @@ export default function Home() {
                       const vend = data.vendors.find((v) => v.id === b.vendorId);
                       return (
                         <tr key={b.id}>
-                          <td>{b.number}</td>
+                          <td>
+                            {b.number}
+                            {(b.attachments?.length ?? 0) > 0 && (
+                              <span className="badge bg-secondary ms-1" title={`${b.attachments.length} image${b.attachments.length === 1 ? "" : "s"} attached`}>
+                                📎 {b.attachments.length}
+                              </span>
+                            )}
+                          </td>
                           <td>{vend?.name ?? "—"}</td>
                           <td>{dateLabel(b.date)}</td>
                           <td>{b.description}</td>
@@ -901,6 +1287,14 @@ export default function Home() {
                             <span className={`badge ${b.status === "Paid" ? "bg-success" : "bg-warning text-dark"}`}>{b.status}</span>
                           </td>
                           <td className="text-nowrap">
+                            <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setDoc({ kind: "bill", id: b.id })}>
+                              View
+                            </button>
+                            {b.status !== "Paid" && (
+                              <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setModal({ kind: "bill", id: b.id })}>
+                                Edit
+                              </button>
+                            )}
                             {b.status !== "Paid" && (
                               <button
                                 type="button"
@@ -1043,6 +1437,9 @@ export default function Home() {
               <h2 className="h5 mb-0">Chart of accounts</h2>
               <span className="d-flex gap-2 align-items-center flex-wrap">
                 <SearchBox value={acctSort.query} onChange={acctSort.setQuery} placeholder="Search accounts…" />
+                <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "statement-import" })}>
+                  Import bank statement
+                </button>
                 <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "txn" })}>
                   + Add transaction
                 </button>
@@ -1139,6 +1536,7 @@ export default function Home() {
                           <br />
                           <small className="text-muted">
                             {dateLabel(t.date)} · {t.category} · {t.account}
+                            {t.source ? ` · ${t.source}` : ""}
                           </small>
                         </span>
                         <button
@@ -1677,6 +2075,11 @@ export default function Home() {
           customers={data.customers}
           products={data.products}
           onClose={() => setModal(null)}
+          onAddCustomer={(c) =>
+            update((d2) => {
+              if (!d2.customers.some((x) => x.id === c.id)) d2.customers.push(c);
+            })
+          }
           onSave={(vals) => {
             update((d2) => {
               const revAcct = (desc: string) =>
@@ -1719,6 +2122,11 @@ export default function Home() {
           vendors={data.vendors}
           expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
           onClose={() => setModal(null)}
+          onAddVendor={(v) =>
+            update((d2) => {
+              if (!d2.vendors.some((x) => x.id === v.id)) d2.vendors.push(v);
+            })
+          }
           onSave={(vals) => {
             update((d2) => {
               if (modal.id) {
@@ -1810,12 +2218,160 @@ export default function Home() {
       </Modal>
     )}
 
+    {modal?.kind === "statement-import" && (
+      <StatementImportModal
+        incomeAccounts={data.accounts.filter((a) => a.type === "Income").map((a) => `${a.code} ${a.name}`)}
+        expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
+        onClose={() => setModal(null)}
+        onImport={(txns) => {
+          update((d2) => {
+            for (const v of txns) {
+              const t: Txn = { id: uid("tx"), date: v.date, account: v.account, description: v.description, amount: v.amount, kind: v.kind, category: "Bank import", source: v.source };
+              d2.transactions.push(t);
+              if (v.kind === "income") {
+                postEntries(d2, [
+                  { date: v.date, description: v.description, account: "1000 Cash — Bank", debit: v.amount, credit: 0, ref: t.id },
+                  { date: v.date, description: v.description, account: v.account, debit: 0, credit: v.amount, ref: t.id },
+                ]);
+              } else {
+                postEntries(d2, [
+                  { date: v.date, description: v.description, account: v.account, debit: v.amount, credit: 0, ref: t.id },
+                  { date: v.date, description: v.description, account: "1000 Cash — Bank", debit: 0, credit: v.amount, ref: t.id },
+                ]);
+              }
+            }
+          }, `Imported ${txns.length} bank transaction${txns.length === 1 ? "" : "s"} — posted to the ledger.`);
+        }}
+      />
+    )}
+
+    {modal?.kind === "import-records" && (
+      <ImportRecordsModal
+        defaultKind={tab === "expenses" ? "bill" : tab === "sales" ? "invoice" : "bill"}
+        existingInvoices={data.invoices.map((i) => ({ party: data.customers.find((c) => c.id === i.customerId)?.name ?? "", number: i.number, total: i.total, label: i.number }))}
+        existingBills={data.bills.map((b) => ({ party: data.vendors.find((v) => v.id === b.vendorId)?.name ?? "", number: b.number, total: b.total, label: b.number }))}
+        incomeAccounts={data.accounts.filter((a) => a.type === "Income").map((a) => `${a.code} ${a.name}`)}
+        expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
+        onClose={() => setModal(null)}
+        onImport={(cands, source) => {
+          update((d2) => {
+            for (const c of cands) {
+              if (c.kind === "invoice") {
+                let cust = d2.customers.find((x) => x.name.toLowerCase() === c.party.toLowerCase());
+                if (!cust && c.party) {
+                  cust = { id: uid("c"), name: c.party, email: "", phone: "", address: "" };
+                  d2.customers.push(cust);
+                }
+                const nums = d2.invoices.map((i) => parseInt(i.number.replace(/\D/g, ""), 10) || 0);
+                const number = `INV-${Math.max(1000, ...nums) + 1}`;
+                const subtotal = round2(c.subtotal);
+                const hst = round2(subtotal * HST_RATE);
+                const total = round2(subtotal + hst);
+                const desc = c.number ? `[#${c.number}] ${c.description}` : c.description;
+                const next: Invoice = { id: uid("inv"), number, customerId: cust?.id ?? "", date: c.date, dueDate: c.date, lines: [{ desc, qty: 1, rate: subtotal }], subtotal, hst, total, status: c.status, attachments: [], source };
+                d2.invoices.push(next);
+                const custName = cust?.name ?? "";
+                const revAcct = desc.toLowerCase().includes("support") ? "4100 Support Revenue" : "4000 Consulting Revenue";
+                postEntries(d2, [
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: "1100 Accounts Receivable", debit: next.total, credit: 0, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revAcct, debit: 0, credit: next.subtotal, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: "2100 HST Payable", debit: 0, credit: next.hst, ref: next.number },
+                ]);
+                if (c.status === "Paid") {
+                  postEntries(d2, [
+                    { date: next.date, description: `Payment received — ${next.number}`, account: "1000 Cash — Bank", debit: next.total, credit: 0, ref: next.number },
+                    { date: next.date, description: `Payment received — ${next.number}`, account: "1100 Accounts Receivable", debit: 0, credit: next.total, ref: next.number },
+                  ]);
+                }
+              } else if (c.kind === "bill") {
+                let vend = d2.vendors.find((x) => x.name.toLowerCase() === c.party.toLowerCase());
+                if (!vend && c.party) {
+                  vend = { id: uid("v"), name: c.party, email: "", phone: "", category: "" };
+                  d2.vendors.push(vend);
+                }
+                const nums = d2.bills.map((b) => parseInt(b.number.replace(/\D/g, ""), 10) || 0);
+                const number = `BILL-${Math.max(2000, ...nums) + 1}`;
+                const subtotal = round2(c.subtotal);
+                const hst = round2(subtotal * HST_RATE);
+                const total = round2(subtotal + hst);
+                const desc = c.number ? `[#${c.number}] ${c.description}` : c.description;
+                const expAcct = d2.accounts.find((a) => a.type === "Expense") ? `${d2.accounts.find((a) => a.type === "Expense")!.code} ${d2.accounts.find((a) => a.type === "Expense")!.name}` : "";
+                const next: Bill = { id: uid("bil"), number, vendorId: vend?.id ?? "", date: c.date, dueDate: c.date, description: desc, subtotal, hst, total, status: c.status, expenseAccount: expAcct, attachments: [], source };
+                d2.bills.push(next);
+                const vendName = vend?.name ?? "";
+                postEntries(d2, [
+                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: next.expenseAccount, debit: next.subtotal, credit: 0, ref: next.number },
+                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: "1200 HST Receivable (ITC)", debit: next.hst, credit: 0, ref: next.number },
+                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: "2000 Accounts Payable", debit: 0, credit: next.total, ref: next.number },
+                ]);
+                if (c.status === "Paid") {
+                  postEntries(d2, [
+                    { date: next.date, description: `Bill paid — ${next.number}`, account: "2000 Accounts Payable", debit: next.total, credit: 0, ref: next.number },
+                    { date: next.date, description: `Bill paid — ${next.number}`, account: "1000 Cash — Bank", debit: 0, credit: next.total, ref: next.number },
+                  ]);
+                }
+              } else {
+                const t: Txn = {
+                  id: uid("tx"),
+                  date: c.date,
+                  account: c.payAccount,
+                  description: c.number ? `[#${c.number}] ${c.description}` : c.description,
+                  amount: round2(c.total),
+                  kind: c.payDir === "in" ? "income" : "expense",
+                  category: "Import",
+                  source,
+                };
+                d2.transactions.push(t);
+                if (t.kind === "income") {
+                  postEntries(d2, [
+                    { date: t.date, description: t.description, account: "1000 Cash — Bank", debit: t.amount, credit: 0, ref: t.id },
+                    { date: t.date, description: t.description, account: t.account, debit: 0, credit: t.amount, ref: t.id },
+                  ]);
+                } else {
+                  postEntries(d2, [
+                    { date: t.date, description: t.description, account: t.account, debit: t.amount, credit: 0, ref: t.id },
+                    { date: t.date, description: t.description, account: "1000 Cash — Bank", debit: 0, credit: t.amount, ref: t.id },
+                  ]);
+                }
+              }
+            }
+          }, `Imported ${cands.length} record${cands.length === 1 ? "" : "s"} — posted to the ledger.`);
+        }}
+      />
+    )}
+
+    {migration && user && (
+      <Modal title="Move your browser records into your account?" onClose={() => setMigration(null)}>
+        <p>
+          We found books saved in this browser — {migration.invoices.length} invoices, {migration.bills.length} bills
+          and {migration.transactions.length} quick transactions. Move them into {user.email} so they sync across
+          devices? The demo data is used instead if you start fresh.
+        </p>
+        <div className="d-flex gap-2 justify-content-end">
+          <button type="button" className="btn btn-outline-secondary" onClick={() => void startFresh()}>
+            Start fresh with demo data
+          </button>
+          <button type="button" className="btn btn-primary" onClick={() => void migrateLocal()}>
+            Move them in
+          </button>
+        </div>
+      </Modal>
+    )}
+
     {doc?.kind === "invoice" &&
       (() => {
         const inv = data.invoices.find((i) => i.id === doc.id);
         if (!inv) return null;
         const cust = data.customers.find((c) => c.id === inv.customerId);
         return <InvoiceDoc inv={inv} customer={cust} details={data.details} onClose={() => setDoc(null)} />;
+      })()}
+
+    {doc?.kind === "bill" &&
+      (() => {
+        const b = data.bills.find((x) => x.id === doc.id);
+        if (!b) return null;
+        const vend = data.vendors.find((v) => v.id === b.vendorId);
+        return <BillDoc bill={b} vendor={vend} details={data.details} onClose={() => setDoc(null)} />;
       })()}
 
     {doc?.kind === "stub" &&
@@ -1860,6 +2416,1075 @@ function Modal({ title, onClose, wide, children }: { title: string; onClose: () 
         {children}
       </div>
     </div>
+  );
+}
+
+/* ---------- image attachments (bills & invoices) ---------- */
+
+/** Does this browser offer a camera API at all? (No prompt involved.) */
+function cameraSupported(): boolean {
+  return typeof navigator !== "undefined" && !!navigator.mediaDevices?.getUserMedia;
+}
+
+/** Camera permission state without prompting: granted | prompt | denied | unknown. */
+async function checkCameraPermission(): Promise<"granted" | "prompt" | "denied" | "unknown"> {
+  try {
+    const perms = navigator.permissions;
+    if (!perms?.query) return "unknown";
+    const status = await perms.query({ name: "camera" as PermissionName });
+    return status.state;
+  } catch {
+    return "unknown";
+  }
+}
+
+function ImageLightbox({
+  att,
+  onClose,
+  onDelete,
+  onOcr,
+}: {
+  att: Attachment;
+  onClose: () => void;
+  onDelete?: () => void;
+  onOcr?: (att: Attachment) => void;
+}) {
+  return (
+    <div className="modal-backdrop-custom no-print" onClick={onClose} role="presentation" style={{ zIndex: 1080 }}>
+      <div
+        className="modal-card wide p-3"
+        role="dialog"
+        aria-modal="true"
+        aria-label={att.name}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="d-flex justify-content-between align-items-start gap-2 mb-2">
+          <div className="text-break">
+            <strong>{att.name}</strong>
+            <br />
+            <small className="text-muted">
+              Added {att.addedAt}
+              {att.dataUrl.startsWith("data:") ? ` · ${formatBytes(dataUrlBytes(att.dataUrl))}` : ""}
+              {att.ocrText ? " · Read by OCR ✓" : ""}
+            </small>
+          </div>
+          <button type="button" className="btn-close" aria-label="Close" onClick={onClose} />
+        </div>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={att.dataUrl} alt={att.name} className="img-fluid rounded w-100" style={{ maxHeight: "70vh", objectFit: "contain", background: "var(--bs-tertiary-bg)" }} />
+        <div className="d-flex gap-2 justify-content-end mt-3 flex-wrap">
+          {onOcr && (
+            <button
+              type="button"
+              className="btn btn-outline-primary"
+              onClick={() => {
+                onOcr(att);
+                onClose();
+              }}
+            >
+              🔍 Read details from image
+            </button>
+          )}
+          {onDelete && (
+            <button
+              type="button"
+              className="btn btn-outline-danger"
+              onClick={() => {
+                onDelete();
+                onClose();
+              }}
+            >
+              Delete image
+            </button>
+          )}
+          <button type="button" className="btn btn-primary" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AttachmentThumbs({
+  attachments,
+  onDelete,
+  onOcr,
+}: {
+  attachments: Attachment[];
+  onDelete?: (id: string) => void;
+  onOcr?: (att: Attachment) => void;
+}) {
+  const [viewing, setViewing] = useState<Attachment | null>(null);
+  if (attachments.length === 0) return null;
+  return (
+    <>
+      <div className="d-flex flex-wrap gap-2">
+        {attachments.map((a) => (
+          <div key={a.id} className="position-relative" style={{ width: 76, height: 76 }}>
+            <button
+              type="button"
+              className="p-0 border rounded overflow-hidden bg-transparent"
+              style={{ width: 76, height: 76 }}
+              onClick={() => setViewing(a)}
+              aria-label={`View ${a.name}`}
+              title={a.name}
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={a.dataUrl} alt={a.name} style={{ width: 76, height: 76, objectFit: "cover", display: "block" }} />
+            </button>
+            {onDelete && (
+              <button
+                type="button"
+                className="btn btn-sm btn-danger position-absolute top-0 end-0 p-0"
+                style={{ width: 22, height: 22, lineHeight: 1, borderRadius: "0 0 0 6px" }}
+                onClick={() => onDelete(a.id)}
+                aria-label={`Delete ${a.name}`}
+                title="Delete image"
+              >
+                ×
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+      {viewing && (
+        <ImageLightbox
+          att={viewing}
+          onClose={() => setViewing(null)}
+          onDelete={onDelete ? () => onDelete(viewing.id) : undefined}
+          onOcr={onOcr}
+        />
+      )}
+    </>
+  );
+}
+
+function AttachmentPicker({
+  attachments,
+  onChange,
+  disabled,
+  onOcr,
+}: {
+  attachments: Attachment[];
+  onChange: (atts: Attachment[]) => void;
+  disabled?: boolean;
+  onOcr?: (att: Attachment) => void;
+}) {
+  const chooseRef = useRef<HTMLInputElement>(null);
+  const cameraRef = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [warn, setWarn] = useState("");
+
+  const handleFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setWarn("");
+    setBusy(true);
+    const next = [...attachments];
+    let added = 0;
+    for (const file of Array.from(files)) {
+      const res = await processImageFile(file);
+      if (res.ok) {
+        next.push(makeAttachment(file.name, res.dataUrl));
+        added++;
+      } else {
+        setWarn(res.error);
+      }
+    }
+    if (added > 0) onChange(next);
+    setBusy(false);
+  };
+
+  /** "Take photo": opens the device camera (rear camera on phones). When the
+      camera is unavailable or permission is denied, fall back to the library
+      picker with a plain message instead of failing silently. */
+  const takePhoto = async () => {
+    setWarn("");
+    if (!cameraSupported()) {
+      setWarn("This browser can't open the camera — choose a photo from your library instead.");
+      return;
+    }
+    const perm = await checkCameraPermission();
+    if (perm === "denied") {
+      setWarn("Camera permission is denied for this site — choose a photo from your library instead. You can allow the camera again in your browser settings.");
+      chooseRef.current?.click();
+      return;
+    }
+    cameraRef.current?.click();
+  };
+
+  /** The camera UI was dismissed without a photo (backed out, or the camera
+      failed to open): say so plainly and offer the library instead. React's
+      types don't declare onCancel for inputs, so this is wired via
+      addEventListener below. */
+  const onCameraCancel = useCallback(() => {
+    setWarn("Camera didn't open — choose a photo from your library instead.");
+    chooseRef.current?.click();
+  }, []);
+  useEffect(() => {
+    const el = cameraRef.current;
+    if (!el) return;
+    el.addEventListener("cancel", onCameraCancel);
+    return () => el.removeEventListener("cancel", onCameraCancel);
+  }, [onCameraCancel]);
+
+  return (
+    <div className="mb-3">
+      <label className="form-label">Attached images {attachments.length > 0 && `(${attachments.length})`}</label>
+      <AttachmentThumbs attachments={attachments} onOcr={onOcr} onDelete={disabled ? undefined : (id) => onChange(attachments.filter((a) => a.id !== id))} />
+      {warn && (
+        <div className="alert alert-warning py-2 mt-2 mb-2" role="alert">
+          {warn}
+          <button type="button" className="btn-close float-end" aria-label="Dismiss" onClick={() => setWarn("")} />
+        </div>
+      )}
+      {!disabled && (
+        <>
+          <div className="d-flex flex-wrap gap-2 mt-2">
+            <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => chooseRef.current?.click()} disabled={busy}>
+              {busy ? "Processing…" : "🖼 Choose from library"}
+            </button>
+            {cameraSupported() && (
+              <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => void takePhoto()} disabled={busy}>
+                📷 Take photo
+              </button>
+            )}
+          </div>
+          <small className="text-muted d-block mt-1">
+            Take photo opens your camera (rear camera on phones). Choose from library picks an existing photo.
+            Photos are shrunk to max 1200px before saving, so they fit in browser storage. Tap a thumbnail to view it full-size.
+          </small>
+          <input
+            ref={chooseRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="d-none"
+            onChange={(e) => {
+              void handleFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <input
+            ref={cameraRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="d-none"
+            onChange={(e) => {
+              void handleFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+function AttachmentGallery({ attachments }: { attachments: Attachment[] }) {
+  if (attachments.length === 0) return null;
+  return (
+    <div className="mt-4">
+      <h3 className="h6">
+        Attached images ({attachments.length})
+      </h3>
+      <AttachmentThumbs attachments={attachments} />
+      <small className="text-muted d-block mt-1">Tap a thumbnail to view it full-size.</small>
+    </div>
+  );
+}
+
+/* ---------- OCR / import review screens ----------
+   Accuracy rule for every import path (OCR, bank statement, file import):
+   nothing becomes a record until the user reviews the extracted fields,
+   corrects them inline, and confirms. The review shows exactly what will
+   be saved; imported records stay editable afterwards like manual ones. */
+
+function ConfBadge({ c }: { c: "high" | "medium" | "low" }) {
+  if (c === "high") return <span className="badge text-bg-success ms-1">✓ Confident</span>;
+  if (c === "medium") return <span className="badge text-bg-warning text-dark ms-1">~ Check this</span>;
+  return <span className="badge text-bg-danger ms-1">! Low confidence — check</span>;
+}
+
+interface OcrApply {
+  partyId: string;
+  /** Name typed for a brand-new vendor/customer (partyId === "" then). */
+  partyName: string;
+  date: string;
+  dueDate: string;
+  description: string;
+  number: string;
+  lines: InvoiceLine[];
+  subtotal: number;
+  ocrText: string;
+}
+
+function OcrReviewModal({
+  kind,
+  imageName,
+  imageDataUrl,
+  parsed,
+  parties,
+  partyLabel,
+  onConfirm,
+  onClose,
+}: {
+  kind: "bill" | "invoice";
+  imageName: string;
+  imageDataUrl: string;
+  parsed: ParsedInvoiceDoc;
+  parties: { id: string; name: string }[];
+  partyLabel: "Vendor" | "Customer";
+  onConfirm: (apply: OcrApply) => void;
+  onClose: () => void;
+}) {
+  const match = parties.find((p) => p.name.toLowerCase() === parsed.vendor.value.toLowerCase())
+    ?? parties.find((p) => parsed.vendor.value && p.name.toLowerCase().includes(parsed.vendor.value.toLowerCase()))
+    ?? parties.find((p) => parsed.vendor.value && parsed.vendor.value.toLowerCase().includes(p.name.toLowerCase()));
+  const [partySel, setPartySel] = useState(match?.id ?? "__new__");
+  const [partyName, setPartyName] = useState(parsed.vendor.value);
+  const [number, setNumber] = useState(parsed.number.value);
+  const [date, setDate] = useState(parsed.date.value);
+  const [dueDate, setDueDate] = useState(parsed.dueDate.value);
+  const [description, setDescription] = useState(parsed.description.value);
+  const [lines, setLines] = useState<InvoiceLine[]>(
+    parsed.lines.length > 0
+      ? parsed.lines.map((l) => ({ desc: l.desc, qty: l.qty, rate: l.rate }))
+      : [{ desc: parsed.description.value || "Item", qty: 1, rate: parsed.total.value || 0 }]
+  );
+  const [subtotalStr, setSubtotalStr] = useState(String(parsed.subtotal.value || parsed.total.value || 0));
+  const [amountPaidStr, setAmountPaidStr] = useState(parsed.amountPaid.value > 0 ? String(parsed.amountPaid.value) : "");
+  const [paymentMethod, setPaymentMethod] = useState(parsed.paymentMethod.value);
+  const [showRaw, setShowRaw] = useState(false);
+  const [err, setErr] = useState("");
+
+  const isBill = kind === "bill";
+  const lineSubtotal = round2(lines.reduce((s, l) => s + l.qty * l.rate, 0));
+  const effSubtotal = isBill ? parseFloat(subtotalStr) || 0 : lineSubtotal;
+  const hstCalc = round2(effSubtotal * HST_RATE);
+  const totalCalc = round2(effSubtotal + hstCalc);
+  const amountPaid = parseFloat(amountPaidStr) || 0;
+  const paymentNote = amountPaid > 0 ? ` — Paid ${fmt(amountPaid)}${paymentMethod ? ` via ${paymentMethod}` : ""}` : "";
+  const finalDescription = isBill
+    ? `${number ? `[#${number}] ` : ""}${description}${paymentNote}`.trim()
+    : description;
+  const ocrTotalMismatch = parsed.total.value > 0 && Math.abs(parsed.total.value - totalCalc) > 0.02;
+
+  const setLine = (i: number, patch: Partial<InvoiceLine>) =>
+    setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
+
+  const confirm = () => {
+    const partyId = partySel === "__new__" ? "" : partySel;
+    if (partySel === "__new__" && !partyName.trim()) {
+      setErr(`Enter the ${partyLabel.toLowerCase()} name — or pick an existing one.`);
+      return;
+    }
+    if (!date) {
+      setErr("Pick a date for this record.");
+      return;
+    }
+    if (effSubtotal <= 0) {
+      setErr(isBill ? "Enter a subtotal greater than $0." : "Add at least one line with an amount.");
+      return;
+    }
+    onConfirm({
+      partyId,
+      partyName: partySel === "__new__" ? partyName.trim() : parties.find((p) => p.id === partySel)?.name ?? "",
+      date,
+      dueDate: dueDate || date,
+      description: finalDescription,
+      number,
+      lines,
+      subtotal: round2(effSubtotal),
+      ocrText: parsed.rawText,
+    });
+  };
+
+  return (
+    <div className="modal-backdrop-custom no-print" role="presentation" style={{ zIndex: 1070 }}>
+      <div className="modal-card wide p-4" role="dialog" aria-modal="true" aria-label="Review what was read from the image" onClick={(e) => e.stopPropagation()}>
+        <div className="d-flex justify-content-between align-items-start mb-2">
+          <h2 className="h5 mb-0">Review what was read — nothing is saved yet</h2>
+          <button type="button" className="btn-close" aria-label="Close" onClick={onClose} />
+        </div>
+        <p className="text-muted small">
+          From <strong>{imageName}</strong> · OCR confidence {parsed.meanConfidence}% · Correct any field below, then confirm.
+          The image and its OCR text stay attached to the record so you can always check it against the original.
+        </p>
+        <div className="row g-3">
+          <div className="col-md-4">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={imageDataUrl} alt={imageName} className="img-fluid rounded border" style={{ maxHeight: 320, objectFit: "contain", background: "var(--bs-tertiary-bg)" }} />
+            <button type="button" className="btn btn-sm btn-link p-0 mt-1" onClick={() => setShowRaw((v) => !v)}>
+              {showRaw ? "Hide raw OCR text" : "Show raw OCR text"}
+            </button>
+            {showRaw && <pre className="small bg-body-tertiary p-2 rounded mt-1" style={{ maxHeight: 220, overflow: "auto", whiteSpace: "pre-wrap" }}>{parsed.rawText}</pre>}
+          </div>
+          <div className="col-md-8">
+            <div className="row g-2">
+              <div className="col-md-6">
+                <label className="form-label">{partyLabel} <ConfBadge c={parsed.vendor.confidence} /></label>
+                <select className="form-select mb-1" value={partySel} onChange={(e) => setPartySel(e.target.value)}>
+                  {parties.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                  <option value="__new__">+ New {partyLabel.toLowerCase()}…</option>
+                </select>
+                {partySel === "__new__" && (
+                  <input className="form-control" value={partyName} onChange={(e) => setPartyName(e.target.value)} placeholder={`${partyLabel} name`} />
+                )}
+                {partySel !== "__new__" && <small className="text-muted">Will use the existing {partyLabel.toLowerCase()}.</small>}
+              </div>
+              <div className="col-md-6">
+                <label className="form-label">Document number <ConfBadge c={parsed.number.confidence} /></label>
+                <input className="form-control" value={number} onChange={(e) => setNumber(e.target.value)} placeholder="e.g. INV-1234" />
+                <small className="text-muted">{isBill ? "Saved at the start of the description." : "The app numbers invoices itself; the document number is kept with the image."}</small>
+              </div>
+              <div className="col-md-6">
+                <label className="form-label">Date <ConfBadge c={parsed.date.confidence} /></label>
+                <input type="date" className="form-control" value={date} onChange={(e) => setDate(e.target.value)} />
+                {parsed.date.note && <small className="text-warning d-block">{parsed.date.note}</small>}
+              </div>
+              <div className="col-md-6">
+                <label className="form-label">Due date <ConfBadge c={parsed.dueDate.confidence} /></label>
+                <input type="date" className="form-control" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
+              </div>
+              <div className="col-12">
+                <label className="form-label">Description</label>
+                <input className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} />
+              </div>
+              {isBill ? (
+                <div className="col-md-6">
+                  <label className="form-label">Subtotal (before HST) <ConfBadge c={parsed.subtotal.confidence} /></label>
+                  <input type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => setSubtotalStr(e.target.value)} />
+                </div>
+              ) : (
+                <div className="col-12">
+                  <label className="form-label">Line items <ConfBadge c={parsed.lines.length > 0 ? "medium" : "low"} /></label>
+                  {lines.map((l, i) => (
+                    <div className="row g-2 mb-2" key={i}>
+                      <div className="col-6">
+                        <input className="form-control" placeholder="Description" value={l.desc} onChange={(e) => setLine(i, { desc: e.target.value })} />
+                      </div>
+                      <div className="col-2">
+                        <input type="number" min="0" step="1" className="form-control" placeholder="Qty" value={l.qty} onChange={(e) => setLine(i, { qty: parseFloat(e.target.value) || 0 })} />
+                      </div>
+                      <div className="col-3">
+                        <input type="number" min="0" step="0.01" className="form-control" placeholder="Rate" value={l.rate} onChange={(e) => setLine(i, { rate: parseFloat(e.target.value) || 0 })} />
+                      </div>
+                      <div className="col-1 d-flex align-items-center">
+                        <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))} disabled={lines.length <= 1} aria-label="Remove line">×</button>
+                      </div>
+                    </div>
+                  ))}
+                  <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0 }])}>+ Add line</button>
+                </div>
+              )}
+              <div className="col-md-6">
+                <label className="form-label">Amount already paid</label>
+                <input type="number" min="0" step="0.01" className="form-control" value={amountPaidStr} onChange={(e) => setAmountPaidStr(e.target.value)} placeholder="0.00" />
+              </div>
+              <div className="col-md-6">
+                <label className="form-label">Payment method</label>
+                <input className="form-control" value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} placeholder="e.g. Visa, Interac, cash" />
+                <small className="text-muted">Kept as a note on the description — mark the record paid from the list when ready.</small>
+              </div>
+            </div>
+            <div className="card mt-3">
+              <div className="card-body py-2">
+                <div className="d-flex justify-content-between"><span>Subtotal</span><strong>{fmt(effSubtotal)}</strong></div>
+                <div className="d-flex justify-content-between">
+                  <span>HST (13%, calculated by the app)</span>
+                  <strong>{fmt(hstCalc)}</strong>
+                </div>
+                <div className="d-flex justify-content-between border-top pt-1"><span>Total — this is what will be saved</span><strong>{fmt(totalCalc)}</strong></div>
+                {parsed.total.value > 0 && (
+                  <small className={ocrTotalMismatch ? "text-warning d-block" : "text-muted d-block"}>
+                    Total on the document: {fmt(parsed.total.value)}
+                    {parsed.hst.value > 0 ? ` · HST on the document: ${fmt(parsed.hst.value)}` : ""}
+                    {ocrTotalMismatch ? " — doesn't match. Adjust the amounts above until they agree." : " — matches ✓"}
+                  </small>
+                )}
+                {isBill && <small className="text-muted d-block">Description to save: {finalDescription || "—"}</small>}
+              </div>
+            </div>
+            {err && <div className="alert alert-danger py-2 mt-2 mb-0">{err}</div>}
+          </div>
+        </div>
+        <div className="d-flex gap-2 justify-content-end mt-3">
+          <button type="button" className="btn btn-outline-secondary" onClick={onClose}>Cancel — don&apos;t use this</button>
+          <button type="button" className="btn btn-primary" onClick={confirm}>Use these details →</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- bank statement import (OCR image or CSV) ---------- */
+
+interface StatementRowEdit extends ParsedStatementRow {
+  id: string;
+  selected: boolean;
+  account: string;
+  txnKind: "income" | "expense";
+}
+
+function StatementImportModal({
+  incomeAccounts,
+  expenseAccounts,
+  onImport,
+  onClose,
+}: {
+  incomeAccounts: string[];
+  expenseAccounts: string[];
+  onImport: (txns: { date: string; description: string; amount: number; kind: "income" | "expense"; account: string; source: string }[]) => void;
+  onClose: () => void;
+}) {
+  const [fileName, setFileName] = useState("");
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [rawCsv, setRawCsv] = useState("");
+  const [columns, setColumns] = useState<CsvColumn[]>([]);
+  const [delimiter, setDelimiter] = useState(",");
+  const [hasHeader, setHasHeader] = useState(true);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [rows, setRows] = useState<StatementRowEdit[]>([]);
+
+  const toEditRows = (parsed: ParsedStatementRow[]): StatementRowEdit[] =>
+    parsed.map((r, i) => ({
+      ...r,
+      id: `srow-${i}-${Date.now().toString(36)}`,
+      selected: true,
+      txnKind: r.kind === "credit" ? "income" : "expense",
+      account: r.kind === "credit" ? incomeAccounts[0] ?? "" : expenseAccounts[0] ?? "",
+    }));
+
+  const handleFile = async (file: File) => {
+    setError("");
+    setWarnings([]);
+    setRows([]);
+    setFileName(file.name);
+    const isCsv = /\.csv$/i.test(file.name) || file.type.includes("csv");
+    setBusy(isCsv ? "Reading CSV…" : "Reading image — OCR runs in your browser…");
+    try {
+      if (isCsv) {
+        const text = await file.text();
+        const parsed = parseBankCsv(text);
+        setRawCsv(text);
+        setColumns(parsed.columns);
+        setDelimiter(parsed.delimiter);
+        setHasHeader(parsed.hasHeader);
+        setWarnings(parsed.warnings);
+        setRows(toEditRows(parsed.rows));
+      } else if (file.type.startsWith("image/")) {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(new Error("Could not read that file."));
+          reader.readAsDataURL(file);
+        });
+        const res = await runOcr(dataUrl, (status, p) => setBusy(`Reading image… ${status} ${Math.round(p * 100)}%`));
+        const parsed = parseStatementText(res.text, res.meanConfidence);
+        if (parsed.length === 0) setWarnings(["No transactions found in the image — try a clearer photo, or import the CSV instead."]);
+        setRows(toEditRows(parsed));
+      } else {
+        setError("Choose an image of the statement, or a .csv export from your bank.");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not read that file.");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const setRow = (id: string, patch: Partial<StatementRowEdit>) =>
+    setRows((rs) => rs.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const stmtCameraRef = useRef<HTMLInputElement | null>(null);
+  const [cameraNote, setCameraNote] = useState("");
+  const onStmtCameraCancel = useCallback(() => {
+    setCameraNote("Camera didn't open — choose the statement file from your device instead.");
+    fileRef.current?.click();
+  }, []);
+  useEffect(() => {
+    const el = stmtCameraRef.current;
+    if (!el) return;
+    el.addEventListener("cancel", onStmtCameraCancel);
+    return () => el.removeEventListener("cancel", onStmtCameraCancel);
+  }, [onStmtCameraCancel]);
+
+  /** "Take photo of statement": camera first, with a graceful fallback to the
+      file picker (with a plain message) when the camera is unavailable or
+      permission is denied. */
+  const takeStatementPhoto = async () => {
+    setCameraNote("");
+    if (!cameraSupported()) {
+      setCameraNote("This browser can't open the camera — choose the statement file from your device instead.");
+      return;
+    }
+    const perm = await checkCameraPermission();
+    if (perm === "denied") {
+      setCameraNote("Camera permission is denied for this site — choose the statement file from your device instead. You can allow the camera again in your browser settings.");
+      fileRef.current?.click();
+      return;
+    }
+    stmtCameraRef.current?.click();
+  };
+
+  const setMapping = (idx: number, role: CsvColumn["role"]) => {
+    const next = columns.map((c) => (c.index === idx ? { ...c, role } : c.role === role ? { ...c, role: "ignore" as const } : c));
+    setColumns(next);
+    setRows(toEditRows(bankCsvRowsWithMapping(rawCsv, next, delimiter, hasHeader)));
+  };
+
+  const selected = rows.filter((r) => r.selected);
+  const inTotal = selected.filter((r) => r.txnKind === "income").reduce((s, r) => s + r.amount, 0);
+  const outTotal = selected.filter((r) => r.txnKind === "expense").reduce((s, r) => s + r.amount, 0);
+
+  return (
+    <Modal title="Import bank statement" onClose={onClose} wide>
+      {rows.length === 0 && !busy ? (
+        <>
+          <p className="text-muted">
+            Import a bank statement as a photo (read by OCR in your browser) or as a .csv export from your bank
+            (RBC, TD, Scotiabank, BMO, CIBC and generic layouts). Review every transaction below before anything is saved.
+          </p>
+          <div className="d-flex flex-wrap gap-2">
+            {cameraSupported() && (
+              <button type="button" className="btn btn-primary" onClick={() => void takeStatementPhoto()} disabled={!!busy}>
+                📷 Take photo of statement
+              </button>
+            )}
+            <button type="button" className="btn btn-outline-primary" onClick={() => fileRef.current?.click()} disabled={!!busy}>
+              📁 Choose statement file
+            </button>
+          </div>
+          <small className="text-muted d-block mt-2">
+            Take photo opens your camera (rear camera on phones) for a photo of the statement. Choose file picks a photo or a .csv export from your device.
+          </small>
+          {cameraNote && <div className="alert alert-warning mt-3 mb-0">{cameraNote}</div>}
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/*,.csv,text/csv"
+            className="d-none"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleFile(f);
+              e.target.value = "";
+            }}
+          />
+          <input
+            ref={stmtCameraRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="d-none"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleFile(f);
+              e.target.value = "";
+            }}
+          />
+          {error && <div className="alert alert-danger mt-3 mb-0">{error}</div>}
+        </>
+      ) : (
+        <>
+          <p className="text-muted small">
+            From <strong>{fileName}</strong> · {rows.length} transaction{rows.length === 1 ? "" : "s"} found.
+            Correct any field inline, tick only the rows to import, then confirm. Nothing is saved until you confirm.
+          </p>
+          {warnings.map((w, i) => (
+            <div key={i} className="alert alert-warning py-2 mb-2">{w}</div>
+          ))}
+          {error && <div className="alert alert-danger py-2 mb-2">{error}</div>}
+          {columns.length > 0 && (
+            <div className="card mb-3">
+              <div className="card-body py-2">
+                <strong className="small">Column mapping</strong> — change any column the app guessed wrong.
+                <div className="row g-2 mt-1">
+                  {columns.map((c) => (
+                    <div className="col-6 col-md-4" key={c.index}>
+                      <label className="form-label small mb-0">{c.header}</label>
+                      <select className="form-select form-select-sm" value={c.role} onChange={(e) => setMapping(c.index, e.target.value as CsvColumn["role"])}>
+                        <option value="date">Date</option>
+                        <option value="description">Description</option>
+                        <option value="amount">Amount</option>
+                        <option value="debit">Debit (money out)</option>
+                        <option value="credit">Credit (money in)</option>
+                        <option value="ignore">Ignore</option>
+                      </select>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+          {busy ? (
+            <div className="alert alert-info">{busy}</div>
+          ) : (
+            <div className="table-responsive" style={{ maxHeight: 420, overflowY: "auto" }}>
+              <table className="table table-sm align-middle">
+                <thead>
+                  <tr>
+                    <th>
+                      <input type="checkbox" checked={rows.length > 0 && rows.every((r) => r.selected)} onChange={(e) => setRows((rs) => rs.map((r) => ({ ...r, selected: e.target.checked })))} aria-label="Select all" />
+                    </th>
+                    <th>Date</th>
+                    <th>Description</th>
+                    <th className="text-end">Amount</th>
+                    <th>Type</th>
+                    <th>Account</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((r) => (
+                    <tr key={r.id} className={r.selected ? "" : "opacity-50"}>
+                      <td>
+                        <input type="checkbox" checked={r.selected} onChange={(e) => setRow(r.id, { selected: e.target.checked })} aria-label="Import this row" />
+                      </td>
+                      <td><input type="date" className="form-control form-control-sm" value={r.date} onChange={(e) => setRow(r.id, { date: e.target.value })} /></td>
+                      <td><input className="form-control form-control-sm" value={r.description} onChange={(e) => setRow(r.id, { description: e.target.value })} /></td>
+                      <td><input type="number" min="0" step="0.01" className="form-control form-control-sm text-end" value={r.amount} onChange={(e) => setRow(r.id, { amount: parseFloat(e.target.value) || 0 })} /></td>
+                      <td>
+                        <select
+                          className="form-select form-select-sm"
+                          value={r.txnKind}
+                          onChange={(e) => {
+                            const k = e.target.value as "income" | "expense";
+                            setRow(r.id, { txnKind: k, account: k === "income" ? incomeAccounts[0] ?? "" : expenseAccounts[0] ?? "" });
+                          }}
+                        >
+                          <option value="expense">Money out</option>
+                          <option value="income">Money in</option>
+                        </select>
+                      </td>
+                      <td>
+                        <select className="form-select form-select-sm" value={r.account} onChange={(e) => setRow(r.id, { account: e.target.value })}>
+                          {(r.txnKind === "income" ? incomeAccounts : expenseAccounts).map((a) => (
+                            <option key={a} value={a}>{a}</option>
+                          ))}
+                        </select>
+                      </td>
+                      <td>{r.confidence === "low" && <span className="badge text-bg-warning text-dark" title="Direction or amount is a guess — check it">!</span>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-3">
+            <span className="small text-muted">
+              {selected.length} selected · Money in {fmt(inTotal)} · Money out {fmt(outTotal)}
+            </span>
+            <span className="d-flex gap-2">
+              <button type="button" className="btn btn-outline-secondary" onClick={() => { setRows([]); setColumns([]); setFileName(""); }}>Choose a different file</button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={selected.length === 0 || selected.some((r) => !r.date || r.amount <= 0 || !r.account)}
+                onClick={() => {
+                  onImport(selected.map((r) => ({ date: r.date, description: r.description.trim(), amount: round2(r.amount), kind: r.txnKind, account: r.account, source: `Bank statement import — ${fileName}` })));
+                  onClose();
+                }}
+              >
+                Import {selected.length} transaction{selected.length === 1 ? "" : "s"}
+              </button>
+            </span>
+          </div>
+          {selected.some((r) => !r.date || r.amount <= 0 || !r.account) && (
+            <small className="text-danger d-block mt-1">Every selected row needs a date, an amount over $0, and an account.</small>
+          )}
+        </>
+      )}
+    </Modal>
+  );
+}
+
+/* ---------- bulk import: Excel / CSV / PDF / Word ---------- */
+
+type ReviewCand = CandidateRecord & { payDir: "in" | "out"; payAccount: string };
+
+function ImportRecordsModal({
+  defaultKind,
+  existingInvoices,
+  existingBills,
+  incomeAccounts,
+  expenseAccounts,
+  onImport,
+  onClose,
+}: {
+  defaultKind: CandidateKind;
+  existingInvoices: { party: string; number: string; total: number; label: string }[];
+  existingBills: { party: string; number: string; total: number; label: string }[];
+  incomeAccounts: string[];
+  expenseAccounts: string[];
+  onImport: (cands: ReviewCand[], source: string) => void;
+  onClose: () => void;
+}) {
+  const [fileName, setFileName] = useState("");
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [step, setStep] = useState<"pick" | "map" | "review">("pick");
+  const [headers, setHeaders] = useState<string[]>([]);
+  const [gridRows, setGridRows] = useState<unknown[][]>([]);
+  const [columns, setColumns] = useState<ImportColumn[]>([]);
+  const [kind, setKind] = useState<CandidateKind>(defaultKind);
+  const [cands, setCands] = useState<ReviewCand[]>([]);
+
+  const toReview = (list: CandidateRecord[]): ReviewCand[] =>
+    list.map((c) => ({ ...c, payDir: "out", payAccount: expenseAccounts[0] ?? "" }));
+
+  const existing = [
+    ...existingInvoices.map((e) => ({ ...e, kind: "invoice" as CandidateKind })),
+    ...existingBills.map((e) => ({ ...e, kind: "bill" as CandidateKind })),
+  ];
+
+  const handleFile = async (file: File) => {
+    setError("");
+    setFileName(file.name);
+    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+    setBusy(`Reading ${file.name}…`);
+    try {
+      if (ext === "xlsx" || ext === "xls" || ext === "csv") {
+        const data = await parseSpreadsheetFile(file);
+        setHeaders(data.headers);
+        setGridRows(data.rows);
+        setColumns(detectColumns(data.headers));
+        setStep("map");
+      } else if (ext === "pdf") {
+        const text = await parsePdfFile(file);
+        setCands(toReview(flagDuplicates(documentTextToCandidates(text), existing)));
+        setStep("review");
+      } else if (ext === "docx") {
+        const { text, tables } = await parseDocxFile(file);
+        const table = tables.find((t) => t.length >= 2);
+        if (table) {
+          const [h, ...rows] = table;
+          setHeaders(h.map((x, i) => x || `Column ${i + 1}`));
+          setGridRows(rows);
+          setColumns(detectColumns(h));
+          setStep("map");
+        } else {
+          setCands(toReview(flagDuplicates(documentTextToCandidates(text), existing)));
+          setStep("review");
+        }
+      } else {
+        setError("That file type isn't supported — choose .xlsx, .csv, .pdf or .docx.");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not read that file.");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const buildCandidates = (cols: ImportColumn[], k: CandidateKind) => {
+    setCands(toReview(flagDuplicates(gridToCandidates(headers, gridRows, cols, k), existing)));
+    setStep("review");
+  };
+
+  const setCand = (i: number, patch: Partial<ReviewCand>) =>
+    setCands((cs) => cs.map((c, j) => (j === i ? { ...c, ...patch } : c)));
+
+  const setRole = (idx: number, role: ColumnRole) =>
+    setColumns((cs) => cs.map((c) => (c.index === idx ? { ...c, role } : c.role === role ? { ...c, role: "ignore" as const } : c)));
+
+  const selected = cands.filter((c) => c.selected);
+  const badSelected = selected.filter((c) => !c.party || !c.date || c.total <= 0 || (c.kind === "payment" && !c.payAccount));
+
+  return (
+    <Modal title="Import records" onClose={onClose} wide>
+      {step === "pick" && (
+        <>
+          <p className="text-muted">
+            Import bills, invoices or payments from a spreadsheet (.xlsx, .csv), a PDF, or a Word document (.docx).
+            Everything is parsed in your browser — review every row below before anything is saved.
+          </p>
+          <label className="btn btn-primary">
+            Choose file
+            <input
+              type="file"
+              accept=".xlsx,.xls,.csv,.pdf,.docx"
+              className="d-none"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleFile(f);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          {busy && <div className="alert alert-info mt-3 mb-0">{busy}</div>}
+          {error && <div className="alert alert-danger mt-3 mb-0">{error}</div>}
+        </>
+      )}
+
+      {step === "map" && (
+        <>
+          <p className="text-muted small">
+            From <strong>{fileName}</strong> · {gridRows.length} rows. Check the column mapping — change anything the app guessed wrong.
+          </p>
+          <div className="mb-3">
+            <label className="form-label">Import these rows as</label>
+            <select className="form-select" value={kind} onChange={(e) => setKind(e.target.value as CandidateKind)}>
+              <option value="bill">Bills</option>
+              <option value="invoice">Invoices</option>
+              <option value="payment">Payments</option>
+            </select>
+          </div>
+          <div className="row g-2">
+            {columns.map((c) => (
+              <div className="col-6 col-md-4" key={c.index}>
+                <label className="form-label small mb-0">{c.header}</label>
+                <select className="form-select form-select-sm" value={c.role} onChange={(e) => setRole(c.index, e.target.value as ColumnRole)}>
+                  <option value="party">Vendor / customer</option>
+                  <option value="date">Date</option>
+                  <option value="number">Invoice / bill number</option>
+                  <option value="description">Description</option>
+                  <option value="subtotal">Subtotal</option>
+                  <option value="hst">HST / GST</option>
+                  <option value="total">Total</option>
+                  <option value="status">Status</option>
+                  <option value="kind">Type (bill/invoice/payment)</option>
+                  <option value="ignore">Ignore</option>
+                </select>
+              </div>
+            ))}
+          </div>
+          <div className="d-flex gap-2 justify-content-end mt-3">
+            <button type="button" className="btn btn-outline-secondary" onClick={() => setStep("pick")}>Choose a different file</button>
+            <button type="button" className="btn btn-primary" onClick={() => buildCandidates(columns, kind)}>Review rows →</button>
+          </div>
+        </>
+      )}
+
+      {step === "review" && (
+        <>
+          <p className="text-muted small">
+            From <strong>{fileName}</strong> · {cands.length} row{cands.length === 1 ? "" : "s"} parsed.
+            Edit any field inline, tick only the rows to import, then confirm. Nothing is saved until you confirm.
+            Imported records stay editable afterwards, exactly like manual ones.
+          </p>
+          <div className="table-responsive" style={{ maxHeight: 440, overflowY: "auto" }}>
+            <table className="table table-sm align-middle">
+              <thead>
+                <tr>
+                  <th>
+                    <input type="checkbox" checked={cands.length > 0 && cands.every((c) => c.selected)} onChange={(e) => setCands((cs) => cs.map((c) => ({ ...c, selected: e.target.checked })))} aria-label="Select all" />
+                  </th>
+                  <th>Type</th>
+                  <th>Vendor / customer</th>
+                  <th>Date</th>
+                  <th>Number</th>
+                  <th>Description</th>
+                  <th className="text-end">Subtotal</th>
+                  <th className="text-end">HST (on file)</th>
+                  <th className="text-end">Total — will save</th>
+                  <th>Flags</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cands.map((c, i) => {
+                  const sub = c.kind === "payment" ? 0 : c.subtotal;
+                  const hstCalc = round2(sub * HST_RATE);
+                  const totalCalc = c.kind === "payment" ? c.total : round2(sub + hstCalc);
+                  return (
+                    <tr key={i} className={c.selected ? "" : "opacity-50"}>
+                      <td>
+                        <input type="checkbox" checked={c.selected} onChange={(e) => setCand(i, { selected: e.target.checked })} aria-label="Import this row" />
+                      </td>
+                      <td>
+                        <select className="form-select form-select-sm" value={c.kind} onChange={(e) => setCand(i, { kind: e.target.value as CandidateKind })}>
+                          <option value="bill">Bill</option>
+                          <option value="invoice">Invoice</option>
+                          <option value="payment">Payment</option>
+                        </select>
+                      </td>
+                      <td><input className="form-control form-control-sm" value={c.party} onChange={(e) => setCand(i, { party: e.target.value })} /></td>
+                      <td><input type="date" className="form-control form-control-sm" value={c.date} onChange={(e) => setCand(i, { date: e.target.value })} /></td>
+                      <td><input className="form-control form-control-sm" value={c.number} onChange={(e) => setCand(i, { number: e.target.value })} /></td>
+                      <td><input className="form-control form-control-sm" value={c.description} onChange={(e) => setCand(i, { description: e.target.value })} /></td>
+                      <td>
+                        {c.kind === "payment" ? (
+                          <span className="text-muted">—</span>
+                        ) : (
+                          <input type="number" min="0" step="0.01" className="form-control form-control-sm text-end" value={c.subtotal} onChange={(e) => setCand(i, { subtotal: parseFloat(e.target.value) || 0 })} />
+                        )}
+                      </td>
+                      <td>
+                        {c.kind === "payment" ? (
+                          <span className="text-muted">—</span>
+                        ) : (
+                          <input type="number" min="0" step="0.01" className="form-control form-control-sm text-end" value={c.hst} onChange={(e) => setCand(i, { hst: parseFloat(e.target.value) || 0 })} />
+                        )}
+                      </td>
+                      <td>
+                        {c.kind === "payment" ? (
+                          <input type="number" min="0" step="0.01" className="form-control form-control-sm text-end" value={c.total} onChange={(e) => setCand(i, { total: parseFloat(e.target.value) || 0 })} />
+                        ) : (
+                          <strong>{fmt(totalCalc)}</strong>
+                        )}
+                      </td>
+                      <td>
+                        <div className="d-flex flex-column gap-1">
+                          {c.flags.map((f, j) => (
+                            <span key={j} className={`badge ${/duplicate/i.test(f) ? "text-bg-danger" : "text-bg-warning text-dark"}`}>{f}</span>
+                          ))}
+                          {c.kind !== "payment" && Math.abs(c.hst - hstCalc) > 0.02 && c.hst > 0 && (
+                            <span className="badge text-bg-warning text-dark" title="The app always calculates HST at 13% from the subtotal — the saved total uses that figure.">HST on file {fmt(c.hst)} ≠ 13% ({fmt(hstCalc)})</span>
+                          )}
+                          {c.kind !== "payment" && Math.abs(c.total - totalCalc) > 0.02 && (
+                            <span className="badge text-bg-warning text-dark">File total {fmt(c.total)} ≠ will save {fmt(totalCalc)}</span>
+                          )}
+                          {c.kind === "payment" && (
+                            <span className="d-flex gap-1">
+                              <select className="form-select form-select-sm" value={c.payDir} onChange={(e) => setCand(i, { payDir: e.target.value as "in" | "out" })}>
+                                <option value="out">Money out</option>
+                                <option value="in">Money in</option>
+                              </select>
+                              <select className="form-select form-select-sm" value={c.payAccount} onChange={(e) => setCand(i, { payAccount: e.target.value })}>
+                                {(c.payDir === "in" ? incomeAccounts : expenseAccounts).map((a) => (
+                                  <option key={a} value={a}>{a}</option>
+                                ))}
+                              </select>
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-3">
+            <span className="small text-muted">
+              {selected.length} selected · HST is always calculated at 13% from the subtotal when saving — the “Total — will save” column is what lands in the books.
+            </span>
+            <span className="d-flex gap-2">
+              {headers.length > 0 && <button type="button" className="btn btn-outline-secondary" onClick={() => setStep("map")}>← Back to mapping</button>}
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={selected.length === 0 || badSelected.length > 0}
+                onClick={() => {
+                  onImport(selected, `Imported from ${fileName}`);
+                  onClose();
+                }}
+              >
+                Import {selected.length} record{selected.length === 1 ? "" : "s"}
+              </button>
+            </span>
+          </div>
+          {badSelected.length > 0 && (
+            <small className="text-danger d-block mt-1">Selected rows need a vendor/customer, a date, and an amount over $0 (payments also need an account). Fix them or untick them.</small>
+          )}
+        </>
+      )}
+    </Modal>
   );
 }
 
@@ -2112,18 +3737,56 @@ function InvoiceForm({
   products,
   onSave,
   onClose,
+  onAddCustomer,
 }: {
   initial?: Invoice;
   customers: Customer[];
   products: Product[];
   onSave: (v: Omit<Invoice, "id" | "number" | "status">) => void;
   onClose: () => void;
+  onAddCustomer: (c: Customer) => void;
 }) {
   const [customerId, setCustomerId] = useState(initial?.customerId ?? customers[0]?.id ?? "");
   const [date, setDate] = useState(initial?.date ?? "");
   const [dueDate, setDueDate] = useState(initial?.dueDate ?? "");
   const [lines, setLines] = useState<InvoiceLine[]>(initial?.lines ?? [{ desc: "", qty: 1, rate: 0 }]);
+  const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
+  const [ocrBusy, setOcrBusy] = useState<string | null>(null);
+  const [ocrError, setOcrError] = useState("");
+  const [ocrResult, setOcrResult] = useState<{ att: Attachment; parsed: ParsedInvoiceDoc } | null>(null);
+
+  const runOcrFor = async (att: Attachment) => {
+    setOcrError("");
+    setOcrBusy("Starting…");
+    try {
+      const res = await runOcr(att.dataUrl, (status, p) => setOcrBusy(`Reading image… ${status} ${Math.round(p * 100)}%`));
+      const parsed = parseInvoiceText(res.text, res.meanConfidence);
+      if (!parsed.rawText.trim()) {
+        setOcrError("No text found in that image — try a clearer photo.");
+        return;
+      }
+      setOcrResult({ att, parsed });
+    } catch (e) {
+      setOcrError(e instanceof Error ? e.message : "Could not read that image.");
+    } finally {
+      setOcrBusy(null);
+    }
+  };
+
+  const applyOcr = (apply: OcrApply) => {
+    let cid = apply.partyId;
+    if (!cid) {
+      cid = uid("c");
+      onAddCustomer({ id: cid, name: apply.partyName, email: "", phone: "", address: "" });
+    }
+    setCustomerId(cid);
+    setDate(apply.date);
+    setDueDate(apply.dueDate);
+    setLines(apply.lines);
+    setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
+    setOcrResult(null);
+  };
   const locked = initial?.status === "Paid";
   const subtotal = round2(lines.reduce((s, l) => s + l.qty * l.rate, 0));
   const hst = round2(subtotal * HST_RATE);
@@ -2142,9 +3805,10 @@ function InvoiceForm({
       return;
     }
     const d = date || new Date().toISOString().slice(0, 10);
-    onSave({ customerId, date: d, dueDate: dueDate || d, lines, subtotal, hst, total });
+    onSave({ customerId, date: d, dueDate: dueDate || d, lines, subtotal, hst, total, attachments });
   };
   return (
+    <>
     <form onSubmit={submit}>
       {locked && (
         <div className="alert alert-warning">
@@ -2266,8 +3930,24 @@ function InvoiceForm({
           <small className="text-muted">Totals update live as you edit the lines.</small>
         </div>
       </div>
+      {ocrBusy && <div className="alert alert-info py-2">{ocrBusy}</div>}
+      {ocrError && <div className="alert alert-danger py-2">{ocrError}<button type="button" className="btn-close float-end" aria-label="Dismiss" onClick={() => setOcrError("")} /></div>}
+      <AttachmentPicker attachments={attachments} onChange={setAttachments} disabled={locked} onOcr={locked ? undefined : (att) => void runOcrFor(att)} />
       <FormActions onClose={onClose} saveLabel={initial ? "Save changes" : "Create invoice"} />
     </form>
+    {ocrResult && (
+      <OcrReviewModal
+        kind="invoice"
+        imageName={ocrResult.att.name}
+        imageDataUrl={ocrResult.att.dataUrl}
+        parsed={ocrResult.parsed}
+        parties={customers}
+        partyLabel="Customer"
+        onConfirm={applyOcr}
+        onClose={() => setOcrResult(null)}
+      />
+    )}
+    </>
   );
 }
 
@@ -2277,12 +3957,14 @@ function BillForm({
   expenseAccounts,
   onSave,
   onClose,
+  onAddVendor,
 }: {
   initial?: Bill;
   vendors: Vendor[];
   expenseAccounts: string[];
   onSave: (v: Omit<Bill, "id" | "number" | "status">) => void;
   onClose: () => void;
+  onAddVendor: (v: Vendor) => void;
 }) {
   const [vendorId, setVendorId] = useState(initial?.vendorId ?? vendors[0]?.id ?? "");
   const [date, setDate] = useState(initial?.date ?? "");
@@ -2290,7 +3972,44 @@ function BillForm({
   const [description, setDescription] = useState(initial?.description ?? "");
   const [subtotal, setSubtotal] = useState(initial ? String(initial.subtotal) : "");
   const [expenseAccount, setExpenseAccount] = useState(initial?.expenseAccount ?? expenseAccounts[0] ?? "");
+  const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
+  const [ocrBusy, setOcrBusy] = useState<string | null>(null);
+  const [ocrError, setOcrError] = useState("");
+  const [ocrResult, setOcrResult] = useState<{ att: Attachment; parsed: ParsedInvoiceDoc } | null>(null);
+
+  const runOcrFor = async (att: Attachment) => {
+    setOcrError("");
+    setOcrBusy("Starting…");
+    try {
+      const res = await runOcr(att.dataUrl, (status, p) => setOcrBusy(`Reading image… ${status} ${Math.round(p * 100)}%`));
+      const parsed = parseInvoiceText(res.text, res.meanConfidence);
+      if (!parsed.rawText.trim()) {
+        setOcrError("No text found in that image — try a clearer photo.");
+        return;
+      }
+      setOcrResult({ att, parsed });
+    } catch (e) {
+      setOcrError(e instanceof Error ? e.message : "Could not read that image.");
+    } finally {
+      setOcrBusy(null);
+    }
+  };
+
+  const applyOcr = (apply: OcrApply) => {
+    let vid = apply.partyId;
+    if (!vid) {
+      vid = uid("v");
+      onAddVendor({ id: vid, name: apply.partyName, email: "", phone: "", category: "" });
+    }
+    setVendorId(vid);
+    setDate(apply.date);
+    setDueDate(apply.dueDate);
+    setDescription(apply.description);
+    setSubtotal(String(apply.subtotal));
+    setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
+    setOcrResult(null);
+  };
   const locked = initial?.status === "Paid";
   const sub = parseFloat(subtotal) || 0;
   const hst = round2(sub * HST_RATE);
@@ -2311,9 +4030,10 @@ function BillForm({
       return;
     }
     const d = date || new Date().toISOString().slice(0, 10);
-    onSave({ vendorId, date: d, dueDate: dueDate || d, description: description.trim(), subtotal: round2(sub), hst, total, expenseAccount });
+    onSave({ vendorId, date: d, dueDate: dueDate || d, description: description.trim(), subtotal: round2(sub), hst, total, expenseAccount, attachments });
   };
   return (
+    <>
     <form onSubmit={submit}>
       {locked && (
         <div className="alert alert-warning">
@@ -2374,8 +4094,24 @@ function BillForm({
           </div>
         </div>
       </div>
+      {ocrBusy && <div className="alert alert-info py-2">{ocrBusy}</div>}
+      {ocrError && <div className="alert alert-danger py-2">{ocrError}<button type="button" className="btn-close float-end" aria-label="Dismiss" onClick={() => setOcrError("")} /></div>}
+      <AttachmentPicker attachments={attachments} onChange={setAttachments} disabled={locked} onOcr={locked ? undefined : (att) => void runOcrFor(att)} />
       <FormActions onClose={onClose} saveLabel={initial ? "Save changes" : "Create bill"} />
     </form>
+    {ocrResult && (
+      <OcrReviewModal
+        kind="bill"
+        imageName={ocrResult.att.name}
+        imageDataUrl={ocrResult.att.dataUrl}
+        parsed={ocrResult.parsed}
+        parties={vendors}
+        partyLabel="Vendor"
+        onConfirm={applyOcr}
+        onClose={() => setOcrResult(null)}
+      />
+    )}
+    </>
   );
 }
 
@@ -2689,6 +4425,7 @@ function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; custome
             <div className="h5 mb-0">INVOICE {inv.number}</div>
             <small className="text-muted">
               Date {dateLabel(inv.date)} · Due {dateLabel(inv.dueDate)}
+              {inv.source ? ` · ${inv.source}` : ""}
             </small>
           </div>
           <span className={`badge ${inv.status === "Paid" ? "bg-success" : "bg-warning text-dark"}`}>{inv.status}</span>
@@ -2738,6 +4475,65 @@ function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; custome
             </tbody>
           </table>
         </div>
+        <AttachmentGallery attachments={inv.attachments ?? []} />
+        <div className="d-flex gap-2 justify-content-end no-print">
+          <button type="button" className="btn btn-outline-secondary" onClick={() => window.print()}>
+            Print
+          </button>
+          <button type="button" className="btn btn-primary" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BillDoc({ bill, vendor, details, onClose }: { bill: Bill; vendor?: Vendor; details: ProfileDetails; onClose: () => void }) {
+  return (
+    <div className="modal-backdrop-custom" onClick={onClose} role="presentation">
+      <div className="modal-card wide p-4 print-area" role="dialog" aria-modal="true" aria-label={`Bill ${bill.number}`} onClick={(e) => e.stopPropagation()}>
+        <DocHeader details={details} />
+        <div className="d-flex justify-content-between mb-3">
+          <div>
+            <div className="h5 mb-0">BILL {bill.number}</div>
+            <small className="text-muted">
+              Date {dateLabel(bill.date)} · Due {dateLabel(bill.dueDate)}
+              {bill.source ? ` · ${bill.source}` : ""}
+            </small>
+          </div>
+          <span className={`badge ${bill.status === "Paid" ? "bg-success" : "bg-warning text-dark"}`}>{bill.status}</span>
+        </div>
+        <p>
+          <strong>Vendor:</strong> {vendor?.name ?? "—"}
+          <br />
+          <small className="text-muted">{vendor?.email ?? ""}</small>
+        </p>
+        <table className="table">
+          <tbody>
+            <tr>
+              <td>Description</td>
+              <td className="text-end">{bill.description}</td>
+            </tr>
+            <tr>
+              <td>Expense account</td>
+              <td className="text-end">{bill.expenseAccount}</td>
+            </tr>
+            <tr>
+              <td>Subtotal</td>
+              <td className="text-end">{fmt(bill.subtotal)}</td>
+            </tr>
+            <tr>
+              <td>HST (13%)</td>
+              <td className="text-end">{fmt(bill.hst)}</td>
+            </tr>
+            <tr className="fw-bold">
+              <td>Total</td>
+              <td className="text-end">{fmt(bill.total)}</td>
+            </tr>
+          </tbody>
+        </table>
+        <AttachmentGallery attachments={bill.attachments ?? []} />
         <div className="d-flex gap-2 justify-content-end no-print">
           <button type="button" className="btn btn-outline-secondary" onClick={() => window.print()}>
             Print
