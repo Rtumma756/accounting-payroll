@@ -620,7 +620,7 @@ export interface Faq {
 export const STEP_FAQS: Record<string, Faq[]> = {
   business: [
     { q: "What if I'm a sole proprietor?", a: "Pick “Sole proprietorship”. Your legal name is your own name, and the operating name is the name you trade under — they can be the same." },
-    { q: "Where do I find my Business Number?", a: "It's the 9-digit number the CRA gave you when you registered, usually followed by two letters and four digits (like 987654321RC0001). It's on your CRA letters and your GST/HST registration. Leave it blank if you don't have one yet — you can add it later." },
+    { q: "Where do I find my Business Number?", a: "It's the 9-digit number the CRA gave you when you registered, usually followed by two letters and four digits (like 123456789RC0001). It's on your CRA letters and your GST/HST registration. Leave it blank if you don't have one yet — you can add it later." },
     { q: "What is a fiscal year-end?", a: "The last day of your business year — the date your annual books close. Most small businesses use December 31. It decides which year your income and expenses belong to." },
     { q: "Do I need an HST number?", a: "Only if you're registered for GST/HST. If your revenue is under $30,000 a year you usually don't have to register yet — leave it blank and add it when you register." },
   ],
@@ -680,8 +680,8 @@ export const STEP_SAMPLES: Record<string, StepSample> = {
       "Business type: Corporation",
       "Address: Suite 3101, 1 Quarrington Lane, North York, ON M3C 0S4",
       "Phone: +1 647-857-8018 · Email: rakesh@alliedinformatics.com",
-      "Business Number: 987654321RC0001",
-      "HST number: 987654321RT0001",
+      "Business Number: 11311999RC0001",
+      "HST number: 81311 1999 RT0001",
       "Fiscal year-end: December 31",
     ],
   },
