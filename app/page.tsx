@@ -73,6 +73,8 @@ import {
   revenueLabel,
 } from "@/lib/accounts";
 import { OnboardingWizard, DateField, IncorporationDocsEditor } from "./onboarding-wizard";
+import Genie from "../components/Genie";
+import type { GenieContext } from "@/lib/genie";
 import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
 import { grossFor, seedCompany, seedPersonal, stubFor } from "@/lib/seed";
@@ -1067,6 +1069,57 @@ export default function Home() {
   const d = data.details;
   const displayName = profile === "company" ? d.operatingName || d.legalName || "Company" : d.fullName || "Personal";
   const displayAddr = profile === "company" ? d.companyAddress || d.address : d.address;
+
+  /* ---------- Genie context: the app's own live books, for the
+      floating helper. Read from the same computed values the Overview
+      page shows, so Genie can never quote a number the app doesn't.
+
+      NOTE: this is deliberately a plain const, NOT a useMemo. Home
+      early-returns (loading / sign-in / no data yet) BEFORE this point,
+      and every hook before those returns already ran on the earlier
+      renders — a useMemo here would be the only hook after the early
+      returns, so the hook count would change between renders of this
+      component (19 while loading, 20 once the books load) and React
+      crashes the page (minified error #310 on guest entry; verified by
+      bisect Nov 29, 2026: static factory still crashed, removing the
+      hook fixed it). A plain object rebuild per render is cheap (small
+      object; the only work is sorting the pay-run list) and Genie only
+      reacts to the snapshot TEXT changing, not to object identity. */
+  const genieCtx: GenieContext = (() => {
+    const latestRun = [...data.payRuns].sort((a, b) => b.date.localeCompare(a.date))[0] ?? null;
+    return {
+      displayName,
+      profile,
+      currency: d.currency || "CAD",
+      isGuest: !user,
+      isDemo:
+        d.isDemo === true ||
+        // Legacy fallback: books seeded before the isDemo flag existed
+        // carry the seed's own dummy markers.
+        d.legalName === "Demo Consulting Ltd." ||
+        (d.fullName === "Alex Morgan" && d.email === "alex.morgan@example.com"),
+      isFresh: isFreshBooks(data),
+      cash,
+      openInvCount: openInvoices.length,
+      openInvTotal,
+      openBillCount: openBills.length,
+      openBillTotal,
+      expenseCount: data.expenses.length,
+      employeeCount: data.employees.length,
+      payRunCount: data.payRuns.length,
+      latestPayRunDate: latestRun?.date ?? "",
+      latestPayRunNet: latestRun?.net ?? 0,
+      latestPayRunStatus: latestRun?.status ?? "",
+      nextRemittance,
+      hstOwing,
+      budgetCount: budgets.length,
+      scenarioCount: scenarios.length,
+      revScheduleCount: revSchedules.length,
+      statementCount: bankStatements.length,
+      reconCount: reconRecords.length,
+      savedReportCount: savedReports.length,
+    };
+  })();
 
   const invRows = invSort.apply(
     data.invoices,
@@ -4502,6 +4555,8 @@ export default function Home() {
         </div>
       ))}
     </div>
+
+    <Genie ctx={genieCtx} />
     </main>
   );
 }
