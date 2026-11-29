@@ -842,7 +842,12 @@ export default function Home() {
     d: AppData,
     entries: { date: string; description: string; account: string; debit: number; credit: number; ref: string }[]
   ) => {
+    // A line with no debit and no credit is not a posting — it only
+    // clutters the ledger and Recent activity (a $0 "Contractor Fees"
+    // line appeared on a pay run with no contractors). Drop it here so
+    // every posting site gets the rule for free.
     for (const e of entries) {
+      if (round2(e.debit) === 0 && round2(e.credit) === 0) continue;
       d.ledger.push({ id: uid("le"), ...e, debit: round2(e.debit), credit: round2(e.credit) });
     }
   };
@@ -1199,6 +1204,7 @@ export default function Home() {
                     <h2 className="h6 mt-4">Recent activity</h2>
                     <ul className="list-unstyled small mb-0">
                       {[...ledger]
+                        .filter((l) => round2(l.debit) !== 0 || round2(l.credit) !== 0)
                         .slice(-8)
                         .reverse()
                         .map((l) => (
@@ -1892,14 +1898,40 @@ export default function Home() {
                                   // "2200 CPP Payable" …) didn't exist in a
                                   // wizard-built chart, so the entries landed
                                   // on ghost accounts and every report read $0.
-                                  postEntries(d2, [
-                                    { date: postDate, description: `Payroll — ${r.period}`, account: ensureAccount(d2, "Salaries & Wages", "Expense", "Expense"), debit: salaries, credit: 0, ref: `PR-${r.id}` },
-                                    { date: postDate, description: `Payroll — ${r.period}`, account: ensureAccount(d2, "Contractor Fees", "Expense", "Expense"), debit: contractor, credit: 0, ref: `PR-${r.id}` },
-                                    { date: postDate, description: `Payroll — ${r.period}`, account: ensureAccount(d2, "CPP Payable", "Liability", "Other Current Liability"), debit: 0, credit: cpp, ref: `PR-${r.id}` },
-                                    { date: postDate, description: `Payroll — ${r.period}`, account: ensureAccount(d2, "EI Payable", "Liability", "Other Current Liability"), debit: 0, credit: ei, ref: `PR-${r.id}` },
-                                    { date: postDate, description: `Payroll — ${r.period}`, account: ensureAccount(d2, "Income Tax Payable", "Liability", "Other Current Liability"), debit: 0, credit: tax, ref: `PR-${r.id}` },
-                                    { date: postDate, description: `Payroll — ${r.period} (net pay)`, account: bankLabel(d2), debit: 0, credit: r.net, ref: `PR-${r.id}` },
-                                  ]);
+                                  // A line is only added when its amount is
+                                  // non-zero, and its account is only created
+                                  // then — a pay run with no contractors must
+                                  // not mint a blank "Contractor Fees" account
+                                  // or a $0 ledger line.
+                                  const payLines: { account: string; debit: number; credit: number; description: string }[] = [];
+                                  const addPayLine = (
+                                    name: string,
+                                    type: Account["type"],
+                                    qbType: string,
+                                    debit: number,
+                                    credit: number,
+                                    description: string
+                                  ) => {
+                                    if (round2(debit) === 0 && round2(credit) === 0) return;
+                                    payLines.push({ account: ensureAccount(d2, name, type, qbType), debit, credit, description });
+                                  };
+                                  addPayLine("Salaries & Wages", "Expense", "Expense", salaries, 0, `Payroll — ${r.period}`);
+                                  addPayLine("Contractor Fees", "Expense", "Expense", contractor, 0, `Payroll — ${r.period}`);
+                                  addPayLine("CPP Payable", "Liability", "Other Current Liability", 0, cpp, `Payroll — ${r.period}`);
+                                  addPayLine("EI Payable", "Liability", "Other Current Liability", 0, ei, `Payroll — ${r.period}`);
+                                  addPayLine("Income Tax Payable", "Liability", "Other Current Liability", 0, tax, `Payroll — ${r.period}`);
+                                  if (round2(r.net) !== 0) {
+                                    payLines.push({
+                                      account: bankLabel(d2),
+                                      debit: 0,
+                                      credit: r.net,
+                                      description: `Payroll — ${r.period} (net pay)`,
+                                    });
+                                  }
+                                  postEntries(
+                                    d2,
+                                    payLines.map((l) => ({ date: postDate, description: l.description, account: l.account, debit: l.debit, credit: l.credit, ref: `PR-${r.id}` }))
+                                  );
                                 }
                               })
                             }
@@ -4526,8 +4558,9 @@ function ClearDataCard({ onClear }: { onClear: () => void }) {
         <h3 className="h6">Clear all data — start fresh</h3>
         <p className="text-muted small">
           Deletes every invoice, bill, expense, transaction, pay run, account and attachment in this profile — in this
-          browser and in your account — and takes you back to the empty setup wizard. The other profile is not
-          touched. This can&apos;t be undone.
+          browser and in your account — and resets your company and personal details to blank, so you start
+          completely fresh. It takes you back to the empty setup wizard. The other profile is not touched. This
+          can&apos;t be undone.
         </p>
         {confirm ? (
           <span className="d-inline-flex gap-2">
@@ -4588,6 +4621,28 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
   const jurInList = PROVINCES.includes(v.incorporationJurisdiction ?? "");
   const [jurOther, setJurOther] = useState(jurInList || !v.incorporationJurisdiction ? "" : v.incorporationJurisdiction ?? "");
   const [jurSelect, setJurSelect] = useState(jurInList ? v.incorporationJurisdiction ?? "" : v.incorporationJurisdiction ? "Other" : "");
+  /* The form edits a local copy, but the details behind it can change
+     without a submit — the wizard saves its draft as the user types,
+     and "Clear all data" resets them to blank. Without this, the form
+     keeps showing the old business (and the old incorporation/dates)
+     until the page reloads. Only reset when the incoming details
+     actually differ, so typing here is never clobbered. */
+  const lastInitialRef = useRef(JSON.stringify(initial));
+  useEffect(() => {
+    const sig = JSON.stringify(initial);
+    if (sig === lastInitialRef.current) return;
+    lastInitialRef.current = sig;
+    setV(initial);
+    const bt = initial.businessType ?? "";
+    const btIn = BUSINESS_TYPES.includes(bt);
+    setBtOther(btIn || !bt ? "" : bt);
+    setBtSelect(btIn ? bt : bt ? "Other" : "");
+    const jur = initial.incorporationJurisdiction ?? "";
+    const jurIn = PROVINCES.includes(jur);
+    setJurOther(jurIn || !jur ? "" : jur);
+    setJurSelect(jurIn ? jur : jur ? "Other" : "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initial]);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     onSave(v);

@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import type {
   Account,
   AssetItem,
@@ -88,6 +88,14 @@ function WF({ label, hint, help, children }: { label: string; hint?: string; hel
 /**
  * A dropdown with sensible presets plus "Other — type your own", which
  * reveals a free-text box. The user is never forced into a preset.
+ *
+ * Rendered as real DOM buttons, NOT a native <select>: a native
+ * select's popup lives outside the page, so a mouse-driven browser
+ * can't reliably click its options — step 3's Category picker failed
+ * three live re-tests that way while the state logic underneath was
+ * correct (a real-Chrome reproduction of the click flow works, and
+ * the live bundle matched the source). These options are ordinary
+ * buttons, so any real click lands on them, in any browser.
  */
 function PresetSelect({
   label,
@@ -112,17 +120,91 @@ function PresetSelect({
   onChange: (v: string) => void;
   onOtherChange: (v: string) => void;
 }) {
+  const [open, setOpen] = useState(false);
+  const [highlight, setHighlight] = useState(-1);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  // "Other" is always last, exactly once.
+  const all = [...options.filter((o) => o !== "Other"), "Other"];
+  const display = value === "Other" ? otherLabel : value === "" ? "Pick one…" : value;
+  // Close when the user clicks anywhere outside the picker, or Escape.
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open ]);
+  const pick = (v: string) => {
+    onChange(v);
+    setOpen(false);
+    setHighlight(-1);
+  };
+  const onToggleKey = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const cur = all.indexOf(value);
+      if (!open) {
+        setOpen(true);
+        setHighlight(e.key === "ArrowDown" ? Math.min(all.length - 1, Math.max(0, cur + 1)) : Math.max(0, cur - 1));
+      } else {
+        setHighlight((h) => Math.max(0, Math.min(all.length - 1, h + (e.key === "ArrowDown" ? 1 : -1))));
+      }
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (open && highlight >= 0) pick(all[highlight]);
+      else setOpen((o) => !o);
+    } else if (e.key === "Escape") {
+      setOpen(false);
+    }
+  };
   return (
     <WF label={label} hint={hint} help={help}>
-      <select className="form-select" value={value} onChange={(e) => onChange(e.target.value)}>
-        <option value="">Pick one…</option>
-        {options.map((o) => (
-          <option key={o} value={o}>
-            {o}
-          </option>
-        ))}
-        <option value="Other">{otherLabel}</option>
-      </select>
+      <div ref={wrapRef} className="position-relative" data-custom-select="preset">
+        <button
+          type="button"
+          className="form-control text-start d-flex justify-content-between align-items-center"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          onClick={() => {
+            setOpen((o) => !o);
+            setHighlight(all.indexOf(value));
+          }}
+          onKeyDown={onToggleKey}
+        >
+          <span className={value === "" ? "text-muted" : undefined}>{display}</span>
+          <span aria-hidden="true">▾</span>
+        </button>
+        {open && (
+          <div
+            className="position-absolute w-100 mt-1 card shadow-sm"
+            role="listbox"
+            aria-label={label}
+            style={{ zIndex: 60, maxHeight: 240, overflowY: "auto" }}
+          >
+            {all.map((o, i) => (
+              <button
+                key={o}
+                type="button"
+                role="option"
+                aria-selected={value === o}
+                className={`dropdown-item text-start ${highlight === i || value === o ? "active" : ""}`}
+                onMouseEnter={() => setHighlight(i)}
+                onClick={() => pick(o)}
+              >
+                {o === "Other" ? otherLabel : o}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
       {value === "Other" && (
         <input
           className="form-control mt-2"
@@ -678,6 +760,50 @@ export function OnboardingWizard({
 
   const set = (patch: Partial<OnboardingDraft>) => setDraft((d) => ({ ...d, ...patch }));
   const current = steps[step];
+
+  /* The draft is saved as the user types (debounced), not only on
+     Next/Back — so "Skip setup for now", a reload, or a remount never
+     loses the current step's entries. The hint says "Nothing is final
+     until the last screen", so entries must survive leaving mid-step.
+     Saved via refs so the timers never go stale; the unmount save is
+     skipped after Finish (Finish already applied the draft). */
+  const draftRef = useRef(draft);
+  const stepRef = useRef(step);
+  const saveDraftRef = useRef(onSaveDraft);
+  const finishedRef = useRef(false);
+  const firstSaveRef = useRef(true);
+  useEffect(() => {
+    draftRef.current = draft;
+  });
+  useEffect(() => {
+    stepRef.current = step;
+  });
+  useEffect(() => {
+    saveDraftRef.current = onSaveDraft;
+  });
+  useEffect(() => {
+    if (firstSaveRef.current) {
+      firstSaveRef.current = false;
+      return;
+    }
+    const t = window.setTimeout(() => saveDraftRef.current(draftRef.current, stepRef.current), 500);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, step]);
+  useEffect(() => {
+    return () => {
+      if (!finishedRef.current) saveDraftRef.current(draftRef.current, stepRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const exit = () => {
+    saveDraftRef.current(draftRef.current, stepRef.current);
+    onExit();
+  };
+  const finish = () => {
+    finishedRef.current = true;
+    onFinish(draft);
+  };
 
   /* When the Chart of Accounts step opens, rebuild its picks from
      everything collected so far (bank accounts, income sources,
@@ -1446,7 +1572,7 @@ export function OnboardingWizard({
               </>
             )}
           </div>
-          <button type="button" className="btn btn-sm btn-link text-muted flex-shrink-0" onClick={onExit}>
+          <button type="button" className="btn btn-sm btn-link text-muted flex-shrink-0" onClick={exit}>
             Skip setup for now
           </button>
         </div>
@@ -1475,7 +1601,8 @@ export function OnboardingWizard({
                 <h3 className="h6">Clear everything and start fresh</h3>
                 <p className="text-muted small mb-2">
                   Delete every invoice, bill, expense, transaction, pay run, account and attachment in this profile —
-                  in this browser and in your account — and start completely empty. This can&apos;t be undone.
+                  in this browser and in your account — and reset your company and personal details too, so you start
+                  completely empty. This can&apos;t be undone.
                 </p>
                 {clearConfirm ? (
                   <span className="d-inline-flex gap-2">
@@ -1528,7 +1655,7 @@ export function OnboardingWizard({
                     Next →
                   </button>
                 ) : (
-                  <button type="button" className="btn btn-primary" onClick={() => onFinish(draft)}>
+                  <button type="button" className="btn btn-primary" onClick={finish}>
                     Finish setup — go to my books
                   </button>
                 )}
