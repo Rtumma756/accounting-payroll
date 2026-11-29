@@ -27,6 +27,37 @@ export const ATTACHMENTS_BUCKET = "attachments";
 
 type Db = SupabaseClient;
 
+/**
+ * Repair data that predates a field: older local copies (saved before
+ * attachments, or before a newer field existed) can have invoices or
+ * bills with NO `attachments` array at all. Iterating one then throws
+ * "e.attachments is not iterable" and kills the whole sync — which is
+ * what happened on Nov 28, 2026. Every load/save path runs through
+ * this first so the app never crashes on a missing array again.
+ */
+export function normalizeAppData(d: AppData): AppData {
+  const arr = <T,>(v: T[] | undefined | null): T[] => (Array.isArray(v) ? v : []);
+  return {
+    ...d,
+    details: { ...d.details },
+    customers: arr(d.customers),
+    vendors: arr(d.vendors),
+    products: arr(d.products),
+    accounts: arr(d.accounts),
+    employees: arr(d.employees),
+    invoices: arr(d.invoices).map((i) => ({
+      ...i,
+      lines: arr(i.lines),
+      attachments: arr(i.attachments),
+    })),
+    bills: arr(d.bills).map((b) => ({ ...b, attachments: arr(b.attachments) })),
+    expenses: arr(d.expenses),
+    transactions: arr(d.transactions),
+    payRuns: arr(d.payRuns).map((r) => ({ ...r, stubs: arr(r.stubs) })),
+    ledger: arr(d.ledger),
+  };
+}
+
 function rowBase(userId: string, profile: ProfileKey) {
   return { user_id: userId, profile_key: profile };
 }
@@ -180,19 +211,23 @@ export async function loadCloudData(db: Db, userId: string, profile: ProfileKey)
  * keep using the returned copy).
  */
 export async function saveCloudData(db: Db, userId: string, profile: ProfileKey, data: AppData): Promise<AppData> {
+  // Repair old-format data first (see normalizeAppData): an invoice or
+  // bill without an `attachments` array would otherwise throw
+  // "e.attachments is not iterable" halfway through the save.
+  const raw = normalizeAppData(data);
   // 1. Upload pending images.
   const uploads: { att: Attachment; ownerType: "invoice" | "bill"; ownerId: string }[] = [];
-  for (const inv of data.invoices) {
-    for (const a of inv.attachments) {
+  for (const inv of raw.invoices) {
+    for (const a of inv.attachments ?? []) {
       if (!a.storagePath && a.dataUrl && isDataUrl(a.dataUrl)) uploads.push({ att: a, ownerType: "invoice", ownerId: inv.id });
     }
   }
-  for (const b of data.bills) {
-    for (const a of b.attachments) {
+  for (const b of raw.bills) {
+    for (const a of b.attachments ?? []) {
       if (!a.storagePath && a.dataUrl && isDataUrl(a.dataUrl)) uploads.push({ att: a, ownerType: "bill", ownerId: b.id });
     }
   }
-  const next: AppData = JSON.parse(JSON.stringify(data));
+  const next: AppData = JSON.parse(JSON.stringify(raw));
   for (const u of uploads) {
     const path = await uploadAttachmentImage(db, userId, profile, u.ownerType, u.ownerId, u.att);
     const list =
@@ -237,13 +272,13 @@ export async function saveCloudData(db: Db, userId: string, profile: ProfileKey,
   await replaceTable(db, "ledger_entries", userId, profile, next.ledger.map((l) => ({ ...base, ...l })));
   const attRows = [
     ...next.invoices.flatMap((i) =>
-      i.attachments.map((a) => ({
+      (i.attachments ?? []).map((a) => ({
         ...base, id: a.id, owner_type: "invoice", owner_id: i.id, name: a.name,
         storage_path: a.storagePath ?? null, size_bytes: null, added_at: a.addedAt, ocr_text: a.ocrText ?? null,
       }))
     ),
     ...next.bills.flatMap((b) =>
-      b.attachments.map((a) => ({
+      (b.attachments ?? []).map((a) => ({
         ...base, id: a.id, owner_type: "bill", owner_id: b.id, name: a.name,
         storage_path: a.storagePath ?? null, size_bytes: null, added_at: a.addedAt, ocr_text: a.ocrText ?? null,
       }))
@@ -258,6 +293,45 @@ export async function hasCloudData(db: Db, userId: string, profile: ProfileKey):
   const res = await db.from("profiles").select("user_id").eq("user_id", userId).eq("profile_key", profile).maybeSingle();
   if (res.error) throw new Error(`Could not check cloud data: ${res.error.message}`);
   return res.data !== null;
+}
+
+const CLOUD_TABLES = [
+  "profiles", "customers", "vendors", "products", "accounts", "employees",
+  "invoices", "bills", "expenses", "transactions", "pay_runs",
+  "ledger_entries", "attachments",
+] as const;
+
+/**
+ * Delete EVERYTHING this profile owns in the cloud — all tables for
+ * this profile_key only (the other profile's books are untouched) —
+ * plus the attached files in Storage. Used by "Clear all data —
+ * start fresh". Storage cleanup is best effort: a leftover file in a
+ * private bucket is harmless, and a storage hiccup must never block
+ * the books themselves being cleared.
+ */
+export async function clearCloudData(db: Db, userId: string, profile: ProfileKey): Promise<void> {
+  for (const table of CLOUD_TABLES) {
+    const res = await db.from(table).delete().eq("user_id", userId).eq("profile_key", profile);
+    if (res.error) throw new Error(`Could not clear ${table}: ${res.error.message}`);
+  }
+  try {
+    const paths: string[] = [];
+    const walk = async (prefix: string): Promise<void> => {
+      const { data, error } = await db.storage.from(ATTACHMENTS_BUCKET).list(prefix, { limit: 1000 });
+      if (error || !data) return;
+      for (const entry of data) {
+        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.id === null) await walk(path);
+        else paths.push(path);
+      }
+    };
+    await walk(`${userId}/${profile}`);
+    for (let i = 0; i < paths.length; i += 100) {
+      await db.storage.from(ATTACHMENTS_BUCKET).remove(paths.slice(i, i + 100));
+    }
+  } catch {
+    /* orphaned files stay in the private bucket — harmless */
+  }
 }
 
 /**

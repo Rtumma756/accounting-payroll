@@ -45,9 +45,9 @@ import {
   type ImportColumn,
 } from "@/lib/importers";
 import { supabase, supabaseConfigured } from "@/lib/supabase";
-import { loadCloudData, saveCloudData } from "@/lib/cloud";
+import { clearCloudData, loadCloudData, saveCloudData } from "@/lib/cloud";
 import { emptyData } from "@/lib/seed";
-import { applyOnboardingDraft, defaultDraft, isFreshBooks, BUSINESS_TYPES, PROVINCES } from "@/lib/onboarding";
+import { applyDraftDetails, applyOnboardingDraft, defaultDraft, isFreshBooks, BUSINESS_TYPES, PROVINCES } from "@/lib/onboarding";
 import { OnboardingWizard, IncorporationDocsEditor } from "./onboarding-wizard";
 import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
@@ -280,7 +280,16 @@ function AuthCard({ onLocal }: { onLocal: () => void }) {
     setBusy(true);
     try {
       if (mode === "up") {
-        const { data, error: err } = await supabase.auth.signUp({ email: email.trim(), password });
+        // emailRedirectTo pins the confirmation link to the live app.
+        // Without it Supabase falls back to the project's Site URL,
+        // which was never set — so confirmation emails linked to
+        // http://localhost:3000/ and landed on otp_expired. This does
+        // not depend on the dashboard Site URL being fixed.
+        const { data, error: err } = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
+          options: { emailRedirectTo: "https://accounting-payroll.vercel.app/" },
+        });
         if (err) throw err;
         if (data.session) {
           // Signed in immediately (email confirmation off).
@@ -383,8 +392,13 @@ export default function Home() {
   }, [profile]);
 
   const showToast = (text: string, kind: "success" | "danger" | "info" = "success") => {
+    // Identical toasts don't stack: a repeated "Sync failed" (one per
+    // failed retry) shows once, not as a wall of the same message.
     const id = uid("toast");
-    setToasts((t) => [...t, { id, text, kind }]);
+    setToasts((t) => {
+      if (t.some((x) => x.text === text && x.kind === kind)) return t;
+      return [...t, { id, text, kind }];
+    });
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
   };
 
@@ -558,12 +572,43 @@ export default function Home() {
   }, [data]);
 
   /** Persist the wizard draft on every Next/Skip so the user can leave
-      and pick up where they left off. */
+      and pick up where they left off. The draft's details are also
+      applied to the live books as the user goes — so the Setup form
+      behind the wizard shows what was just entered, instead of the
+      old values until Finish. (The chart and opening balances still
+      apply only on Finish.) */
   const saveWizardDraft = (draft: OnboardingDraft, step: number) => {
     update((d2) => {
       d2.details.onboardingDraft = draft;
       d2.details.onboardingStep = step;
+      applyDraftDetails(draft, d2.details);
     });
+  };
+
+  /** "Clear all data — start fresh": delete this profile's books from
+      the cloud (rows + attached files) and from this browser, then
+      open the wizard on truly empty books. The other profile is
+      untouched. The wizard remounts (wizardReset in its key) so it
+      restarts at step 1 with an empty draft. */
+  const [wizardReset, setWizardReset] = useState(0);
+  const clearAllData = async () => {
+    const fresh = emptyData(profile);
+    setCloudStatus("saving");
+    try {
+      if (user && supabase) {
+        await clearCloudData(supabase, user.id, profile);
+        await saveCloudData(supabase, user.id, profile, fresh);
+      }
+      dataRef.current = fresh;
+      setData(fresh);
+      setCloudStatus("saved");
+      setWizardReset((n) => n + 1);
+      openWizardFor(fresh);
+      showToast("All data cleared — you're starting fresh and empty.");
+    } catch (e) {
+      setCloudStatus("error");
+      showToast(e instanceof Error ? `Could not clear your data: ${e.message}` : "Could not clear your data.", "danger");
+    }
   };
 
   /** "Skip setup for now" — stop auto-opening; the banner keeps reminding. */
@@ -2079,6 +2124,7 @@ export default function Home() {
                 showToast("Demo data loaded — it replaced the current books for this profile.");
               }}
             />
+            <ClearDataCard onClear={() => void clearAllData()} />
           </section>
         )}
       </div>
@@ -2485,12 +2531,15 @@ export default function Home() {
 
     {showWizard && wizardDraft && (
       <OnboardingWizard
-        key={`${profile}-${user?.id ?? "local"}`}
+        key={`${profile}-${user?.id ?? "local"}-${wizardReset}`}
         profile={profile}
         draft={wizardDraft}
         existingAccounts={data.accounts}
         userId={user?.id ?? null}
         initialStep={wizardStep}
+        hasExistingBooks={!isFreshBooks(data)}
+        onboardingDone={data.details.onboardingDone}
+        onClearAll={clearAllData}
         onSaveDraft={saveWizardDraft}
         onFinish={finishWizard}
         onExit={exitWizard}
@@ -4390,6 +4439,38 @@ function TxnForm({
       </p>
       <FormActions onClose={onClose} saveLabel="Add transaction" />
     </form>
+  );
+}
+
+/** Clear all data — start fresh and empty. Two taps to confirm, and
+    it only ever touches this profile (the other profile's books stay). */
+function ClearDataCard({ onClear }: { onClear: () => void }) {
+  const [confirm, setConfirm] = useState(false);
+  return (
+    <div className="card mt-3 border-danger">
+      <div className="card-body">
+        <h3 className="h6">Clear all data — start fresh</h3>
+        <p className="text-muted small">
+          Deletes every invoice, bill, expense, transaction, pay run, account and attachment in this profile — in this
+          browser and in your account — and takes you back to the empty setup wizard. The other profile is not
+          touched. This can&apos;t be undone.
+        </p>
+        {confirm ? (
+          <span className="d-inline-flex gap-2">
+            <button type="button" className="btn btn-danger btn-sm" onClick={() => { onClear(); setConfirm(false); }}>
+              Yes, delete everything in this profile
+            </button>
+            <button type="button" className="btn btn-outline-secondary btn-sm" onClick={() => setConfirm(false)}>
+              Cancel
+            </button>
+          </span>
+        ) : (
+          <button type="button" className="btn btn-outline-danger btn-sm" onClick={() => setConfirm(true)}>
+            Clear all data…
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 

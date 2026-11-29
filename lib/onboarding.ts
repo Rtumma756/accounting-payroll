@@ -146,7 +146,7 @@ export const PROVINCES = [
   "Prince Edward Island",
   "Federal (Canada)",
 ];
-export const INCOME_CATEGORIES = ["Services", "Products / Sales", "Support / Retainers", "Rent", "Interest", "Other"];
+export const INCOME_CATEGORIES = ["Services", "Products / Sales", "Support / Retainers", "Rent", "Interest"];
 export const EXPENSE_CATEGORIES = [
   "Rent",
   "Utilities",
@@ -162,6 +162,49 @@ export const EXPENSE_CATEGORIES = [
 ];
 export const ASSET_TYPES = ["Fixed asset", "Other current asset", "Vehicle", "Equipment", "Cash / Bank"];
 export const LIABILITY_TYPES = ["Long term liability", "Other current liability", "Credit card", "Loan"];
+
+/* ------------------------------------------------------------------ */
+/* Date input: typed or pasted dates                                   */
+/* ------------------------------------------------------------------ */
+
+const MONTH_NAMES: Record<string, number> = {
+  jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2, apr: 3, april: 3,
+  may: 4, jun: 5, june: 5, jul: 6, july: 6, aug: 7, august: 7, sep: 8, sept: 8,
+  september: 8, oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11,
+};
+
+function validDate(y: number, m: number, d: number): string | null {
+  if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+/**
+ * Read a date the user typed or pasted, in any common format:
+ * 2026-01-15, 2026/01/15, 01/15/2026 (North American default — if the
+ * first number is over 12 it is read as day/month), 15 Jan 2026,
+ * Jan 15, 2026. Returns YYYY-MM-DD, or null when it can't be read.
+ */
+export function parseDateInput(raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return null;
+  let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (m) return validDate(+m[1], +m[2], +m[3]);
+  m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+  if (m) {
+    const a = +m[1];
+    const b = +m[2];
+    const y = +m[3];
+    const [mo, d] = a > 12 ? [b, a] : [a, b];
+    return validDate(y, mo, d);
+  }
+  m = s.match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/);
+  if (m && MONTH_NAMES[m[2].toLowerCase()] !== undefined) return validDate(+m[3], MONTH_NAMES[m[2].toLowerCase()] + 1, +m[1]);
+  m = s.match(/^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})$/);
+  if (m && MONTH_NAMES[m[1].toLowerCase()] !== undefined) return validDate(+m[3], MONTH_NAMES[m[1].toLowerCase()] + 1, +m[2]);
+  return null;
+}
 
 function businessTypeIsCorp(businessType: string): boolean {
   return businessType.trim().toLowerCase().startsWith("corporation");
@@ -251,8 +294,30 @@ export function defaultDraft(details: ProfileDetails, accounts: Account[]): Onbo
   const btOther = bt && !BUSINESS_TYPES.includes(bt) ? bt : "";
   const jur = details.incorporationJurisdiction ?? "";
   const jurOther = jur && !PROVINCES.includes(jur) ? jur : "";
-  const bankAccounts = details.bankAccounts ?? [];
-  const incomeSources = details.incomeSources ?? [];
+  // Bank accounts: if the profile has none saved yet but the chart
+  // already has bank accounts (e.g. books loaded from elsewhere), list
+  // those — otherwise the wizard says "No accounts added yet" while the
+  // dashboard plainly has accounts. Opening balance starts at 0; the
+  // user sets the real one.
+  let bankAccounts = details.bankAccounts ?? [];
+  if (bankAccounts.length === 0) {
+    bankAccounts = accounts
+      .filter((a) => a.type === "Asset" && /chequing|savings|bank|cash|credit/i.test(a.name))
+      .map((a) => ({
+        id: uid("ba"),
+        name: a.name,
+        type: (/credit/i.test(a.name) ? "credit-card" : /cash/i.test(a.name) ? "cash" : "bank") as BankAccountItem["type"],
+        openingBalance: 0,
+      }));
+  }
+  // A category typed free-hand earlier comes back as "Other" with the
+  // text in categoryOther — same pattern as businessTypeOther — so the
+  // dropdown shows "Other — type your own" with the text in its box.
+  const incomeSources = (details.incomeSources ?? []).map((s) =>
+    s.category && !INCOME_CATEGORIES.includes(s.category) && s.category !== "Other"
+      ? { ...s, category: "Other", categoryOther: s.category }
+      : s
+  );
   const revenueCategories = details.revenueCategories ?? [];
   const expenseCategories = details.expenseCategories ?? [];
   const assets = details.assets ?? [];
@@ -325,21 +390,41 @@ export interface ApplyResult {
 }
 
 /**
- * Turn a finished wizard draft into real books. The chart becomes the
- * app's live chart of accounts; opening balances are posted once,
- * balanced against Equity, dated the business start date. Accounts that
- * already have entries are never deleted by unticking them.
+ * The account number each chart pick WILL get, computed the same way
+ * applyOnboardingDraft assigns them: existing accounts keep their
+ * code; new accounts take the next free code in their type's range
+ * (1000s, 2000s, 3000s, 4000s, 5000s+), stepping by 10. Every pick
+ * gets a number — ticked or not — so the wizard can preview the number
+ * next to each row. The wizard shows these numbers next to each
+ * account, so the chart FAQ ("What do the numbers mean?") describes
+ * what is actually on screen.
  */
-export function applyOnboardingDraft(draft: OnboardingDraft, current: AppData, profile: ProfileKey): ApplyResult {
-  const next: AppData = structuredClone(current);
-  const notes: string[] = [];
-  const fresh = isFreshBooks(current);
-  const today = new Date().toISOString().slice(0, 10);
-  const startDate = draft.businessStartDate || today;
-  const isCorp = businessTypeIsCorp(draft.businessType === "Other" ? draft.businessTypeOther : draft.businessType);
+export function assignChartCodes(chart: ChartPick[], existing: Account[]): Map<string, string> {
+  const used = new Set(existing.map((a) => a.code));
+  const map = new Map<string, string>();
+  for (const pick of chart) {
+    if (pick.existingId) {
+      const ex = existing.find((a) => a.id === pick.existingId);
+      if (ex) map.set(pick.key, ex.code);
+      continue;
+    }
+    const t = qbTypeFor(pick.qbType);
+    let n = t.codeStart;
+    while (used.has(String(n))) n += 10;
+    used.add(String(n));
+    map.set(pick.key, String(n));
+  }
+  return map;
+}
 
-  // ---- details ----
-  const d = next.details;
+/**
+ * Copy a wizard draft's profile fields into the profile details — the
+ * part of applyOnboardingDraft that does NOT touch the chart or the
+ * ledger. The wizard calls this on every Next/Skip so the Setup form
+ * behind the wizard shows what the user entered as they go, instead
+ * of looking like nothing saved until Finish.
+ */
+export function applyDraftDetails(draft: OnboardingDraft, d: ProfileDetails): void {
   d.fullName = draft.fullName.trim();
   d.email = draft.email.trim();
   d.phone = draft.phone.trim();
@@ -361,21 +446,48 @@ export function applyOnboardingDraft(draft: OnboardingDraft, current: AppData, p
     draft.incorporationJurisdiction === "Other" ? draft.incorporationJurisdictionOther.trim() : draft.incorporationJurisdiction;
   d.corporationNumber = draft.corporationNumber.trim();
   d.directors = draft.directors.trim();
-  d.incomeSources = draft.incomeSources;
+  d.incomeSources = draft.incomeSources.map((s) => ({
+    id: s.id,
+    name: s.name,
+    // "Other — type your own" resolves to the typed text (or "Other"
+    // if nothing was typed), like businessTypeOther.
+    category: s.category === "Other" ? (s.categoryOther ?? "").trim() || "Other" : s.category,
+  }));
   d.revenueCategories = draft.revenueCategories;
   d.expenseCategories = draft.expenseCategories;
   d.assets = draft.assets;
   d.liabilities = draft.liabilities;
   d.bankAccounts = draft.bankAccounts;
   d.incorporationDocs = draft.incorporationDocs;
+}
+export function applyOnboardingDraft(draft: OnboardingDraft, current: AppData, profile: ProfileKey): ApplyResult {
+  const next: AppData = structuredClone(current);
+  const notes: string[] = [];
+  // Fresh = no entries AND no opening balances were ever posted. An
+  // account that somehow has entries but no OPENING ledger lines (for
+  // example a seeded demo set) is treated as never set up, so the
+  // wizard's opening balances actually post instead of being refused
+  // with "already posted when you first set up".
+  const hasOpeningEntries = current.ledger.some((e) => e.ref === "OPENING");
+  const fresh = isFreshBooks(current) || !hasOpeningEntries;
+  const today = new Date().toISOString().slice(0, 10);
+  const startDate = draft.businessStartDate || today;
+  const isCorp = businessTypeIsCorp(draft.businessType === "Other" ? draft.businessTypeOther : draft.businessType);
+
+  // ---- details ----
+  const d = next.details;
+  applyDraftDetails(draft, d);
   d.onboardingDone = true;
   d.onboardingStarted = true;
   d.onboardingStep = undefined;
 
   // ---- chart of accounts ----
+  // Codes are the ones assignChartCodes predicted (the same numbers the
+  // wizard preview showed), so what the user ticked is what is built.
+  const chartCodes = assignChartCodes(draft.chart, current.accounts);
   const finalAccounts: Account[] = [];
   const pickAccount = new Map<string, Account>();
-  const usedCodes = new Set(current.accounts.map((a) => a.code));
+  const usedCodes = new Set([...current.accounts.map((a) => a.code), ...chartCodes.values()]);
   const nextCode = (qbType: string): string => {
     const t = qbTypeFor(qbType);
     let n = t.codeStart;
@@ -405,7 +517,7 @@ export function applyOnboardingDraft(draft: OnboardingDraft, current: AppData, p
       }
     }
     const qb = qbTypeFor(pick.qbType);
-    const acc: Account = { id: uid("a"), code: nextCode(pick.qbType), name: pick.name.trim(), type: qb.appType };
+    const acc: Account = { id: uid("a"), code: chartCodes.get(pick.key) ?? nextCode(pick.qbType), name: pick.name.trim(), type: qb.appType };
     finalAccounts.push(acc);
     pickAccount.set(pick.key, acc);
   }
@@ -454,19 +566,24 @@ export function applyOnboardingDraft(draft: OnboardingDraft, current: AppData, p
           else opening.push({ date: startDate, description, account: eqLabel, debit: 0, credit: round2(-amount), ref: "OPENING" });
         }
       };
+      // The pick key can drift when a draft was built against an older
+      // chart; fall back to matching by name so an opening balance
+      // never silently vanishes.
+      const byName = (name: string) =>
+        finalAccounts.find((a) => a.name.trim().toLowerCase() === name.trim().toLowerCase());
       for (const b of draft.bankAccounts) {
         if (b.openingBalance === 0) continue;
-        const acc = pickAccount.get(`bank:${b.id}`);
+        const acc = pickAccount.get(`bank:${b.id}`) ?? byName(b.name);
         if (acc) post(acc, b.openingBalance, `Opening balance — ${b.name}`);
       }
       for (const a of draft.assets) {
         if (a.value <= 0) continue;
-        const acc = pickAccount.get(`asset:${a.id}`);
+        const acc = pickAccount.get(`asset:${a.id}`) ?? byName(a.name);
         if (acc) post(acc, a.value, `Opening balance — ${a.name}`);
       }
       for (const l of draft.liabilities) {
         if (l.value <= 0) continue;
-        const acc = pickAccount.get(`liab:${l.id}`);
+        const acc = pickAccount.get(`liab:${l.id}`) ?? byName(l.name);
         if (acc) post(acc, l.value, `Opening balance — ${l.name}`);
       }
       for (const e of opening) {
@@ -503,7 +620,7 @@ export interface Faq {
 export const STEP_FAQS: Record<string, Faq[]> = {
   business: [
     { q: "What if I'm a sole proprietor?", a: "Pick “Sole proprietorship”. Your legal name is your own name, and the operating name is the name you trade under — they can be the same." },
-    { q: "Where do I find my Business Number?", a: "It's the 9-digit number the CRA gave you when you registered, usually followed by two letters and four digits (like 123456789RC0001). It's on your CRA letters and your GST/HST registration. Leave it blank if you don't have one yet — you can add it later." },
+    { q: "Where do I find my Business Number?", a: "It's the 9-digit number the CRA gave you when you registered, usually followed by two letters and four digits (like 987654321RC0001). It's on your CRA letters and your GST/HST registration. Leave it blank if you don't have one yet — you can add it later." },
     { q: "What is a fiscal year-end?", a: "The last day of your business year — the date your annual books close. Most small businesses use December 31. It decides which year your income and expenses belong to." },
     { q: "Do I need an HST number?", a: "Only if you're registered for GST/HST. If your revenue is under $30,000 a year you usually don't have to register yet — leave it blank and add it when you register." },
   ],
@@ -563,8 +680,8 @@ export const STEP_SAMPLES: Record<string, StepSample> = {
       "Business type: Corporation",
       "Address: Suite 3101, 1 Quarrington Lane, North York, ON M3C 0S4",
       "Phone: +1 647-857-8018 · Email: rakesh@alliedinformatics.com",
-      "Business Number: 123456789RC0001",
-      "HST number: 123456789RT0001",
+      "Business Number: 987654321RC0001",
+      "HST number: 987654321RT0001",
       "Fiscal year-end: December 31",
     ],
   },

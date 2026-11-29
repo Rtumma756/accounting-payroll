@@ -69,6 +69,9 @@ export interface IncomeSource {
   id: string;
   name: string;
   category: string;
+  /** Free text when category is "Other — type your own" (same pattern
+      as businessTypeOther). Resolved to `category` on save. */
+  categoryOther?: string;
 }
 
 /** A bank, credit-card or cash account the business actually uses (wizard step 2). */
@@ -328,11 +331,16 @@ export interface AppData {
 export const HST_RATE = 0.13;
 
 export function round2(n: number): number {
-  return Math.round(n * 100) / 100;
+  const r = Math.round(n * 100) / 100;
+  // Normalize -0 (e.g. round2(-0.001)) so money never shows "$-0.00".
+  return r === 0 ? 0 : r;
 }
 
 export function fmt(n: number): string {
-  return "$" + n.toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  // Round through round2 first: a value like -0.001 would otherwise
+  // format as "$-0.00". After rounding, -0 is normalized to 0.
+  const v = round2(n);
+  return "$" + v.toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 export function uid(prefix: string): string {

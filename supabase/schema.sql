@@ -282,3 +282,19 @@ create policy "attachments owner delete" on storage.objects
     bucket_id = 'attachments'
     and auth.uid()::text = (string_to_array(name, '/'))[1]
   );
+
+-- =====================================================================
+-- Grants: RLS policies alone do NOT grant access. Without these, every
+-- read/write from a signed-in user fails with "permission denied for
+-- table <name>" (Postgres 42501) — which is what broke cloud sync on
+-- Nov 28, 2026. Keep these in step with supabase/migrations/0001_grants.sql.
+-- =====================================================================
+grant usage on schema public to anon, authenticated;
+
+grant select, insert, update, delete
+  on all tables in schema public
+  to anon, authenticated;
+
+alter default privileges in schema public
+  grant select, insert, update, delete on tables
+  to anon, authenticated;

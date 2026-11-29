@@ -22,7 +22,9 @@ import {
   QB_TYPES,
   STEP_FAQS,
   STEP_SAMPLES,
+  assignChartCodes,
   buildChartPicks,
+  parseDateInput,
   qbTypeFor,
 } from "@/lib/onboarding";
 import { supabase } from "@/lib/supabase";
@@ -162,6 +164,196 @@ function FaqList({ stepId }: { stepId: string }) {
           </details>
         ))}
       </div>
+    </div>
+  );
+}
+
+/** A date you can type or paste into, as well as pick from a calendar.
+    The plain <input type="date"> couldn't be filled by pasting, and its
+    month/year label closed the picker instead of letting the user jump
+    to another month or year — so this replaces it on the wizard's date
+    steps. Accepts 2026-01-15, 2026/01/15, 01/15/2026, 15 Jan 2026,
+    Jan 15, 2026. */
+function DateField({ value, onChange, label }: { value: string; onChange: (v: string) => void; label: string }) {
+  const [text, setText] = useState(value);
+  const [showPicker, setShowPicker] = useState(false);
+  useEffect(() => setText(value), [value]);
+  const commit = (raw: string) => {
+    const parsed = parseDateInput(raw);
+    if (parsed) {
+      onChange(parsed);
+      setText(parsed);
+    } else if (raw.trim() === "") {
+      onChange("");
+      setText("");
+    }
+    // Unreadable text stays as typed so the user can fix it — nothing
+    // is saved until it parses as a real date.
+  };
+  return (
+    <div className="position-relative" style={{ maxWidth: 320 }}>
+      <div className="input-group">
+        <input
+          className="form-control"
+          value={text}
+          placeholder="YYYY-MM-DD"
+          aria-label={label}
+          onChange={(e) => setText(e.target.value)}
+          onBlur={() => commit(text)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              commit(text);
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="btn btn-outline-secondary"
+          aria-label={`Pick a date for ${label}`}
+          aria-expanded={showPicker}
+          onClick={() => setShowPicker((s) => !s)}
+        >
+          📅
+        </button>
+      </div>
+      {showPicker && (
+        <div className="card shadow-sm p-2 position-absolute mt-1" style={{ zIndex: 40, background: "var(--bs-body-bg)" }}>
+          <DatePickerPanel
+            value={value}
+            onPick={(d) => {
+              onChange(d);
+              setText(d);
+              setShowPicker(false);
+            }}
+            onClose={() => setShowPicker(false)}
+          />
+        </div>
+      )}
+      <div className="form-text">Type or paste a date (2026-01-15, 01/15/2026 or 15 Jan 2026), or pick from the calendar.</div>
+    </div>
+  );
+}
+
+const PICKER_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/** Small month calendar. The month/year label is a button that opens
+    month selection, then year selection — it never just closes. */
+function DatePickerPanel({ value, onPick, onClose }: { value: string; onPick: (d: string) => void; onClose: () => void }) {
+  const parsed = value ? new Date(`${value}T00:00:00`) : null;
+  const start = parsed && !isNaN(parsed.getTime()) ? parsed : new Date();
+  const [view, setView] = useState({ y: start.getFullYear(), m: start.getMonth() });
+  const [mode, setMode] = useState<"days" | "months" | "years">("days");
+  const [yearPage, setYearPage] = useState(Math.floor(start.getFullYear() / 12) * 12);
+  const selected = value || "";
+  const daysInMonth = new Date(view.y, view.m + 1, 0).getDate();
+  const firstWeekday = new Date(view.y, view.m, 1).getDay();
+  const cells: (number | null)[] = [...Array<null>(firstWeekday).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
+  const shiftMonth = (delta: number) => {
+    const d = new Date(view.y, view.m + delta, 1);
+    setView({ y: d.getFullYear(), m: d.getMonth() });
+  };
+  return (
+    <div style={{ width: 264 }}>
+      <div className="d-flex justify-content-between align-items-center mb-2">
+        {mode === "days" ? (
+          <>
+            <button type="button" className="btn btn-sm btn-outline-secondary" aria-label="Previous month" onClick={() => shiftMonth(-1)}>
+              ‹
+            </button>
+            <button type="button" className="btn btn-sm btn-link text-decoration-none" onClick={() => setMode("months")}>
+              {PICKER_MONTHS[view.m]} {view.y}
+            </button>
+            <button type="button" className="btn btn-sm btn-outline-secondary" aria-label="Next month" onClick={() => shiftMonth(1)}>
+              ›
+            </button>
+          </>
+        ) : mode === "months" ? (
+          <>
+            <button type="button" className="btn btn-sm btn-outline-secondary" aria-label="Previous year" onClick={() => setView((v) => ({ ...v, y: v.y - 1 }))}>
+              ‹
+            </button>
+            <button type="button" className="btn btn-sm btn-link text-decoration-none" onClick={() => setMode("years")}>
+              {view.y}
+            </button>
+            <button type="button" className="btn btn-sm btn-outline-secondary" aria-label="Next year" onClick={() => setView((v) => ({ ...v, y: v.y + 1 }))}>
+              ›
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="btn btn-sm btn-outline-secondary" aria-label="Earlier years" onClick={() => setYearPage((y) => y - 12)}>
+              ‹
+            </button>
+            <span className="small fw-semibold">
+              {yearPage}–{yearPage + 11}
+            </span>
+            <button type="button" className="btn btn-sm btn-outline-secondary" aria-label="Later years" onClick={() => setYearPage((y) => y + 12)}>
+              ›
+            </button>
+          </>
+        )}
+        <button type="button" className="btn btn-sm btn-outline-secondary ms-1" aria-label="Close calendar" onClick={onClose}>
+          ✕
+        </button>
+      </div>
+      {mode === "days" && (
+        <div className="d-grid" style={{ gridTemplateColumns: "repeat(7, 1fr)", gap: 2 }}>
+          {["S", "M", "T", "W", "T", "F", "S"].map((d, i) => (
+            <div key={i} className="text-center text-muted small">
+              {d}
+            </div>
+          ))}
+          {cells.map((day, i) =>
+            day === null ? (
+              <div key={i} />
+            ) : (
+              <button
+                key={i}
+                type="button"
+                className={`btn btn-sm ${selected === `${view.y}-${String(view.m + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}` ? "btn-primary" : "btn-outline-secondary"}`}
+                onClick={() => onPick(`${view.y}-${String(view.m + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`)}
+              >
+                {day}
+              </button>
+            )
+          )}
+        </div>
+      )}
+      {mode === "months" && (
+        <div className="d-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)", gap: 4 }}>
+          {PICKER_MONTHS.map((name, i) => (
+            <button
+              key={name}
+              type="button"
+              className={`btn btn-sm ${i === view.m ? "btn-primary" : "btn-outline-secondary"}`}
+              onClick={() => {
+                setView((v) => ({ ...v, m: i }));
+                setMode("days");
+              }}
+            >
+              {name.slice(0, 3)}
+            </button>
+          ))}
+        </div>
+      )}
+      {mode === "years" && (
+        <div className="d-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)", gap: 4 }}>
+          {Array.from({ length: 12 }, (_, i) => yearPage + i).map((y) => (
+            <button
+              key={y}
+              type="button"
+              className={`btn btn-sm ${y === view.y ? "btn-primary" : "btn-outline-secondary"}`}
+              onClick={() => {
+                setView((v) => ({ ...v, y }));
+                setMode("months");
+              }}
+            >
+              {y}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -448,6 +640,9 @@ export function OnboardingWizard({
   existingAccounts,
   userId,
   initialStep = 0,
+  hasExistingBooks = false,
+  onboardingDone = false,
+  onClearAll,
   onSaveDraft,
   onFinish,
   onExit,
@@ -457,6 +652,12 @@ export function OnboardingWizard({
   existingAccounts: Account[];
   userId: string | null;
   initialStep?: number;
+  /** True when this account already has books (e.g. demo books from
+      before the empty-start change). The wizard asks up front whether
+      to keep them or clear them, instead of silently mixing. */
+  hasExistingBooks?: boolean;
+  onboardingDone?: boolean;
+  onClearAll?: () => Promise<void>;
   onSaveDraft: (draft: OnboardingDraft, step: number) => void;
   onFinish: (draft: OnboardingDraft) => void;
   onExit: () => void;
@@ -466,6 +667,13 @@ export function OnboardingWizard({
   const [draft, setDraft] = useState<OnboardingDraft>(initialDraft);
   const [hintDismissed, setHintDismissed] = useState(false);
   const [exampleStep, setExampleStep] = useState<string | null>(null);
+  /* First question when the account already has books and setup was
+     never finished: keep them, or clear everything and start empty?
+     Only asked once, at the start — "Review your setup" on a finished
+     account never asks again. */
+  const [existingChoice, setExistingChoice] = useState<"pending" | "keep">(hasExistingBooks && !onboardingDone ? "pending" : "keep");
+  const [clearConfirm, setClearConfirm] = useState(false);
+  const [clearing, setClearing] = useState(false);
 
   const set = (patch: Partial<OnboardingDraft>) => setDraft((d) => ({ ...d, ...patch }));
   const current = steps[step];
@@ -715,17 +923,19 @@ export function OnboardingWizard({
               <PresetSelect
                 label="Category"
                 help="A broad group for this source — it keeps your income report tidy."
-                value={INCOME_CATEGORIES.includes(s.category) ? s.category : s.category ? "Other" : ""}
-                other={INCOME_CATEGORIES.includes(s.category) ? "" : s.category}
+                value={INCOME_CATEGORIES.includes(s.category) ? s.category : s.category === "Other" ? "Other" : ""}
+                other={s.categoryOther ?? ""}
                 options={INCOME_CATEGORIES}
                 placeholder="e.g. Training"
                 onChange={(v) =>
                   set({
-                    incomeSources: draft.incomeSources.map((x, j) => (j === i ? { ...x, category: v === "Other" ? x.category : v } : x)),
+                    incomeSources: draft.incomeSources.map((x, j) =>
+                      j === i ? { ...x, category: v, categoryOther: v === "Other" ? x.categoryOther ?? "" : undefined } : x
+                    ),
                   })
                 }
                 onOtherChange={(v) =>
-                  set({ incomeSources: draft.incomeSources.map((x, j) => (j === i ? { ...x, category: v } : x)) })
+                  set({ incomeSources: draft.incomeSources.map((x, j) => (j === i ? { ...x, categoryOther: v } : x)) })
                 }
               />
             </div>
@@ -928,7 +1138,7 @@ export function OnboardingWizard({
       <div className="row">
         <div className="col-md-6">
           <WF label="Incorporation date" help="The date on your certificate of incorporation — the day the company legally came into being.">
-            <input type="date" className="form-control" value={draft.incorporationDate} onChange={(e) => set({ incorporationDate: e.target.value })} />
+            <DateField label="Incorporation date" value={draft.incorporationDate} onChange={(v) => set({ incorporationDate: v })} />
           </WF>
         </div>
         <div className="col-md-6">
@@ -973,7 +1183,7 @@ export function OnboardingWizard({
         hint="Your books start counting from this day."
         help="The first day the business existed. Anything before this date doesn't belong in this set of books, and your reports start counting from here."
       >
-        <input type="date" className="form-control" style={{ maxWidth: 260 }} value={draft.businessStartDate} onChange={(e) => set({ businessStartDate: e.target.value })} />
+        <DateField label="Business start date" value={draft.businessStartDate} onChange={(v) => set({ businessStartDate: v })} />
       </WF>
       <p className="text-muted small">Not sure of the exact day? Your best guess is fine — you can change it later in Setup.</p>
       <WhyAsk>
@@ -990,7 +1200,7 @@ export function OnboardingWizard({
         hint="When income tracking begins. For most businesses, it's the same as the business start date."
         help="The first day you started earning money. Sometimes a business exists for a while before its first client pays — say you incorporated in January but your first invoice went out in March."
       >
-        <input type="date" className="form-control" style={{ maxWidth: 260 }} value={draft.incomeStartDate} onChange={(e) => set({ incomeStartDate: e.target.value })} />
+        <DateField label="Income start date" value={draft.incomeStartDate} onChange={(v) => set({ incomeStartDate: v })} />
       </WF>
       <button
         type="button"
@@ -1010,13 +1220,18 @@ export function OnboardingWizard({
   const [customName, setCustomName] = useState("");
   const [customType, setCustomType] = useState(QB_TYPES[0].label);
 
+  /* Account numbers shown next to each chart row — the same numbers
+     the finish step will assign, so the preview never lies. */
+  const chartCodes = assignChartCodes(draft.chart, existingAccounts);
+
   const chartStep = (
     <div>
       <p className="text-muted small">
         Your Chart of Accounts is the list of buckets your money goes into — one bucket per bank account, per kind of
         income, per kind of expense. Every invoice, bill and payment lands in one of these buckets, and your reports
         are just the buckets added up. Tick the ones that fit; untick the rest. You can rename any bucket, and add
-        your own at the bottom of each group.
+        your own at the bottom of the list. The number next to each bucket is its account number — 1000s are things
+        you own, 2000s things you owe, 3000s your stake, 4000s income, 5000s and up costs.
       </p>
       {QB_TYPES.map((t) => {
         const picks = draft.chart.filter((p) => p.qbType === t.label);
@@ -1039,6 +1254,9 @@ export function OnboardingWizard({
                       set({ chart: draft.chart.map((x) => (x.key === p.key ? { ...x, ticked: e.target.checked } : x)) })
                     }
                   />
+                  <span className="text-muted small flex-shrink-0" style={{ width: 40 }} title="Account number">
+                    {chartCodes.get(p.key) ?? ""}
+                  </span>
                   <input
                     className="form-control form-control-sm"
                     value={p.name}
@@ -1207,53 +1425,118 @@ export function OnboardingWizard({
         )}
         <div className="d-flex justify-content-between align-items-baseline gap-2">
           <div>
-            <div className="text-muted small">
-              Step {step + 1} of {steps.length}
-              {current.encourage ? ` · ${current.encourage}` : ""}
-            </div>
-            <h2 className="h4 mb-0">{current.title}</h2>
-            <p className="text-muted mb-0">{current.sub}</p>
+            {existingChoice === "pending" ? (
+              <>
+                <div className="text-muted small">Before we start</div>
+                <h2 className="h4 mb-0">This account already has books in it</h2>
+                <p className="text-muted mb-0">
+                  There are already invoices, bills and accounts here — for example demo books from an earlier
+                  version. Choose what to do with them before we set anything up.
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="text-muted small">
+                  Step {step + 1} of {steps.length}
+                  {current.encourage ? ` · ${current.encourage}` : ""}
+                </div>
+                <h2 className="h4 mb-0">{current.title}</h2>
+                <p className="text-muted mb-0">{current.sub}</p>
+              </>
+            )}
           </div>
           <button type="button" className="btn btn-sm btn-link text-muted flex-shrink-0" onClick={onExit}>
             Skip setup for now
           </button>
         </div>
-        <div className="progress mt-3 mb-4" role="progressbar" aria-valuenow={step + 1} aria-valuemin={1} aria-valuemax={steps.length} aria-label="Setup progress">
-          <div className="progress-bar" style={{ width: `${((step + 1) / steps.length) * 100}%` }} />
-        </div>
-
-        {body}
-
-        <div className="d-flex flex-wrap gap-2 justify-content-between align-items-center mt-4">
-          <div className="d-flex gap-2">
-            {step > 0 && (
-              <button type="button" className="btn btn-outline-secondary" onClick={goBack}>
-                ← Back
-              </button>
-            )}
-            {step < steps.length - 1 && (
-              <button type="button" className="btn btn-outline-secondary" onClick={goNext}>
-                Skip this step
-              </button>
-            )}
+        {existingChoice !== "pending" && (
+          <div className="progress mt-3 mb-4" role="progressbar" aria-valuenow={step + 1} aria-valuemin={1} aria-valuemax={steps.length} aria-label="Setup progress">
+            <div className="progress-bar" style={{ width: `${((step + 1) / steps.length) * 100}%` }} />
           </div>
-          <div className="d-flex gap-2">
-            <button type="button" className="btn btn-outline-primary" onClick={() => setExampleStep(current.id)}>
-              See an example
-            </button>
-            {step < steps.length - 1 ? (
-              <button type="button" className="btn btn-primary" onClick={goNext}>
-                Next →
-              </button>
-            ) : (
-              <button type="button" className="btn btn-primary" onClick={() => onFinish(draft)}>
-                Finish setup — go to my books
-              </button>
-            )}
-          </div>
-        </div>
+        )}
 
-        {current.id !== "summary" && <FaqList stepId={current.id} />}
+        {existingChoice === "pending" ? (
+          <div className="mt-3">
+            <div className="card mb-3">
+              <div className="card-body">
+                <h3 className="h6">Keep my existing books</h3>
+                <p className="text-muted small mb-2">
+                  Carry on with what&apos;s already here. Your details and opening balances are added around the
+                  existing invoices, bills and accounts — nothing is deleted.
+                </p>
+                <button type="button" className="btn btn-primary" onClick={() => setExistingChoice("keep")}>
+                  Keep my existing books
+                </button>
+              </div>
+            </div>
+            <div className="card border-danger">
+              <div className="card-body">
+                <h3 className="h6">Clear everything and start fresh</h3>
+                <p className="text-muted small mb-2">
+                  Delete every invoice, bill, expense, transaction, pay run, account and attachment in this profile —
+                  in this browser and in your account — and start completely empty. This can&apos;t be undone.
+                </p>
+                {clearConfirm ? (
+                  <span className="d-inline-flex gap-2">
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      disabled={clearing}
+                      onClick={async () => {
+                        setClearing(true);
+                        await onClearAll?.();
+                      }}
+                    >
+                      {clearing ? "Clearing…" : "Yes, delete everything and start fresh"}
+                    </button>
+                    <button type="button" className="btn btn-outline-secondary" disabled={clearing} onClick={() => setClearConfirm(false)}>
+                      Cancel
+                    </button>
+                  </span>
+                ) : (
+                  <button type="button" className="btn btn-outline-danger" onClick={() => setClearConfirm(true)}>
+                    Clear everything and start fresh…
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            {body}
+
+            <div className="d-flex flex-wrap gap-2 justify-content-between align-items-center mt-4">
+              <div className="d-flex gap-2">
+                {step > 0 && (
+                  <button type="button" className="btn btn-outline-secondary" onClick={goBack}>
+                    ← Back
+                  </button>
+                )}
+                {step < steps.length - 1 && (
+                  <button type="button" className="btn btn-outline-secondary" onClick={goNext}>
+                    Skip this step
+                  </button>
+                )}
+              </div>
+              <div className="d-flex gap-2">
+                <button type="button" className="btn btn-outline-primary" onClick={() => setExampleStep(current.id)}>
+                  See an example
+                </button>
+                {step < steps.length - 1 ? (
+                  <button type="button" className="btn btn-primary" onClick={goNext}>
+                    Next →
+                  </button>
+                ) : (
+                  <button type="button" className="btn btn-primary" onClick={() => onFinish(draft)}>
+                    Finish setup — go to my books
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {current.id !== "summary" && <FaqList stepId={current.id} />}
+          </>
+        )}
       </div>
       {exampleStep && <ExampleModal stepId={exampleStep} onClose={() => setExampleStep(null)} />}
     </div>
