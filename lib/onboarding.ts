@@ -87,6 +87,7 @@ export const STANDARD_ACCOUNTS: StandardAccount[] = [
   { qbType: "Bank", name: "Savings", ticked: false },
   { qbType: "Bank", name: "Petty Cash", ticked: false },
   { qbType: "Accounts Receivable", name: "Accounts Receivable", ticked: true },
+  { qbType: "Other Current Asset", name: "HST Receivable (ITC)", ticked: true },
   { qbType: "Other Current Asset", name: "Inventory Asset", ticked: false },
   { qbType: "Other Current Asset", name: "Prepaid Expenses", ticked: false },
   { qbType: "Other Current Asset", name: "Undeposited Funds", ticked: true },
@@ -100,6 +101,7 @@ export const STANDARD_ACCOUNTS: StandardAccount[] = [
   { qbType: "Other Current Liability", name: "HST Payable", ticked: true },
   { qbType: "Other Current Liability", name: "CPP Payable", ticked: false },
   { qbType: "Other Current Liability", name: "EI Payable", ticked: false },
+  { qbType: "Other Current Liability", name: "Income Tax Payable", ticked: false },
   { qbType: "Other Current Liability", name: "Payroll Liabilities", ticked: false },
   { qbType: "Other Current Liability", name: "Sales Tax Payable", ticked: false },
   { qbType: "Long Term Liability", name: "Bank Loan", ticked: false },
@@ -178,6 +180,16 @@ function validDate(y: number, m: number, d: number): string | null {
   const dt = new Date(Date.UTC(y, m - 1, d));
   if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
   return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+/**
+ * Today's date in the USER's local timezone, as YYYY-MM-DD.
+ * `new Date().toISOString()` is UTC — after 7 p.m. EST it already says
+ * tomorrow, so invoice and bill dates defaulted a day ahead.
+ */
+export function localToday(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 /**
@@ -470,7 +482,7 @@ export function applyOnboardingDraft(draft: OnboardingDraft, current: AppData, p
   // with "already posted when you first set up".
   const hasOpeningEntries = current.ledger.some((e) => e.ref === "OPENING");
   const fresh = isFreshBooks(current) || !hasOpeningEntries;
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localToday();
   const startDate = draft.businessStartDate || today;
   const isCorp = businessTypeIsCorp(draft.businessType === "Other" ? draft.businessTypeOther : draft.businessType);
 

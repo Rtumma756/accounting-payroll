@@ -47,8 +47,21 @@ import {
 import { supabase, supabaseConfigured } from "@/lib/supabase";
 import { clearCloudData, loadCloudData, saveCloudData } from "@/lib/cloud";
 import { emptyData } from "@/lib/seed";
-import { applyDraftDetails, applyOnboardingDraft, defaultDraft, isFreshBooks, BUSINESS_TYPES, PROVINCES } from "@/lib/onboarding";
-import { OnboardingWizard, IncorporationDocsEditor } from "./onboarding-wizard";
+import { applyDraftDetails, applyOnboardingDraft, defaultDraft, isFreshBooks, localToday, BUSINESS_TYPES, PROVINCES } from "@/lib/onboarding";
+import {
+  accountBalance,
+  balanceByName as balanceByNameLib,
+  bankLabel,
+  cashBalance,
+  ensureAccount,
+  hstPayableLabel,
+  hstReceivableLabel,
+  isBankCode,
+  payablesLabel,
+  receivablesLabel,
+  revenueLabel,
+} from "@/lib/accounts";
+import { OnboardingWizard, DateField, IncorporationDocsEditor } from "./onboarding-wizard";
 import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
 import { grossFor, seedCompany, seedPersonal, stubFor } from "@/lib/seed";
@@ -256,6 +269,29 @@ function Stepper({ steps, current }: { steps: string[]; current: number }) {
 
 /* ---------- account sign-in (Supabase Auth) ---------- */
 
+/** Supabase's raw errors ("email rate limit exceeded", "User already
+    registered") mean nothing to a normal person — say what happened and
+    what to do, in plain words. */
+function friendlyAuthError(msg: string): string {
+  const m = msg.toLowerCase();
+  if (m.includes("rate limit") || m.includes("too many")) {
+    return "Too many sign-up emails right now — please wait a few minutes and try again.";
+  }
+  if (m.includes("already registered") || m.includes("already exists")) {
+    return "An account with this email already exists — try signing in instead.";
+  }
+  if (m.includes("invalid login credentials") || m.includes("invalid email or password")) {
+    return "That email or password doesn't match — check them and try again.";
+  }
+  if (m.includes("email not confirmed") || m.includes("not confirmed")) {
+    return "Check your email for the confirmation link, then sign in.";
+  }
+  if (m.includes("password")) {
+    return "There's a problem with the password — it needs at least 6 characters.";
+  }
+  return msg || "Sign-in failed — please try again.";
+}
+
 function AuthCard({ onLocal }: { onLocal: () => void }) {
   const [mode, setMode] = useState<"in" | "up">("in");
   const [email, setEmail] = useState("");
@@ -301,7 +337,7 @@ function AuthCard({ onLocal }: { onLocal: () => void }) {
         if (err) throw err;
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Sign-in failed.");
+      setError(friendlyAuthError(err instanceof Error ? err.message : ""));
     } finally {
       setBusy(false);
     }
@@ -446,10 +482,14 @@ export default function Home() {
           return;
         }
         // Fresh account: offer to move this browser's records in first.
+        // Show EMPTY books behind the dialog — never the previous
+        // account's browser-local books, which look like they already
+        // belong to this new account before the user has chosen anything.
         const local = readLocalProfile(p);
         if (local && (local.invoices.length > 0 || local.bills.length > 0 || local.transactions.length > 0)) {
-          dataRef.current = local;
-          setData(local);
+          const blank = emptyData(p);
+          dataRef.current = blank;
+          setData(blank);
           setMigration(local);
           return;
         }
@@ -476,6 +516,15 @@ export default function Home() {
     if (!db || !u || !snapshot) return;
     try {
       const updated = await saveCloudData(db, u.id, profileRef.current, snapshot);
+      // STALE-SYNC GUARD: saving takes seconds (13 tables), and the
+      // user can keep working meanwhile. If a newer local save landed
+      // while this one was in flight (Finish, Mark paid, Approve…),
+      // dataRef.current is no longer this snapshot — applying the old
+      // result here would silently undo the newer change (the first
+      // Finish after Clear, reverted approvals and flickering pay-run
+      // lists were all this bug). Discard it: the newer save scheduled
+      // its own sync, which will carry the fresh data to the cloud.
+      if (dataRef.current !== snapshot) return;
       dataRef.current = updated;
       setData(updated);
       try {
@@ -565,6 +614,9 @@ export default function Home() {
     if (!prevDataNull.current) return;
     prevDataNull.current = false;
     const det = data.details;
+    // Never auto-open the wizard over the migration dialog — the user
+    // is choosing what happens to the browser books first.
+    if (migration) return;
     if (!det.onboardingDone && isFreshBooks(data) && !det.onboardingStarted) {
       openWizardFor(data);
     }
@@ -592,6 +644,12 @@ export default function Home() {
       restarts at step 1 with an empty draft. */
   const [wizardReset, setWizardReset] = useState(0);
   const clearAllData = async () => {
+    // A sync debounced from an edit made just before Clear must not
+    // fire afterwards and resurrect the old books.
+    if (cloudTimer.current) {
+      window.clearTimeout(cloudTimer.current);
+      cloudTimer.current = null;
+    }
     const fresh = emptyData(profile);
     setCloudStatus("saving");
     try {
@@ -632,7 +690,7 @@ export default function Home() {
   };
 
   useEffect(() => {
-    setToday(new Date().toISOString().slice(0, 10));
+    setToday(localToday());
     try {
       const t = localStorage.getItem("ap-theme");
       if (t === "light" || t === "dark" || t === "auto") setTheme(t);
@@ -712,24 +770,15 @@ export default function Home() {
     if (toastMsg) showToast(toastMsg, toastKind);
   };
 
-  /* ---------- derived figures ---------- */
+  /* ---------- chart-account resolution (by NAME, not hardcoded codes) ----------
+     See lib/accounts.ts: the wizard numbers accounts by QuickBooks type
+     range, so every posting below resolves the account by name in the
+     LIVE chart (creating it when missing) instead of using seed-era
+     codes that pointed at the wrong accounts or none at all. */
   const ledger = data?.ledger ?? [];
-  const cash = useMemo(() => {
-    return round2(
-      ledger
-        .filter((l) => l.account.startsWith("1000"))
-        .reduce((s, l) => s + l.debit - l.credit, 0)
-    );
-  }, [ledger]);
+  const cash = useMemo(() => cashBalance(data?.accounts ?? [], ledger), [data, ledger]);
 
-  const acctBalance = (code: string): number => {
-    const acct = data?.accounts.find((a) => a.code === code);
-    const rows = ledger.filter((l) => l.account.startsWith(code));
-    const net = rows.reduce((s, l) => s + l.debit - l.credit, 0);
-    if (!acct) return round2(net);
-    if (acct.type === "Liability" || acct.type === "Equity" || acct.type === "Income") return round2(-net);
-    return round2(net);
-  };
+  const acctBalance = (code: string): number => accountBalance(data?.accounts ?? [], ledger, code);
 
   const openInvoices = useMemo(() => (data?.invoices ?? []).filter((i) => i.status !== "Paid"), [data]);
   const openBills = useMemo(() => (data?.bills ?? []).filter((b) => b.status !== "Paid"), [data]);
@@ -742,10 +791,29 @@ export default function Home() {
     return runs[0] ?? null;
   }, [data]);
 
-  const hstCollected = acctBalance("2100");
-  const hstItc = acctBalance("1200");
+  /** Balance of the account with this name in the live chart (0 when the
+      account doesn't exist yet). By name, not by code — the wizard's
+      codes differ from the old seed numbering, so code-based lookups
+      read the wrong accounts (a $500 long-term loan was showing up as
+      payroll tax, and EI payable showed negative). */
+  const balanceByName = (name: string): number => balanceByNameLib(data?.accounts ?? [], ledger, name);
+
+  const hstCollected = balanceByName("HST Payable");
+  const hstItc = balanceByName("HST Receivable (ITC)");
   const hstOwing = round2(hstCollected - hstItc);
-  const deductionsPayable = round2(acctBalance("2200") + acctBalance("2300") + acctBalance("2400"));
+  const cppPayable = balanceByName("CPP Payable");
+  const eiPayable = balanceByName("EI Payable");
+  const incomeTaxPayable = balanceByName("Income Tax Payable");
+  const deductionsPayable = round2(cppPayable + eiPayable + incomeTaxPayable);
+  /** Next payroll remittance: the 15th of the month after the latest pay
+      run — never a hard-coded demo date on fresh books. */
+  const nextRemittance: string | null = useMemo(() => {
+    if (!data || data.payRuns.length === 0) return null;
+    const latest = [...data.payRuns].map((r) => r.date).sort().pop()!;
+    const [y, m] = latest.split("-").map(Number);
+    const d = new Date(y, m, 15); // month m (0-based m) = the month after
+    return d.toLocaleDateString("en-CA", { month: "short", day: "numeric", year: "numeric" });
+  }, [data]);
   const cashBuffer = round2(cash - openBillTotal - (nextRun ? nextRun.net : 0));
 
   const invSort = useSortFilter<Invoice>();
@@ -757,7 +825,7 @@ export default function Home() {
   const cashFlow = useMemo(() => {
     const byMonth = new Map<string, { inn: number; out: number }>();
     for (const l of ledger) {
-      if (!l.account.startsWith("1000")) continue;
+      if (!isBankCode(l.account.split(" ")[0])) continue;
       const m = l.date.slice(0, 7);
       const cur = byMonth.get(m) ?? { inn: 0, out: 0 };
       cur.inn += l.debit;
@@ -794,7 +862,9 @@ export default function Home() {
     }
   };
 
-  const [today, setToday] = useState("2026-11-28");
+  // Placeholder until the mount effect below sets the real local date —
+  // calling new Date() during render breaks the static prerender.
+  const [today, setToday] = useState("");
 
   if (authState === "loading") {
     return (
@@ -1123,8 +1193,8 @@ export default function Home() {
                       <dd className="col-5 text-end fw-bold">{fmt(hstOwing)}</dd>
                       <dt className="col-7">Payroll deductions payable</dt>
                       <dd className="col-5 text-end">{fmt(deductionsPayable)}</dd>
-                      <dt className="col-7">Demo remittance due</dt>
-                      <dd className="col-5 text-end">Dec 15, 2026</dd>
+                      <dt className="col-7">Next payroll remittance due</dt>
+                      <dd className="col-5 text-end">{nextRemittance ?? "—"}</dd>
                     </dl>
                     <h2 className="h6 mt-4">Recent activity</h2>
                     <ul className="list-unstyled small mb-0">
@@ -1221,8 +1291,8 @@ export default function Home() {
                                       if (!x) return;
                                       x.status = "Paid";
                                       postEntries(d2, [
-                                        { date: today, description: `Payment received — ${x.number}`, account: "1000 Cash — Bank", debit: x.total, credit: 0, ref: x.number },
-                                        { date: today, description: `Payment received — ${x.number}`, account: "1100 Accounts Receivable", debit: 0, credit: x.total, ref: x.number },
+                                        { date: today, description: `Payment received — ${x.number}`, account: bankLabel(d2), debit: x.total, credit: 0, ref: x.number },
+                                        { date: today, description: `Payment received — ${x.number}`, account: receivablesLabel(d2), debit: 0, credit: x.total, ref: x.number },
                                       ]);
                                     },
                                     `Invoice ${inv.number} marked paid — ${fmt(inv.total)} received.`
@@ -1415,8 +1485,8 @@ export default function Home() {
                                       if (!x) return;
                                       x.status = "Paid";
                                       postEntries(d2, [
-                                        { date: today, description: `Bill paid — ${x.number}`, account: "2000 Accounts Payable", debit: x.total, credit: 0, ref: x.number },
-                                        { date: today, description: `Bill paid — ${x.number}`, account: "1000 Cash — Bank", debit: 0, credit: x.total, ref: x.number },
+                                        { date: today, description: `Bill paid — ${x.number}`, account: payablesLabel(d2), debit: x.total, credit: 0, ref: x.number },
+                                        { date: today, description: `Bill paid — ${x.number}`, account: bankLabel(d2), debit: 0, credit: x.total, ref: x.number },
                                       ]);
                                     },
                                     `Bill ${b.number} paid — ${fmt(b.total)}.`
@@ -1675,11 +1745,12 @@ export default function Home() {
               <div className="card-body">
                 <h2 className="h6">Payroll remittance</h2>
                 <p className="mb-1">
-                  CPP payable {fmt(acctBalance("2200"))} · EI payable {fmt(acctBalance("2300"))} · Income tax
-                  payable {fmt(acctBalance("2400"))} — total <strong>{fmt(deductionsPayable)}</strong>
+                  CPP payable {fmt(cppPayable)} · EI payable {fmt(eiPayable)} · Income tax
+                  payable {fmt(incomeTaxPayable)} — total <strong>{fmt(deductionsPayable)}</strong>
                 </p>
                 <p className="text-muted small mb-0">
-                  Demo remittance due Dec 15, 2026. Deductions use simplified 2026 CPP (5.95%), EI (1.64%) and
+                  {nextRemittance ? `Next remittance due ${nextRemittance}. ` : "No pay runs yet — remittance dates appear once you have payroll. "}
+                  Deductions use simplified 2026 CPP (5.95%), EI (1.64%) and
                   federal + Ontario brackets — estimates only; confirm against CRA payroll tables before remitting.
                   Contractors have no CPP/EI/tax withheld.
                 </p>
@@ -1806,6 +1877,7 @@ export default function Home() {
                                 if (!ns) return;
                                 r.status = ns as PayRun["status"];
                                 if (ns === "Paid") {
+                                  const postDate = r.date || today;
                                   const salaries = round2(
                                     r.stubs
                                       .filter((s) => d2.employees.find((e) => e.id === s.employeeId)?.type !== "contractor")
@@ -1815,13 +1887,18 @@ export default function Home() {
                                   const cpp = round2(r.stubs.reduce((s, x) => s + x.cpp, 0));
                                   const ei = round2(r.stubs.reduce((s, x) => s + x.ei, 0));
                                   const tax = round2(r.stubs.reduce((s, x) => s + x.fedTax + x.provTax, 0));
+                                  // Accounts resolved by NAME in the live chart — the
+                                  // old hardcoded codes ("5000 Salaries & Wages",
+                                  // "2200 CPP Payable" …) didn't exist in a
+                                  // wizard-built chart, so the entries landed
+                                  // on ghost accounts and every report read $0.
                                   postEntries(d2, [
-                                    { date: today, description: `Payroll — ${r.period}`, account: "5000 Salaries & Wages", debit: salaries, credit: 0, ref: `PR-${r.id}` },
-                                    { date: today, description: `Payroll — ${r.period}`, account: "5100 Contractor Fees", debit: contractor, credit: 0, ref: `PR-${r.id}` },
-                                    { date: today, description: `Payroll — ${r.period}`, account: "2200 CPP Payable", debit: 0, credit: cpp, ref: `PR-${r.id}` },
-                                    { date: today, description: `Payroll — ${r.period}`, account: "2300 EI Payable", debit: 0, credit: ei, ref: `PR-${r.id}` },
-                                    { date: today, description: `Payroll — ${r.period}`, account: "2400 Income Tax Payable", debit: 0, credit: tax, ref: `PR-${r.id}` },
-                                    { date: today, description: `Payroll — ${r.period} (net pay)`, account: "1000 Cash — Bank", debit: 0, credit: r.net, ref: `PR-${r.id}` },
+                                    { date: postDate, description: `Payroll — ${r.period}`, account: ensureAccount(d2, "Salaries & Wages", "Expense", "Expense"), debit: salaries, credit: 0, ref: `PR-${r.id}` },
+                                    { date: postDate, description: `Payroll — ${r.period}`, account: ensureAccount(d2, "Contractor Fees", "Expense", "Expense"), debit: contractor, credit: 0, ref: `PR-${r.id}` },
+                                    { date: postDate, description: `Payroll — ${r.period}`, account: ensureAccount(d2, "CPP Payable", "Liability", "Other Current Liability"), debit: 0, credit: cpp, ref: `PR-${r.id}` },
+                                    { date: postDate, description: `Payroll — ${r.period}`, account: ensureAccount(d2, "EI Payable", "Liability", "Other Current Liability"), debit: 0, credit: ei, ref: `PR-${r.id}` },
+                                    { date: postDate, description: `Payroll — ${r.period}`, account: ensureAccount(d2, "Income Tax Payable", "Liability", "Other Current Liability"), debit: 0, credit: tax, ref: `PR-${r.id}` },
+                                    { date: postDate, description: `Payroll — ${r.period} (net pay)`, account: bankLabel(d2), debit: 0, credit: r.net, ref: `PR-${r.id}` },
                                   ]);
                                 }
                               })
@@ -1892,7 +1969,7 @@ export default function Home() {
                 <div className="card h-100">
                   <div className="card-body">
                     <h2 className="h5">Profit &amp; loss</h2>
-                    <p className="text-muted small">From the general ledger, demo period November 2026.</p>
+                    <p className="text-muted small">From the general ledger.</p>
                     <table className="table table-sm">
                       <tbody>
                         {data.accounts
@@ -2229,8 +2306,6 @@ export default function Home() {
           }
           onSave={(vals) => {
             update((d2) => {
-              const revAcct = (desc: string) =>
-                desc.toLowerCase().includes("support") ? "4100 Support Revenue" : "4000 Consulting Revenue";
               if (modal.id) {
                 const old = d2.invoices.find((i) => i.id === modal.id);
                 if (!old) return;
@@ -2239,9 +2314,9 @@ export default function Home() {
                 d2.invoices = d2.invoices.map((i) => (i.id === modal.id ? next : i));
                 const custName = d2.customers.find((c) => c.id === next.customerId)?.name ?? "";
                 postEntries(d2, [
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: "1100 Accounts Receivable", debit: next.total, credit: 0, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revAcct(next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: "2100 HST Payable", debit: 0, credit: next.hst, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: receivablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: hstPayableLabel(d2), debit: 0, credit: next.hst, ref: next.number },
                 ]);
               } else {
                 const nums = d2.invoices.map((i) => parseInt(i.number.replace(/\D/g, ""), 10) || 0);
@@ -2250,9 +2325,9 @@ export default function Home() {
                 const next: Invoice = { id: uid("inv"), number, status: "Unpaid", ...vals };
                 d2.invoices.push(next);
                 postEntries(d2, [
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: "1100 Accounts Receivable", debit: next.total, credit: 0, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revAcct(next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: "2100 HST Payable", debit: 0, credit: next.hst, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: receivablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: hstPayableLabel(d2), debit: 0, credit: next.hst, ref: next.number },
                 ]);
               }
             }, "Invoice saved — posted to the ledger.");
@@ -2285,8 +2360,8 @@ export default function Home() {
                 const vendName = d2.vendors.find((v) => v.id === next.vendorId)?.name ?? "";
                 postEntries(d2, [
                   { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: next.expenseAccount, debit: next.subtotal, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: "1200 HST Receivable (ITC)", debit: next.hst, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: "2000 Accounts Payable", debit: 0, credit: next.total, ref: next.number },
+                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: hstReceivableLabel(d2), debit: next.hst, credit: 0, ref: next.number },
+                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: payablesLabel(d2), debit: 0, credit: next.total, ref: next.number },
                 ]);
               } else {
                 const nums = d2.bills.map((b) => parseInt(b.number.replace(/\D/g, ""), 10) || 0);
@@ -2296,8 +2371,8 @@ export default function Home() {
                 d2.bills.push(next);
                 postEntries(d2, [
                   { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: next.expenseAccount, debit: next.subtotal, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: "1200 HST Receivable (ITC)", debit: next.hst, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: "2000 Accounts Payable", debit: 0, credit: next.total, ref: next.number },
+                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: hstReceivableLabel(d2), debit: next.hst, credit: 0, ref: next.number },
+                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: payablesLabel(d2), debit: 0, credit: next.total, ref: next.number },
                 ]);
               }
             }, "Bill saved — posted to the ledger.");
@@ -2318,7 +2393,7 @@ export default function Home() {
               const post = (ex: Expense) =>
                 postEntries(d2, [
                   { date: ex.date, description: ex.description, account: ex.account, debit: ex.amount, credit: 0, ref: ex.id },
-                  { date: ex.date, description: ex.description, account: "1000 Cash — Bank", debit: 0, credit: ex.amount, ref: ex.id },
+                  { date: ex.date, description: ex.description, account: bankLabel(d2), debit: 0, credit: ex.amount, ref: ex.id },
                 ]);
               if (modal.id) {
                 reverseRef(d2, modal.id, today, "edit expense");
@@ -2349,13 +2424,13 @@ export default function Home() {
               d2.transactions.push(t);
               if (vals.kind === "income") {
                 postEntries(d2, [
-                  { date: vals.date, description: vals.description, account: "1000 Cash — Bank", debit: vals.amount, credit: 0, ref: t.id },
+                  { date: vals.date, description: vals.description, account: bankLabel(d2), debit: vals.amount, credit: 0, ref: t.id },
                   { date: vals.date, description: vals.description, account: vals.account, debit: 0, credit: vals.amount, ref: t.id },
                 ]);
               } else {
                 postEntries(d2, [
                   { date: vals.date, description: vals.description, account: vals.account, debit: vals.amount, credit: 0, ref: t.id },
-                  { date: vals.date, description: vals.description, account: "1000 Cash — Bank", debit: 0, credit: vals.amount, ref: t.id },
+                  { date: vals.date, description: vals.description, account: bankLabel(d2), debit: 0, credit: vals.amount, ref: t.id },
                 ]);
               }
             }, `Transaction saved — ${fmt(vals.amount)} ${vals.kind}.`);
@@ -2377,13 +2452,13 @@ export default function Home() {
               d2.transactions.push(t);
               if (v.kind === "income") {
                 postEntries(d2, [
-                  { date: v.date, description: v.description, account: "1000 Cash — Bank", debit: v.amount, credit: 0, ref: t.id },
+                  { date: v.date, description: v.description, account: bankLabel(d2), debit: v.amount, credit: 0, ref: t.id },
                   { date: v.date, description: v.description, account: v.account, debit: 0, credit: v.amount, ref: t.id },
                 ]);
               } else {
                 postEntries(d2, [
                   { date: v.date, description: v.description, account: v.account, debit: v.amount, credit: 0, ref: t.id },
-                  { date: v.date, description: v.description, account: "1000 Cash — Bank", debit: 0, credit: v.amount, ref: t.id },
+                  { date: v.date, description: v.description, account: bankLabel(d2), debit: 0, credit: v.amount, ref: t.id },
                 ]);
               }
             }
@@ -2418,16 +2493,15 @@ export default function Home() {
                 const next: Invoice = { id: uid("inv"), number, customerId: cust?.id ?? "", date: c.date, dueDate: c.date, lines: [{ desc, qty: 1, rate: subtotal }], subtotal, hst, total, status: c.status, attachments: [], source };
                 d2.invoices.push(next);
                 const custName = cust?.name ?? "";
-                const revAcct = desc.toLowerCase().includes("support") ? "4100 Support Revenue" : "4000 Consulting Revenue";
                 postEntries(d2, [
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: "1100 Accounts Receivable", debit: next.total, credit: 0, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revAcct, debit: 0, credit: next.subtotal, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: "2100 HST Payable", debit: 0, credit: next.hst, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: receivablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revenueLabel(d2, desc), debit: 0, credit: next.subtotal, ref: next.number },
+                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: hstPayableLabel(d2), debit: 0, credit: next.hst, ref: next.number },
                 ]);
                 if (c.status === "Paid") {
                   postEntries(d2, [
-                    { date: next.date, description: `Payment received — ${next.number}`, account: "1000 Cash — Bank", debit: next.total, credit: 0, ref: next.number },
-                    { date: next.date, description: `Payment received — ${next.number}`, account: "1100 Accounts Receivable", debit: 0, credit: next.total, ref: next.number },
+                    { date: next.date, description: `Payment received — ${next.number}`, account: bankLabel(d2), debit: next.total, credit: 0, ref: next.number },
+                    { date: next.date, description: `Payment received — ${next.number}`, account: receivablesLabel(d2), debit: 0, credit: next.total, ref: next.number },
                   ]);
                 }
               } else if (c.kind === "bill") {
@@ -2448,13 +2522,13 @@ export default function Home() {
                 const vendName = vend?.name ?? "";
                 postEntries(d2, [
                   { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: next.expenseAccount, debit: next.subtotal, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: "1200 HST Receivable (ITC)", debit: next.hst, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: "2000 Accounts Payable", debit: 0, credit: next.total, ref: next.number },
+                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: hstReceivableLabel(d2), debit: next.hst, credit: 0, ref: next.number },
+                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: payablesLabel(d2), debit: 0, credit: next.total, ref: next.number },
                 ]);
                 if (c.status === "Paid") {
                   postEntries(d2, [
-                    { date: next.date, description: `Bill paid — ${next.number}`, account: "2000 Accounts Payable", debit: next.total, credit: 0, ref: next.number },
-                    { date: next.date, description: `Bill paid — ${next.number}`, account: "1000 Cash — Bank", debit: 0, credit: next.total, ref: next.number },
+                    { date: next.date, description: `Bill paid — ${next.number}`, account: payablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
+                    { date: next.date, description: `Bill paid — ${next.number}`, account: bankLabel(d2), debit: 0, credit: next.total, ref: next.number },
                   ]);
                 }
               } else {
@@ -2471,13 +2545,13 @@ export default function Home() {
                 d2.transactions.push(t);
                 if (t.kind === "income") {
                   postEntries(d2, [
-                    { date: t.date, description: t.description, account: "1000 Cash — Bank", debit: t.amount, credit: 0, ref: t.id },
+                    { date: t.date, description: t.description, account: bankLabel(d2), debit: t.amount, credit: 0, ref: t.id },
                     { date: t.date, description: t.description, account: t.account, debit: 0, credit: t.amount, ref: t.id },
                   ]);
                 } else {
                   postEntries(d2, [
                     { date: t.date, description: t.description, account: t.account, debit: t.amount, credit: 0, ref: t.id },
-                    { date: t.date, description: t.description, account: "1000 Cash — Bank", debit: 0, credit: t.amount, ref: t.id },
+                    { date: t.date, description: t.description, account: bankLabel(d2), debit: 0, credit: t.amount, ref: t.id },
                   ]);
                 }
               }
@@ -3968,7 +4042,7 @@ function InvoiceForm({
       setErr("Every line needs a description, quantity and rate.");
       return;
     }
-    const d = date || new Date().toISOString().slice(0, 10);
+    const d = date || localToday();
     onSave({ customerId, date: d, dueDate: dueDate || d, lines, subtotal, hst, total, attachments });
   };
   return (
@@ -4193,7 +4267,7 @@ function BillForm({
       setErr("Enter an amount greater than $0.");
       return;
     }
-    const d = date || new Date().toISOString().slice(0, 10);
+    const d = date || localToday();
     onSave({ vendorId, date: d, dueDate: dueDate || d, description: description.trim(), subtotal: round2(sub), hst, total, expenseAccount, attachments });
   };
   return (
@@ -4307,7 +4381,7 @@ function ExpenseForm({
       setErr("Enter an amount greater than $0.");
       return;
     }
-    const d = date || new Date().toISOString().slice(0, 10);
+    const d = date || localToday();
     onSave({ date: d, description: description.trim(), category: category.trim(), amount: round2(amt), account });
   };
   return (
@@ -4380,7 +4454,7 @@ function TxnForm({
       setErr("Enter an amount greater than $0.");
       return;
     }
-    const d = date || new Date().toISOString().slice(0, 10);
+    const d = date || localToday();
     onSave({ date: d, description: description.trim(), amount: round2(amt), kind, category: category.trim(), account: account || accounts[0] || "" });
   };
   return (
@@ -4629,12 +4703,12 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
               <div className="row">
                 <div className="col-6">
                   <F label="Business start date">
-                    <input type="date" className="form-control" value={v.businessStartDate ?? ""} onChange={(e) => set("businessStartDate", e.target.value)} />
+                    <DateField label="Business start date" value={v.businessStartDate ?? ""} onChange={(d) => set("businessStartDate", d)} />
                   </F>
                 </div>
                 <div className="col-6">
                   <F label="Income start date">
-                    <input type="date" className="form-control" value={v.incomeStartDate ?? ""} onChange={(e) => set("incomeStartDate", e.target.value)} />
+                    <DateField label="Income start date" value={v.incomeStartDate ?? ""} onChange={(d) => set("incomeStartDate", d)} />
                   </F>
                 </div>
               </div>
@@ -4642,7 +4716,7 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
               <div className="row">
                 <div className="col-6">
                   <F label="Incorporation date">
-                    <input type="date" className="form-control" value={v.incorporationDate ?? ""} onChange={(e) => set("incorporationDate", e.target.value)} />
+                    <DateField label="Incorporation date" value={v.incorporationDate ?? ""} onChange={(d) => set("incorporationDate", d)} />
                   </F>
                 </div>
                 <div className="col-6">

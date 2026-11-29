@@ -173,8 +173,9 @@ function FaqList({ stepId }: { stepId: string }) {
     month/year label closed the picker instead of letting the user jump
     to another month or year — so this replaces it on the wizard's date
     steps. Accepts 2026-01-15, 2026/01/15, 01/15/2026, 15 Jan 2026,
-    Jan 15, 2026. */
-function DateField({ value, onChange, label }: { value: string; onChange: (v: string) => void; label: string }) {
+    Jan 15, 2026. Exported for the Setup form, which has the same
+    problem with its native date inputs. */
+export function DateField({ value, onChange, label }: { value: string; onChange: (v: string) => void; label: string }) {
   const [text, setText] = useState(value);
   const [showPicker, setShowPicker] = useState(false);
   useEffect(() => setText(value), [value]);
