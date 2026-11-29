@@ -3904,14 +3904,27 @@ export default function Home() {
               </div>
             )}
             <DemoDataCard
-              isDemo={data.details.isDemo === true}
+              isDemo={
+                data.details.isDemo === true ||
+                // Legacy fallback: books seeded before the isDemo flag
+                // existed carry the seed's own dummy markers.
+                data.details.legalName === "Demo Consulting Ltd." ||
+                (data.details.fullName === "Alex Morgan" && data.details.email === "alex.morgan@example.com")
+              }
               onLoad={() => {
                 const fresh = profile === "company" ? seedCompany() : seedPersonal();
                 save(fresh);
                 showToast("Demo data loaded — it replaced the current books for this profile.");
               }}
             />
-            <ClearDataCard isDemo={data.details.isDemo === true} onClear={() => void clearAllData()} />
+            <ClearDataCard
+              isDemo={
+                data.details.isDemo === true ||
+                data.details.legalName === "Demo Consulting Ltd." ||
+                (data.details.fullName === "Alex Morgan" && data.details.email === "alex.morgan@example.com")
+              }
+              onClear={() => void clearAllData()}
+            />
           </section>
         )}
       </div>
