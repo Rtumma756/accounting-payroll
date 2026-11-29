@@ -1,5 +1,115 @@
 export type ProfileKey = "company" | "personal";
 
+/** One pick in the wizard's Chart of Accounts step. */
+export type ChartPickSource =
+  | "standard"
+  | "bank"
+  | "income"
+  | "category"
+  | "asset"
+  | "liability"
+  | "existing"
+  | "custom";
+
+export interface ChartPick {
+  key: string;
+  qbType: string;
+  name: string;
+  ticked: boolean;
+  existingId?: string;
+  source: ChartPickSource;
+}
+
+/** The setup wizard's working state. Lives in `details.onboardingDraft`
+    while the user is mid-setup; cleared when they finish. */
+export interface OnboardingDraft {
+  // Step 1 — business / personal details
+  fullName: string;
+  email: string;
+  phone: string;
+  address: string;
+  role: string;
+  legalName: string;
+  operatingName: string;
+  businessType: string;
+  businessTypeOther: string;
+  companyAddress: string;
+  companyPhone: string;
+  companyEmail: string;
+  businessNumber: string;
+  hstNumber: string;
+  fiscalYearEnd: string;
+  // Step 2 — accounts
+  bankAccounts: BankAccountItem[];
+  // Step 3 — income sources
+  incomeSources: IncomeSource[];
+  // Step 4 — revenue & expense categories
+  revenueCategories: CategoryItem[];
+  expenseCategories: CategoryItem[];
+  // Step 5 — assets & liabilities
+  assets: AssetItem[];
+  liabilities: LiabilityItem[];
+  // Step 6 — incorporation
+  incorporationDate: string;
+  incorporationJurisdiction: string;
+  incorporationJurisdictionOther: string;
+  corporationNumber: string;
+  directors: string;
+  incorporationDocs: IncorporationDoc[];
+  // Step 7 — business start date
+  businessStartDate: string;
+  // Step 8 — income start date
+  incomeStartDate: string;
+  // Step 9 — chart of accounts
+  chart: ChartPick[];
+}
+
+/** One income source / revenue stream (wizard step 3). */
+export interface IncomeSource {
+  id: string;
+  name: string;
+  category: string;
+}
+
+/** A bank, credit-card or cash account the business actually uses (wizard step 2). */
+export interface BankAccountItem {
+  id: string;
+  name: string;
+  type: "bank" | "credit-card" | "cash";
+  openingBalance: number;
+}
+
+/** A revenue or expense category, with an optional opening figure (wizard step 4). */
+export interface CategoryItem {
+  name: string;
+  opening?: number;
+}
+
+/** An asset or liability with an opening value (wizard step 5). */
+export interface AssetItem {
+  id: string;
+  name: string;
+  type: string;
+  value: number;
+}
+export interface LiabilityItem {
+  id: string;
+  name: string;
+  type: string;
+  value: number;
+}
+
+/** An incorporation document kept with the profile (wizard step 6).
+    Cloud accounts: the file lives in the private Storage bucket and only
+    storagePath is kept. Local mode: a data URL is kept instead. */
+export interface IncorporationDoc {
+  id: string;
+  name: string;
+  storagePath?: string;
+  dataUrl?: string;
+  addedAt: string; // ISO date
+}
+
 export interface ProfileDetails {
   // Personal
   fullName: string;
@@ -18,6 +128,33 @@ export interface ProfileDetails {
   fiscalYearEnd: string;
   payrollAccount: string;
   currency: string;
+  // ---- onboarding (all optional — older profiles simply lack them) ----
+  /** sole proprietorship / partnership / corporation / other (free text) */
+  businessType?: string;
+  /** First day the business existed — the books start here. */
+  businessStartDate?: string;
+  /** First day income is tracked from — may differ from the business start. */
+  incomeStartDate?: string;
+  incorporationDate?: string;
+  incorporationJurisdiction?: string;
+  corporationNumber?: string;
+  directors?: string;
+  /** True once the setup wizard has been finished. */
+  onboardingDone?: boolean;
+  /** True once the user has seen the wizard and chosen "Skip setup for now". */
+  onboardingStarted?: boolean;
+  /** Step index the wizard should resume at. */
+  onboardingStep?: number;
+  /** The wizard's in-progress draft (saved on every Next/Skip so the
+      user can leave and pick up where they left off). Cleared on finish. */
+  onboardingDraft?: OnboardingDraft;
+  incomeSources?: IncomeSource[];
+  revenueCategories?: CategoryItem[];
+  expenseCategories?: CategoryItem[];
+  assets?: AssetItem[];
+  liabilities?: LiabilityItem[];
+  bankAccounts?: BankAccountItem[];
+  incorporationDocs?: IncorporationDoc[];
 }
 
 export interface Customer {

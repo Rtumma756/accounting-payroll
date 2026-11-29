@@ -12,6 +12,7 @@ import {
   PayStub,
   Product,
   ProfileDetails,
+  ProfileKey,
   round2,
   uid,
   Vendor,
@@ -325,6 +326,46 @@ export function seedCompany(): AppData {
     transactions: [],
     payRuns,
     ledger,
+  };
+}
+
+/* ---------- Empty start: what a brand-new account begins with ---------- */
+
+/** A brand-new profile starts with empty books — no demo company, no
+    sample invoices, no ledger entries. The setup wizard fills the
+    details in afterwards. `seedCompany()` / `seedPersonal()` above are
+    only used by the explicit "Load demo data" button in Settings. */
+export function emptyData(profile: ProfileKey): AppData {
+  const details: ProfileDetails = {
+    fullName: "",
+    email: "",
+    phone: "",
+    address: "",
+    role: profile === "company" ? "Owner / Director" : "Individual",
+    legalName: "",
+    operatingName: "",
+    businessNumber: "",
+    hstNumber: "",
+    companyAddress: "",
+    companyPhone: "",
+    companyEmail: "",
+    fiscalYearEnd: "",
+    payrollAccount: "",
+    currency: "CAD",
+  };
+  return {
+    details,
+    customers: [],
+    vendors: [],
+    products: [],
+    accounts: [],
+    employees: [],
+    invoices: [],
+    bills: [],
+    expenses: [],
+    transactions: [],
+    payRuns: [],
+    ledger: [],
   };
 }
 

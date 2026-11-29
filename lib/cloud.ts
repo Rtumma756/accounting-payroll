@@ -17,11 +17,11 @@ import type {
   AppData,
   Attachment,
   Bill,
+  IncorporationDoc,
   Invoice,
   ProfileDetails,
   ProfileKey,
 } from "./types";
-import { seedCompany, seedPersonal } from "./seed";
 
 export const ATTACHMENTS_BUCKET = "attachments";
 
@@ -260,7 +260,39 @@ export async function hasCloudData(db: Db, userId: string, profile: ProfileKey):
   return res.data !== null;
 }
 
-/** The demo books a fresh account starts with. */
-export function seedFor(profile: ProfileKey): AppData {
-  return profile === "company" ? seedCompany() : seedPersonal();
+/**
+ * Upload an incorporation document to the private `attachments` bucket.
+ * The file goes to <user>/<profile>/incorporation/<doc-id>-<name>; only
+ * the storage path is kept in the profile details — never the file bytes.
+ * Returns the storage path.
+ */
+export async function uploadProfileDoc(
+  db: Db,
+  userId: string,
+  profile: ProfileKey,
+  doc: IncorporationDoc,
+  dataUrl: string
+): Promise<string> {
+  const safeName = doc.name.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "document";
+  const path = `${userId}/${profile}/incorporation/${doc.id}-${safeName}`;
+  const res = await fetch(dataUrl);
+  const blob = await res.blob();
+  const up = await db.storage.from(ATTACHMENTS_BUCKET).upload(path, blob, {
+    contentType: blob.type || "application/octet-stream",
+    upsert: true,
+  });
+  if (up.error) throw new Error(`Could not upload ${doc.name}: ${up.error.message}`);
+  return path;
+}
+
+/** Remove an incorporation document from the bucket (best effort). */
+export async function deleteProfileDoc(db: Db, storagePath: string): Promise<void> {
+  await db.storage.from(ATTACHMENTS_BUCKET).remove([storagePath]);
+}
+
+/** Signed URL for a profile document in the private bucket (valid 7 days). */
+export async function profileDocUrl(db: Db, storagePath: string): Promise<string> {
+  const { data, error } = await db.storage.from(ATTACHMENTS_BUCKET).createSignedUrl(storagePath, 60 * 60 * 24 * 7);
+  if (error || !data?.signedUrl) return "";
+  return data.signedUrl;
 }

@@ -45,7 +45,11 @@ import {
   type ImportColumn,
 } from "@/lib/importers";
 import { supabase, supabaseConfigured } from "@/lib/supabase";
-import { loadCloudData, saveCloudData, seedFor } from "@/lib/cloud";
+import { loadCloudData, saveCloudData } from "@/lib/cloud";
+import { emptyData } from "@/lib/seed";
+import { applyOnboardingDraft, defaultDraft, isFreshBooks, BUSINESS_TYPES, PROVINCES } from "@/lib/onboarding";
+import { OnboardingWizard, IncorporationDocsEditor } from "./onboarding-wizard";
+import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
 import { grossFor, seedCompany, seedPersonal, stubFor } from "@/lib/seed";
 
@@ -73,9 +77,11 @@ function loadProfile(p: ProfileKey): AppData {
     const raw = localStorage.getItem(KEY(p));
     if (raw) return JSON.parse(raw) as AppData;
   } catch {
-    /* fall through to seed */
+    /* fall through to empty start */
   }
-  const d = p === "company" ? seedCompany() : seedPersonal();
+  // Brand-new browser profile: empty books. The setup wizard fills
+  // the details in; the demo books are only loaded from Settings.
+  const d = emptyData(p);
   try {
     localStorage.setItem(KEY(p), JSON.stringify(d));
   } catch {
@@ -355,7 +361,6 @@ export default function Home() {
   const [tab, setTab] = useState<Tab>("overview");
   const [modal, setModal] = useState<ModalState | null>(null);
   const [doc, setDoc] = useState<DocState | null>(null);
-  const [confirmReset, setConfirmReset] = useState(false);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
   const [toasts, setToasts] = useState<{ id: string; text: string; kind: string }[]>([]);
   const [theme, setTheme] = useState<"light" | "dark" | "auto">("auto");
@@ -434,7 +439,9 @@ export default function Home() {
           setMigration(local);
           return;
         }
-        const fresh = seedFor(p);
+        // Fresh account with nothing to move: empty books. The setup
+        // wizard opens on top of them (see the auto-open effect below).
+        const fresh = emptyData(p);
         dataRef.current = fresh;
         setData(fresh);
         await saveCloudData(supabase, u.id, p, fresh);
@@ -497,7 +504,8 @@ export default function Home() {
 
   const startFresh = async () => {
     if (!user || !supabase) return;
-    const fresh = seedFor(profile);
+    // Start empty: blank books, then the setup wizard.
+    const fresh = emptyData(profile);
     setCloudStatus("saving");
     try {
       await saveCloudData(supabase, user.id, profile, fresh);
@@ -505,9 +513,10 @@ export default function Home() {
       setData(fresh);
       setCloudStatus("saved");
       setMigration(null);
+      openWizardFor(fresh);
     } catch (e) {
       setCloudStatus("error");
-      showToast(e instanceof Error ? `Could not set up the demo data: ${e.message}` : "Could not set up the demo data.", "danger");
+      showToast(e instanceof Error ? `Could not start fresh: ${e.message}` : "Could not start fresh.", "danger");
     }
   };
 
@@ -516,6 +525,65 @@ export default function Home() {
     setUser(null);
     setData(null);
     setAuthState("auth");
+  };
+
+  /* ---------- setup wizard ---------- */
+  const [showWizard, setShowWizard] = useState(false);
+  const [wizardDraft, setWizardDraft] = useState<OnboardingDraft | null>(null);
+  const [wizardStep, setWizardStep] = useState(0);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const prevDataNull = useRef(true);
+
+  const openWizardFor = (d: AppData) => {
+    setWizardDraft(d.details.onboardingDraft ?? defaultDraft(d.details, d.accounts));
+    setWizardStep(d.details.onboardingStep ?? 0);
+    setShowWizard(true);
+  };
+
+  /* Auto-open the wizard once, right after a fresh account's empty books
+     load — that's step one after account creation. Returning users who
+     skipped setup see the reminder banner instead. */
+  useEffect(() => {
+    if (!data) {
+      prevDataNull.current = true;
+      return;
+    }
+    if (!prevDataNull.current) return;
+    prevDataNull.current = false;
+    const det = data.details;
+    if (!det.onboardingDone && isFreshBooks(data) && !det.onboardingStarted) {
+      openWizardFor(data);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data]);
+
+  /** Persist the wizard draft on every Next/Skip so the user can leave
+      and pick up where they left off. */
+  const saveWizardDraft = (draft: OnboardingDraft, step: number) => {
+    update((d2) => {
+      d2.details.onboardingDraft = draft;
+      d2.details.onboardingStep = step;
+    });
+  };
+
+  /** "Skip setup for now" — stop auto-opening; the banner keeps reminding. */
+  const exitWizard = () => {
+    update((d2) => {
+      d2.details.onboardingStarted = true;
+    });
+    setShowWizard(false);
+  };
+
+  /** Finish: apply the draft to the books once (chart + opening balances). */
+  const finishWizard = (draft: OnboardingDraft) => {
+    if (!data) return;
+    const res = applyOnboardingDraft(draft, data, profile);
+    const finished = res.data;
+    finished.details.onboardingDraft = undefined;
+    finished.details.onboardingStep = undefined;
+    save(finished);
+    setShowWizard(false);
+    showToast(res.notes.length > 0 ? `Setup complete — ${res.notes[0]}` : "Setup complete — your books are ready.");
   };
 
   useEffect(() => {
@@ -566,7 +634,7 @@ export default function Home() {
     setTab("overview");
     setModal(null);
     setDoc(null);
-    setConfirmReset(false);
+    setBannerDismissed(false);
     void loadProfileData(profile, user);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile, authState]);
@@ -750,12 +818,6 @@ export default function Home() {
     data.accounts.filter((a) => a.type === "Equity").reduce((s, a) => s + acctBalance(a.code), 0)
   );
 
-  const resetDemo = () => {
-    const fresh = profile === "company" ? seedCompany() : seedPersonal();
-    save(fresh);
-    setConfirmReset(false);
-  };
-
   const NAV: [Tab, string][] = [
     ["overview", "Overview"],
     ["sales", "Sales"],
@@ -861,20 +923,6 @@ export default function Home() {
               <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setTab("setup")}>
                 Company &amp; Personal details
               </button>
-              {confirmReset ? (
-                <span className="d-inline-flex gap-2">
-                  <button type="button" className="btn btn-sm btn-warning" onClick={resetDemo}>
-                    Yes, reset demo data
-                  </button>
-                  <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setConfirmReset(false)}>
-                    Cancel
-                  </button>
-                </span>
-              ) : (
-                <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setConfirmReset(true)}>
-                  Reset demo data
-                </button>
-              )}
             </div>
           </div>
           <div className="container-fluid d-lg-none mt-2">
@@ -898,10 +946,26 @@ export default function Home() {
               : !supabaseConfigured
                 ? "Everything is saved in this browser only (localStorage). Account sign-in is being set up — your records will move to your account when it's ready. "
                 : "Everything is saved in this browser only (localStorage) until you sign in. "}
-            Demo figures are samples — edit or delete any
-            row, and add your own. Payroll tax figures are estimates from simplified CRA brackets; verify before
-            remitting.
+            {isFreshBooks(data)
+              ? "Your books start empty — finish the setup above, or add your first record."
+              : "Edit or delete any row, and add your own."}{" "}
+            Payroll tax figures are estimates from simplified CRA brackets; verify before remitting.
           </p>
+
+          {data && !data.details.onboardingDone && isFreshBooks(data) && !showWizard && !bannerDismissed && (
+            <div className="alert alert-info d-flex justify-content-between align-items-center gap-2">
+              <span>
+                <strong>Finish setting up your business</strong> — a few quick screens (business details, accounts,
+                chart of accounts) and your books are ready. Your books stay empty until then.
+              </span>
+              <span className="d-inline-flex gap-2 flex-shrink-0 align-items-center">
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => openWizardFor(data)}>
+                  Continue setup
+                </button>
+                <button type="button" className="btn-close btn-sm" aria-label="Dismiss this reminder for now" onClick={() => setBannerDismissed(true)} />
+              </span>
+            </div>
+          )}
 
         {tab === "overview" && (
           <section>
@@ -993,7 +1057,7 @@ export default function Home() {
                           <span className="badge bg-success me-1">In</span>
                           <span className="badge bg-danger">Out</span>
                           <span className="text-muted ms-2">
-                            Demo data covers November 2026 — add transactions to build history.
+                            Add transactions to build history.
                           </span>
                         </p>
                       </>
@@ -1918,8 +1982,7 @@ export default function Home() {
                   <div className="card-body">
                     <h2 className="h5">T4 preparation — year to date</h2>
                     <p className="text-muted small">
-                      Totals from paid pay runs only. Demo data covers one pay period — add pay runs to build the
-                      year.
+                      Totals from paid pay runs only. Add pay runs to build the year.
                     </p>
                     <table className="table table-sm mb-0">
                       <thead>
@@ -1977,7 +2040,45 @@ export default function Home() {
               time — saved documents pick up the new details. Switch between the Company and Personal profiles in
               the sidebar to keep the two sets of books separate.
             </p>
+            <div className="card mb-3">
+              <div className="card-body d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                  <h3 className="h6 mb-0">{data.details.onboardingDone ? "Business setup complete ✓" : "Business setup isn't finished yet"}</h3>
+                  <p className="text-muted small mb-0">
+                    {data.details.onboardingDone
+                      ? "Walk through the setup again to change any step — your books stay safe."
+                      : "Walk through business details, accounts, income, categories, assets, incorporation, dates and your Chart of Accounts."}
+                  </p>
+                </div>
+                <button type="button" className="btn btn-primary" onClick={() => openWizardFor(data)}>
+                  {data.details.onboardingDone ? "Review your setup" : "Resume setup"}
+                </button>
+              </div>
+            </div>
             <DetailsForm key={profile} initial={data.details} onSave={(details) => update((d2) => { d2.details = details; }, "Details saved — invoices, pay stubs and reports will use the new details.")} />
+            {profile === "company" && (
+              <div className="card mt-3">
+                <div className="card-body">
+                  <h3 className="h6">Incorporation documents</h3>
+                  <p className="text-muted small">
+                    Certificate of incorporation, articles, bylaws — kept privately in your account (or this browser,
+                    if you&apos;re not signed in).
+                  </p>
+                  <IncorporationDocsEditor
+                    docs={data.details.incorporationDocs ?? []}
+                    userId={user?.id ?? null}
+                    onChange={(docs) => update((d2) => { d2.details.incorporationDocs = docs; }, "Documents updated.")}
+                  />
+                </div>
+              </div>
+            )}
+            <DemoDataCard
+              onLoad={() => {
+                const fresh = profile === "company" ? seedCompany() : seedPersonal();
+                save(fresh);
+                showToast("Demo data loaded — it replaced the current books for this profile.");
+              }}
+            />
           </section>
         )}
       </div>
@@ -2345,11 +2446,11 @@ export default function Home() {
         <p>
           We found books saved in this browser — {migration.invoices.length} invoices, {migration.bills.length} bills
           and {migration.transactions.length} quick transactions. Move them into {user.email} so they sync across
-          devices? The demo data is used instead if you start fresh.
+          devices? Starting fresh gives you empty books and the setup wizard instead.
         </p>
         <div className="d-flex gap-2 justify-content-end">
           <button type="button" className="btn btn-outline-secondary" onClick={() => void startFresh()}>
-            Start fresh with demo data
+            Start fresh &amp; empty
           </button>
           <button type="button" className="btn btn-primary" onClick={() => void migrateLocal()}>
             Move them in
@@ -2381,6 +2482,20 @@ export default function Home() {
         if (!run || !stub) return null;
         return <StubDoc run={run} stub={stub} details={data.details} onClose={() => setDoc(null)} />;
       })()}
+
+    {showWizard && wizardDraft && (
+      <OnboardingWizard
+        key={`${profile}-${user?.id ?? "local"}`}
+        profile={profile}
+        draft={wizardDraft}
+        existingAccounts={data.accounts}
+        userId={user?.id ?? null}
+        initialStep={wizardStep}
+        onSaveDraft={saveWizardDraft}
+        onFinish={finishWizard}
+        onExit={exitWizard}
+      />
+    )}
 
     <div className="toast-stack" aria-live="polite">
       {toasts.map((t) => (
@@ -4278,10 +4393,46 @@ function TxnForm({
   );
 }
 
+/** Demo books, behind an explicit button only — new accounts start empty. */
+function DemoDataCard({ onLoad }: { onLoad: () => void }) {
+  const [confirm, setConfirm] = useState(false);
+  return (
+    <div className="card mt-3">
+      <div className="card-body">
+        <h3 className="h6">Demo data</h3>
+        <p className="text-muted small">
+          Curious how the app looks with books in it? Load a sample company (Allied Informatics) or a sample personal
+          profile. This replaces the current books for this profile — anything you haven&apos;t saved elsewhere is lost.
+        </p>
+        {confirm ? (
+          <span className="d-inline-flex gap-2">
+            <button type="button" className="btn btn-warning btn-sm" onClick={() => { onLoad(); setConfirm(false); }}>
+              Yes, replace my books with demo data
+            </button>
+            <button type="button" className="btn btn-outline-secondary btn-sm" onClick={() => setConfirm(false)}>
+              Cancel
+            </button>
+          </span>
+        ) : (
+          <button type="button" className="btn btn-outline-secondary btn-sm" onClick={() => setConfirm(true)}>
+            Load demo data
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d: ProfileDetails) => void }) {
   const [v, setV] = useState<ProfileDetails>(initial);
   const [saved, setSaved] = useState(false);
   const set = (k: keyof ProfileDetails, val: string) => setV((p) => ({ ...p, [k]: val }));
+  const btInList = BUSINESS_TYPES.includes(v.businessType ?? "");
+  const [btOther, setBtOther] = useState(btInList || !v.businessType ? "" : v.businessType ?? "");
+  const [btSelect, setBtSelect] = useState(btInList ? v.businessType ?? "" : v.businessType ? "Other" : "");
+  const jurInList = PROVINCES.includes(v.incorporationJurisdiction ?? "");
+  const [jurOther, setJurOther] = useState(jurInList || !v.incorporationJurisdiction ? "" : v.incorporationJurisdiction ?? "");
+  const [jurSelect, setJurSelect] = useState(jurInList ? v.incorporationJurisdiction ?? "" : v.incorporationJurisdiction ? "Other" : "");
   const submit = (e: FormEvent) => {
     e.preventDefault();
     onSave(v);
@@ -4361,6 +4512,100 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
                 <div className="col-6">
                   <F label="Payroll account (RP)">
                     <input className="form-control" value={v.payrollAccount} onChange={(e) => set("payrollAccount", e.target.value)} />
+                  </F>
+                </div>
+              </div>
+              <F label="Business type">
+                <select
+                  className="form-select"
+                  value={btSelect}
+                  onChange={(e) => {
+                    setBtSelect(e.target.value);
+                    if (e.target.value !== "Other") set("businessType", e.target.value);
+                    else set("businessType", btOther);
+                  }}
+                >
+                  <option value="">Pick one…</option>
+                  {BUSINESS_TYPES.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                  <option value="Other">Other — type your own</option>
+                </select>
+                {btSelect === "Other" && (
+                  <input
+                    className="form-control mt-2"
+                    value={btOther}
+                    placeholder="Type your own…"
+                    onChange={(e) => {
+                      setBtOther(e.target.value);
+                      set("businessType", e.target.value);
+                    }}
+                  />
+                )}
+              </F>
+              <div className="row">
+                <div className="col-6">
+                  <F label="Business start date">
+                    <input type="date" className="form-control" value={v.businessStartDate ?? ""} onChange={(e) => set("businessStartDate", e.target.value)} />
+                  </F>
+                </div>
+                <div className="col-6">
+                  <F label="Income start date">
+                    <input type="date" className="form-control" value={v.incomeStartDate ?? ""} onChange={(e) => set("incomeStartDate", e.target.value)} />
+                  </F>
+                </div>
+              </div>
+              <h4 className="h6 mt-2">Incorporation (corporations only)</h4>
+              <div className="row">
+                <div className="col-6">
+                  <F label="Incorporation date">
+                    <input type="date" className="form-control" value={v.incorporationDate ?? ""} onChange={(e) => set("incorporationDate", e.target.value)} />
+                  </F>
+                </div>
+                <div className="col-6">
+                  <F label="Jurisdiction">
+                    <select
+                      className="form-select"
+                      value={jurSelect}
+                      onChange={(e) => {
+                        setJurSelect(e.target.value);
+                        if (e.target.value !== "Other") set("incorporationJurisdiction", e.target.value);
+                        else set("incorporationJurisdiction", jurOther);
+                      }}
+                    >
+                      <option value="">Pick one…</option>
+                      {PROVINCES.map((p) => (
+                        <option key={p} value={p}>
+                          {p}
+                        </option>
+                      ))}
+                      <option value="Other">Other — type your own</option>
+                    </select>
+                    {jurSelect === "Other" && (
+                      <input
+                        className="form-control mt-2"
+                        value={jurOther}
+                        placeholder="Type your own…"
+                        onChange={(e) => {
+                          setJurOther(e.target.value);
+                          set("incorporationJurisdiction", e.target.value);
+                        }}
+                      />
+                    )}
+                  </F>
+                </div>
+              </div>
+              <div className="row">
+                <div className="col-6">
+                  <F label="Corporation number">
+                    <input className="form-control" value={v.corporationNumber ?? ""} onChange={(e) => set("corporationNumber", e.target.value)} />
+                  </F>
+                </div>
+                <div className="col-6">
+                  <F label="Directors">
+                    <input className="form-control" value={v.directors ?? ""} onChange={(e) => set("directors", e.target.value)} />
                   </F>
                 </div>
               </div>
