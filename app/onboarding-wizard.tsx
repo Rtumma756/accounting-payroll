@@ -729,6 +729,8 @@ export function OnboardingWizard({
   onSaveDraft,
   onFinish,
   onExit,
+  hintDismissed = false,
+  onDismissHint,
 }: {
   profile: ProfileKey;
   draft: OnboardingDraft;
@@ -744,11 +746,15 @@ export function OnboardingWizard({
   onSaveDraft: (draft: OnboardingDraft, step: number) => void;
   onFinish: (draft: OnboardingDraft) => void;
   onExit: () => void;
+  /** "How this works" hint dismissal, owned by the parent so it
+      survives wizard remounts (Skip setup / Continue setup, Clear).
+      Dismissing once hides it for the whole page session. */
+  hintDismissed?: boolean;
+  onDismissHint?: () => void;
 }) {
   const steps = stepsFor(profile);
   const [step, setStep] = useState(Math.min(initialStep, steps.length - 1));
   const [draft, setDraft] = useState<OnboardingDraft>(initialDraft);
-  const [hintDismissed, setHintDismissed] = useState(false);
   const [exampleStep, setExampleStep] = useState<string | null>(null);
   /* First question when the account already has books and setup was
      never finished: keep them, or clear everything and start empty?
@@ -1547,7 +1553,7 @@ export function OnboardingWizard({
               <strong>Back</strong> goes back, <strong>Skip</strong> jumps past a step that doesn&apos;t apply. Nothing
               is final until the last screen — you can change anything later in Setup.
             </span>
-            <button type="button" className="btn-close btn-sm" aria-label="Dismiss this hint" onClick={() => setHintDismissed(true)} />
+            <button type="button" className="btn-close btn-sm" aria-label="Dismiss this hint" onClick={() => onDismissHint?.()} />
           </div>
         )}
         <div className="d-flex justify-content-between align-items-baseline gap-2">

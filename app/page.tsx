@@ -594,6 +594,13 @@ export default function Home() {
   const [showWizard, setShowWizard] = useState(false);
   const [wizardDraft, setWizardDraft] = useState<OnboardingDraft | null>(null);
   const [wizardStep, setWizardStep] = useState(0);
+  /* "How this works" hint dismissal lives here, not in the wizard: the
+     wizard remounts when it is closed and reopened (Skip setup /
+     Continue setup) and when Clear bumps wizardReset, which used to
+     reset the hint and show it again on a later step. Kept in the
+     parent, dismissing once hides it for the whole page session; Clear
+     resets it so a truly fresh setup run shows the guidance again. */
+  const [wizardHintDismissed, setWizardHintDismissed] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const prevDataNull = useRef(true);
 
@@ -661,6 +668,8 @@ export default function Home() {
       setData(fresh);
       setCloudStatus("saved");
       setWizardReset((n) => n + 1);
+      // A fresh setup run shows the "How this works" guidance again.
+      setWizardHintDismissed(false);
       openWizardFor(fresh);
       showToast("All data cleared — you're starting fresh and empty.");
     } catch (e) {
@@ -2649,6 +2658,8 @@ export default function Home() {
         onSaveDraft={saveWizardDraft}
         onFinish={finishWizard}
         onExit={exitWizard}
+        hintDismissed={wizardHintDismissed}
+        onDismissHint={() => setWizardHintDismissed(true)}
       />
     )}
 

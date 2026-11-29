@@ -341,7 +341,11 @@ export function emptyData(profile: ProfileKey): AppData {
     email: "",
     phone: "",
     address: "",
-    role: profile === "company" ? "Owner / Director" : "Individual",
+    // No assumed title: a brand-new or cleared profile is uniformly
+    // blank — the user types their own role in Setup. (Previously this
+    // defaulted to "Owner / Director" for companies, so after "Clear
+    // all data" the Role field was the one non-blank field left.)
+    role: "",
     legalName: "",
     operatingName: "",
     businessNumber: "",
