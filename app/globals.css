@@ -393,10 +393,6 @@ body {
 .genie-live-more { background: none; border: none; color: #198754; font-size: 0.8rem; padding: 0; cursor: pointer; text-decoration: underline; }
 .genie-live-details { margin-top: 0.35rem; font-size: 0.8rem; color: var(--bs-secondary-color); text-align: left; }
 
-/* Hear reply (Type mode): small link-style button under each Genie reply. */
-.genie-hear { background: none; border: none; color: #198754; font-size: 0.8rem; padding: 0.15rem 0 0; cursor: pointer; align-self: flex-start; text-align: left; }
-.genie-hear:hover { text-decoration: underline; }
-
 .genie-end { border-radius: 0; font-weight: 700; padding: 0.7rem; font-size: 1rem; }
 
 .genie-messages {

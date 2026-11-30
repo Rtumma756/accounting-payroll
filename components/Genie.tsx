@@ -23,9 +23,10 @@
  * figure: empty books say so. Live Talk is additionally grounded by
  * the snapshot + getBooksSnapshot function tool in lib/genie-live.ts.
  *
- * A Talk reply can be re-heard with "Hear reply" on any Genie
- * message (device English voice, cloud Gemini TTS fallback via
- * /api/genie-tts when the device has no English voice).
+ * Talk replies are spoken once, when they land (device English
+ * voice, cloud Gemini TTS fallback via /api/genie-tts when the
+ * device has no English voice). There is no re-hear control: the
+ * transcript is text only after the reply has spoken.
  *
  * English only — no language toggle, no Telugu/Gujarati anywhere.
  *
@@ -190,8 +191,6 @@ export default function Genie({ ctx }: { ctx: GenieContext }) {
   const [talkUnsupported, setTalkUnsupported] = useState(false);
   const [talkNote, setTalkNote] = useState<TalkNoteKey | null>(null);
   const [micDenied, setMicDenied] = useState(false);
-  const [hearingId, setHearingId] = useState<number | null>(null);
-  const [hearNote, setHearNote] = useState("");
   const [voicePath, setVoicePath] = useState<VoicePath>(null);
   const [liveFreeExpanded, setLiveFreeExpanded] = useState(false);
   /** Live is configured (server key present), from a lightweight GET
@@ -210,7 +209,7 @@ export default function Genie({ ctx }: { ctx: GenieContext }) {
    * mic-circle retry follows it — Live retries the Live session,
    * browser restarts recognition. */
   const talkEngineRef = useRef<"live" | "browser" | null>(null);
-  /** Stop function for a cloud-TTS (Hear reply) playback in progress. */
+  /** Stop function for a cloud-TTS (Talk reply) playback in progress. */
   const cloudAudioStopRef = useRef<(() => void) | null>(null);
   /** Accumulated Live transcripts for the current turn — flushed to the
    * chat as messages when the model finishes the turn (or on End). */
@@ -325,8 +324,6 @@ export default function Genie({ ctx }: { ctx: GenieContext }) {
     setSpeaking(false);
     setMicDenied(false);
     micDeniedRef.current = false;
-    setHearingId(null);
-    setHearNote("");
     setLiveTranscript("");
     setTalkNote(null);
     setTalkUnsupported(false);
@@ -538,44 +535,6 @@ export default function Genie({ ctx }: { ctx: GenieContext }) {
         }
       };
       speakNext();
-    });
-  }
-
-  /** Stop a Hear-reply playback (the Stop label on the same button). */
-  function stopHearing() {
-    speakTokenRef.current++; // invalidate any in-flight chunk chain
-    utteranceRef.current = null;
-    cloudAudioStopRef.current?.();
-    cloudAudioStopRef.current = null;
-    if (typeof window !== "undefined" && window.speechSynthesis) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        /* ignore */
-      }
-    }
-    setSpeaking(false);
-    speakingRef.current = false;
-    setHearingId(null);
-  }
-
-  /**
-   * Hear reply: speak one Genie Talk reply aloud in English — the path
-   * for re-hearing an answer. Tapping again stops it. When the device
-   * has no voice, the panel says so honestly instead of staying
-   * silently text-only.
-   */
-  function hearReply(m: Msg) {
-    if (hearingId === m.id) {
-      stopHearing();
-      return;
-    }
-    setHearNote("");
-    setHearingId(m.id);
-    const clear = () => setHearingId((cur) => (cur === m.id ? null : cur));
-    speak(m.text, clear, () => {
-      clear();
-      setHearNote(GENIE_TALK.cloudVoiceUnavailable);
     });
   }
 
@@ -879,7 +838,7 @@ export default function Genie({ ctx }: { ctx: GenieContext }) {
    * starts fresh: no prior Talk conversation is loaded, and the
    * in-memory list starts with just the greeting. */
   function startTalk() {
-    stopHearing();
+    stopAll(); // stop any in-flight speech before starting fresh
     talkActiveRef.current = true;
     setTalkNote(null);
     stickyNoteRef.current = false;
@@ -1063,17 +1022,6 @@ export default function Genie({ ctx }: { ctx: GenieContext }) {
                 {talkMessages.map((m) => (
                   <div key={m.id} className={`genie-msg ${m.role === "user" ? "genie-msg-user" : "genie-msg-genie"}`}>
                     <div className="genie-msg-text">{m.text}</div>
-                    {m.role === "genie" && (
-                      <button
-                        type="button"
-                        className="genie-hear"
-                        onClick={() => hearReply(m)}
-                        data-testid="genie-hear"
-                        aria-label={hearingId === m.id ? GENIE_TALK.stopHearing : GENIE_TALK.hearReply}
-                      >
-                        {hearingId === m.id ? `■ ${GENIE_TALK.stopHearing}` : GENIE_TALK.hearReply}
-                      </button>
-                    )}
                   </div>
                 ))}
                 {thinking && (
@@ -1090,12 +1038,6 @@ export default function Genie({ ctx }: { ctx: GenieContext }) {
                 )}
                 <div ref={messagesEndRef} />
               </div>
-
-              {hearNote && (
-                <div className="genie-talk-note px-2" data-testid="genie-hear-note">
-                  {hearNote}
-                </div>
-              )}
 
               <button
                 type="button"

@@ -1,12 +1,11 @@
 /**
  * Play base64 16-bit PCM audio (e.g. Gemini TTS output, audio/l16) through
- * a shared AudioContext. Single-shot player for Hear reply / Talk replies
+ * a shared AudioContext. Single-shot player for Talk replies
  * when the cloud voice is used — the Gemini Live engine (lib/genie-live.ts)
  * has its own gapless scheduler and does not use this.
  *
  * Returns a stop function. `onDone` fires exactly once when playback
- * finishes naturally — never after stop(). Safe to call from a user
- * gesture (Hear reply tap) or from the Talk loop.
+ * finishes naturally — never after stop(). Safe to call from the Talk loop.
  */
 let sharedCtx: AudioContext | null = null;
 

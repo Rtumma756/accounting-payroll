@@ -465,8 +465,6 @@ export const GENIE_TALK = {
     "Live voice is busy right now (free tier limit), so Talk is using your browser's voice instead.",
   liveFallbackFailed:
     "Live voice couldn't start, so Talk is using your browser's voice instead.",
-  stopHearing: "Stop",
-  hearReply: "Hear reply",
 } as const;
 
 /**

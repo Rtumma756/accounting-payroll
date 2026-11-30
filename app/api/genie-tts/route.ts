@@ -1,9 +1,9 @@
 import { NextResponse, connection } from "next/server";
 
 /**
- * POST /api/genie-tts — cloud voice for Genie Hear reply / Talk replies
+ * POST /api/genie-tts — cloud voice for Genie Talk replies
  * when the device has NO native English voice (on some phones no usable
- * voice is installed, so a Hear reply would otherwise play nothing).
+ * voice is installed, so a Talk reply would otherwise play nothing).
  *
  * Gemini TTS via the Interactions API, model gemini-3.8-flash-tts.
  * The key lives ONLY in the server env var GEMINI_API_KEY — never sent
