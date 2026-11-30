@@ -384,7 +384,7 @@ body {
 
 /* Voice path indicator (Talk): plain words, always visible, so the
  * user knows what he is talking to — "Live voice (Gemini)" vs
- * "Browser voice" vs "Text + Hear reply". */
+ * "Browser voice" vs "Voice unavailable". */
 .genie-voice-path { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.02em; color: var(--bs-secondary-color); text-transform: uppercase; }
 
 /* Free-tier note (Live Talk only): one short line + a details toggle —
