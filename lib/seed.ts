@@ -18,26 +18,50 @@ import {
   Vendor,
 } from "./types";
 
-/* ---------- Canadian payroll estimates (simplified, 2026) ----------
-   CPP 5.95% on earnings above the $3,500/yr basic exemption.
-   EI 1.64% on insurable earnings. Federal + Ontario tax use the
-   published brackets with the basic personal amounts. These are
-   ESTIMATES for planning — verify against CRA payroll tables. */
+/* ---------- Canadian payroll estimates (2026, CRA T4032-ON) ----------
+   Source: CRA Payroll Deductions Tables T4032-ON, effective Jan 1, 2026
+   (canada.ca — "Payroll Deductions Tables – CPP, EI, and income tax
+   deductions – Ontario"), verified Dec 2, 2026:
+   - CPP 5.95% on earnings above the $3,500/yr basic exemption, up to
+     the $74,600 YMPE — max $4,230.45/yr. CPP2 (second additional) 4%
+     on earnings $74,600–$85,000 (YAMPE) — max $416/yr. Employer
+     matches both, dollar for dollar.
+   - EI 1.63% on insurable earnings up to $68,900 MIE — max
+     $1,123.07/yr. Employer pays 1.4x the employee premium.
+   - Federal brackets: 14% to $58,523; 20.5% to $117,045; 26% to
+     $181,440; 29% to $258,482; 33% above. Basic personal amount
+     $16,452, phased down to $14,829 between $181,440 and $258,482.
+   - Ontario brackets: 5.05% to $53,891; 9.15% to $107,785; 11.16% to
+     $150,000; 12.16% to $220,000; 13.16% above. Basic personal amount
+     $12,989.
+   NOT included (so these stay estimates): Ontario surtax and the
+   Ontario Health Premium, and CRA's PDOC adjustments for high earners
+   or mid-year starts. The app labels every figure an estimate and
+   tells the user to confirm against CRA payroll tables before
+   remitting. */
 
 const FED_BRACKETS: [number, number][] = [
-  [57375, 0.15],
-  [114750, 0.205],
-  [177882, 0.26],
-  [253414, 0.29],
+  [58523, 0.14],
+  [117045, 0.205],
+  [181440, 0.26],
+  [258482, 0.29],
   [Infinity, 0.33],
 ];
 const ON_BRACKETS: [number, number][] = [
-  [52886, 0.0505],
-  [105775, 0.0915],
+  [53891, 0.0505],
+  [107785, 0.0915],
   [150000, 0.1116],
   [220000, 0.1216],
   [Infinity, 0.1316],
 ];
+
+/** Federal basic personal amount for 2026: $16,452 up to $181,440 of
+    net income, phased down to $14,829 at $258,482 and above. */
+export function federalBpa(annual: number): number {
+  if (annual <= 181440) return 16452;
+  if (annual >= 258482) return 14829;
+  return round2(16452 - ((annual - 181440) / (258482 - 181440)) * (16452 - 14829));
+}
 
 function annualTax(annual: number, brackets: [number, number][], bpa: number): number {
   const taxable = Math.max(0, annual - bpa);
@@ -54,19 +78,78 @@ function annualTax(annual: number, brackets: [number, number][], bpa: number): n
 
 export interface Deductions {
   cpp: number;
+  /** Second additional CPP contribution (4% on $74,600–$85,000/yr). */
+  cpp2: number;
   ei: number;
   fedTax: number;
   provTax: number;
 }
 
+/** Monthly deductions for one pay period, annualising the period's
+    gross (gross × 12) the way the simplified monthly method does.
+    Contractors have nothing withheld. */
 export function calcDeductions(gross: number, type: string): Deductions {
-  if (type === "contractor") return { cpp: 0, ei: 0, fedTax: 0, provTax: 0 };
-  const cpp = Math.min(Math.max(gross - 291.67, 0) * 0.0595, 353.79);
-  const ei = Math.min(gross * 0.0164, 89.79);
+  if (type === "contractor") return { cpp: 0, cpp2: 0, ei: 0, fedTax: 0, provTax: 0 };
   const annual = gross * 12;
-  const fedTax = annualTax(annual, FED_BRACKETS, 16129) / 12;
-  const provTax = annualTax(annual, ON_BRACKETS, 12747) / 12;
-  return { cpp: round2(cpp), ei: round2(ei), fedTax: round2(fedTax), provTax: round2(provTax) };
+  const cpp = Math.min(Math.max(annual - 3500, 0) * 0.0595, 4230.45) / 12;
+  const cpp2 = Math.min(Math.max(annual - 74600, 0), 10400) * 0.04 / 12;
+  const ei = Math.min(annual * 0.0163, 1123.07) / 12;
+  const fedTax = annualTax(annual, FED_BRACKETS, federalBpa(annual)) / 12;
+  const provTax = annualTax(annual, ON_BRACKETS, 12989) / 12;
+  return { cpp: round2(cpp), cpp2: round2(cpp2), ei: round2(ei), fedTax: round2(fedTax), provTax: round2(provTax) };
+}
+
+/** Employer share for one stub: CPP + CPP2 matched dollar for dollar,
+    EI at 1.4x the employee premium (CRA T4032-ON 2026). */
+export function employerShare(stub: Pick<PayStub, "cpp" | "cpp2" | "ei">): { employerCpp: number; employerEi: number } {
+  return {
+    employerCpp: round2((stub.cpp ?? 0) + (stub.cpp2 ?? 0)),
+    employerEi: round2(stub.ei * 1.4),
+  };
+}
+
+/** Remittance due date for a pay date: the 15th of the following month
+    (the standard CRA deadline for most small employers; confirm your
+    own remitter type — quarterly and accelerated thresholds differ). */
+export function remittanceDueDate(payDate: string): string {
+  const [y, m] = payDate.split("-").map(Number);
+  const d = new Date(y, m, 15); // month m (0-based) = the month after
+  return d.toISOString().slice(0, 10);
+}
+
+/** Totals for a set of stubs: employee deductions, employer share, and
+    the full amount to remit to CRA. */
+export function payRunTotals(stubs: PayStub[]): {
+  gross: number;
+  net: number;
+  cpp: number;
+  ei: number;
+  fedTax: number;
+  provTax: number;
+  employerCpp: number;
+  employerEi: number;
+  totalRemittance: number;
+} {
+  const sum = (f: (s: PayStub) => number) => round2(stubs.reduce((t, s) => t + f(s), 0));
+  const gross = sum((s) => s.gross);
+  const net = sum((s) => s.net);
+  const cpp = sum((s) => s.cpp + (s.cpp2 ?? 0));
+  const ei = sum((s) => s.ei);
+  const fedTax = sum((s) => s.fedTax);
+  const provTax = sum((s) => s.provTax);
+  const employerCpp = sum((s) => s.employerCpp ?? 0);
+  const employerEi = sum((s) => s.employerEi ?? 0);
+  return {
+    gross,
+    net,
+    cpp,
+    ei,
+    fedTax,
+    provTax,
+    employerCpp,
+    employerEi,
+    totalRemittance: round2(cpp + employerCpp + ei + employerEi + fedTax + provTax),
+  };
 }
 
 export function grossFor(emp: Employee): number {
@@ -75,10 +158,34 @@ export function grossFor(emp: Employee): number {
 }
 
 export function stubFor(emp: Employee): PayStub {
-  const gross = grossFor(emp);
+  return stubForAdjusted(emp, {});
+}
+
+/** A pay stub for one employee in one run, with per-run adjustments:
+    `hours` overrides the employee's usual hours (hourly staff),
+    `bonus` is added to gross for this run only. */
+export function stubForAdjusted(emp: Employee, adj: { hours?: number; bonus?: number }): PayStub {
+  const base = emp.type === "hourly" ? round2(emp.hourlyRate * (adj.hours ?? emp.hours)) : round2(emp.salary);
+  const bonus = round2(adj.bonus ?? 0);
+  const gross = round2(base + bonus);
   const d = calcDeductions(gross, emp.type);
-  const net = round2(gross - d.cpp - d.ei - d.fedTax - d.provTax);
-  return { employeeId: emp.id, name: emp.name, gross, cpp: d.cpp, ei: d.ei, fedTax: d.fedTax, provTax: d.provTax, net };
+  const net = round2(gross - d.cpp - d.cpp2 - d.ei - d.fedTax - d.provTax);
+  const share = employerShare({ cpp: d.cpp, cpp2: d.cpp2, ei: d.ei });
+  return {
+    employeeId: emp.id,
+    name: emp.name,
+    gross,
+    cpp: d.cpp,
+    cpp2: d.cpp2,
+    ei: d.ei,
+    fedTax: d.fedTax,
+    provTax: d.provTax,
+    net,
+    bonus: bonus || undefined,
+    hoursWorked: emp.type === "hourly" ? adj.hours ?? emp.hours : undefined,
+    employerCpp: share.employerCpp,
+    employerEi: share.employerEi,
+  };
 }
 
 /* ---------- Demo seed: Demo Consulting Ltd. (Company profile) ----------
@@ -233,7 +340,7 @@ function buildPayRun(period: string, date: string, status: PayRun["status"], id:
     const share = i === taxed.length - 1 ? diff : round2(diff * (s.gross / taxedGross));
     diff = round2(diff - share);
     s.fedTax = round2(s.fedTax - share); // share is negative, so this ADDS tax
-    s.net = round2(s.gross - s.cpp - s.ei - s.fedTax - s.provTax);
+    s.net = round2(s.gross - s.cpp - (s.cpp2 ?? 0) - s.ei - s.fedTax - s.provTax);
   });
   const net = round2(stubs.reduce((s, x) => s + x.net, 0));
   return { id, period, date, status, stubs, gross, net };
@@ -309,7 +416,7 @@ export function seedCompany(): AppData {
   // Payroll (November, paid)
   const salaries = round2(novRun.stubs.filter((s) => employees.find((e) => e.id === s.employeeId)?.type !== "contractor").reduce((s, x) => s + x.gross, 0));
   const contractor = round2(novRun.gross - salaries);
-  const cpp = round2(novRun.stubs.reduce((s, x) => s + x.cpp, 0));
+  const cpp = round2(novRun.stubs.reduce((s, x) => s + x.cpp + (x.cpp2 ?? 0), 0));
   const ei = round2(novRun.stubs.reduce((s, x) => s + x.ei, 0));
   const tax = round2(novRun.stubs.reduce((s, x) => s + x.fedTax + x.provTax, 0));
   post("2026-11-27", "Payroll — November 2026", "5000 Salaries & Wages", salaries, 0, "PR-NOV");

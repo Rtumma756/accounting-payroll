@@ -331,10 +331,20 @@ export interface PayStub {
   name: string;
   gross: number;
   cpp: number;
+  /** Second additional CPP (CPP2) for this run, 0 when earnings are
+      below the $74,600 YMPE. */
+  cpp2?: number;
   ei: number;
   fedTax: number;
   provTax: number;
   net: number;
+  /** Bonus added to gross for this run only. */
+  bonus?: number;
+  /** Hours this run was calculated on (hourly staff only). */
+  hoursWorked?: number;
+  /** Employer share: CPP + CPP2 matched, EI at 1.4x. */
+  employerCpp?: number;
+  employerEi?: number;
 }
 
 export interface PayRun {
@@ -345,6 +355,13 @@ export interface PayRun {
   stubs: PayStub[];
   gross: number;
   net: number;
+  /** Employer CPP (+CPP2) and EI for the whole run. */
+  employerCpp?: number;
+  employerEi?: number;
+  /** Full amount to remit to CRA (employee + employer CPP/EI + tax). */
+  totalRemittance?: number;
+  /** Remittance due date (15th of the month after the pay date). */
+  remittanceDue?: string;
 }
 
 export interface LedgerEntry {

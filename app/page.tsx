@@ -16,6 +16,7 @@ import type {
   LearnedRule,
   LedgerEntry,
   PayRun,
+  PayStub,
   PeriodLock,
   Product,
   ProfileDetails,
@@ -78,7 +79,7 @@ import Genie from "../components/Genie";
 import type { GenieContext } from "@/lib/genie";
 import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
-import { grossFor, seedCompany, seedPersonal, stubFor } from "@/lib/seed";
+import { grossFor, payRunTotals, remittanceDueDate, seedCompany, seedPersonal, stubFor, stubForAdjusted } from "@/lib/seed";
 import {
   detectRecurring,
   findDuplicates,
@@ -118,6 +119,7 @@ type ModalState =
   | { kind: "journal" }
   | { kind: "rev-schedule" }
   | { kind: "statement-import" }
+  | { kind: "payroll-run" }
   | { kind: "import-records" };
 
 type DocState = { kind: "invoice"; id: string } | { kind: "bill"; id: string } | { kind: "stub"; runId: string; employeeId: string };
@@ -918,6 +920,13 @@ export default function Home() {
       codes differ from the old seed numbering, so code-based lookups
       read the wrong accounts (a $500 long-term loan was showing up as
       payroll tax, and EI payable showed negative). */
+  /** Guest payroll rule: when Supabase is configured and nobody is
+      signed in, the books are a guest session — a guided pay run can
+      be previewed as an estimate, but it cannot be saved. Signed-in
+      accounts (and local mode, where Supabase isn't configured) can
+      save runs normally. */
+  const payrollGuestBlocked = supabaseConfigured && !user;
+
   const balanceByName = (name: string): number => balanceByNameLib(data?.accounts ?? [], ledger, name);
 
   /* ---------- feature data (Planning / Revenue / Bank feeds /
@@ -1491,7 +1500,7 @@ export default function Home() {
             {isFreshBooks(data)
               ? "Your books start empty — finish the setup above, or add your first record."
               : "Edit or delete any row, and add your own."}{" "}
-            Payroll tax figures are estimates from simplified CRA brackets; verify before remitting.
+            Payroll tax figures are estimates from the 2026 CRA payroll tables (T4032-ON); verify before remitting.
           </p>
 
           {data && !data.details.onboardingDone && isFreshBooks(data) && !showWizard && !bannerDismissed && (
@@ -2311,9 +2320,11 @@ export default function Home() {
                 </p>
                 <p className="text-muted small mb-0">
                   {nextRemittance ? `Next remittance due ${nextRemittance}. ` : "No pay runs yet — remittance dates appear once you have payroll. "}
-                  Deductions use simplified 2026 CPP (5.95%), EI (1.64%) and
-                  federal + Ontario brackets — estimates only; confirm against CRA payroll tables before remitting.
-                  Contractors have no CPP/EI/tax withheld.
+                  Deductions use the 2026 CRA payroll tables (T4032-ON): CPP 5.95% + CPP2 4% on earnings over
+                  $74,600, EI 1.63%, federal 14% lowest bracket, Ontario 5.05% lowest. Estimates only — Ontario
+                  surtax and the Health Premium are not included; confirm against CRA payroll tables (or the PDOC
+                  calculator) before remitting. Contractors have no CPP/EI/tax withheld. Employer CPP is matched
+                  dollar for dollar; employer EI is 1.4× the employee premium.
                 </p>
               </div>
             </div>
@@ -2383,7 +2394,15 @@ export default function Home() {
               <div className="text-end">
                 <button
                   type="button"
-                  className="btn btn-primary btn-sm"
+                  className="btn btn-primary btn-sm me-2"
+                  disabled={data.employees.length === 0}
+                  onClick={() => setModal({ kind: "payroll-run" })}
+                >
+                  Guided pay run
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline-secondary btn-sm"
                   disabled={data.employees.length === 0}
                   onClick={() =>
                     update((d2) => {
@@ -2391,6 +2410,7 @@ export default function Home() {
                       const stubs = d2.employees.map(stubFor);
                       const gross = round2(stubs.reduce((s, x) => s + x.gross, 0));
                       const net = round2(stubs.reduce((s, x) => s + x.net, 0));
+                      const totals = payRunTotals(stubs);
                       d2.payRuns.push({
                         id: uid("pr"),
                         period: `Pay run ${n} — ${new Date().toLocaleDateString("en-CA", { month: "long", year: "numeric" })}`,
@@ -2399,11 +2419,15 @@ export default function Home() {
                         stubs,
                         gross,
                         net,
+                        employerCpp: totals.employerCpp,
+                        employerEi: totals.employerEi,
+                        totalRemittance: totals.totalRemittance,
+                        remittanceDue: remittanceDueDate(today),
                       });
                     })
                   }
                 >
-                  + New pay run
+                  + Quick draft
                 </button>
                 {data.employees.length === 0 && (
                   <div className="text-muted small mt-1">Add an employee first to run payroll.</div>
@@ -2454,9 +2478,16 @@ export default function Home() {
                                       .reduce((s, x) => s + x.gross, 0)
                                   );
                                   const contractor = round2(r.gross - salaries);
-                                  const cpp = round2(r.stubs.reduce((s, x) => s + x.cpp, 0));
+                                  const cpp = round2(r.stubs.reduce((s, x) => s + x.cpp + (x.cpp2 ?? 0), 0));
                                   const ei = round2(r.stubs.reduce((s, x) => s + x.ei, 0));
                                   const tax = round2(r.stubs.reduce((s, x) => s + x.fedTax + x.provTax, 0));
+                                  // Employer share (CRA T4032-ON 2026): CPP + CPP2
+                                  // matched dollar for dollar, EI at 1.4x.
+                                  // It is a real employer cost, so it is
+                                  // expensed and credited to the same
+                                  // payables — the posting stays balanced.
+                                  const employerCpp = round2(r.stubs.reduce((s, x) => s + (x.employerCpp ?? 0), 0));
+                                  const employerEi = round2(r.stubs.reduce((s, x) => s + (x.employerEi ?? 0), 0));
                                   // Accounts resolved by NAME in the live chart — the
                                   // old hardcoded codes ("5000 Salaries & Wages",
                                   // "2200 CPP Payable" …) didn't exist in a
@@ -2481,8 +2512,9 @@ export default function Home() {
                                   };
                                   addPayLine("Salaries & Wages", "Expense", "Expense", salaries, 0, `Payroll — ${r.period}`);
                                   addPayLine("Contractor Fees", "Expense", "Expense", contractor, 0, `Payroll — ${r.period}`);
-                                  addPayLine("CPP Payable", "Liability", "Other Current Liability", 0, cpp, `Payroll — ${r.period}`);
-                                  addPayLine("EI Payable", "Liability", "Other Current Liability", 0, ei, `Payroll — ${r.period}`);
+                                  addPayLine("Employer Payroll Costs", "Expense", "Expense", round2(employerCpp + employerEi), 0, `Payroll — ${r.period} (employer CPP/EI)`);
+                                  addPayLine("CPP Payable", "Liability", "Other Current Liability", 0, round2(cpp + employerCpp), `Payroll — ${r.period}`);
+                                  addPayLine("EI Payable", "Liability", "Other Current Liability", 0, round2(ei + employerEi), `Payroll — ${r.period}`);
                                   addPayLine("Income Tax Payable", "Liability", "Other Current Liability", 0, tax, `Payroll — ${r.period}`);
                                   if (round2(r.net) !== 0) {
                                     payLines.push({
@@ -2522,6 +2554,7 @@ export default function Home() {
                               <th>Employee</th>
                               <th className="text-end">Gross</th>
                               <th className="text-end">CPP</th>
+                              {run.stubs.some((s) => (s.cpp2 ?? 0) > 0) && <th className="text-end">CPP2</th>}
                               <th className="text-end">EI</th>
                               <th className="text-end">Fed tax</th>
                               <th className="text-end">ON tax</th>
@@ -2532,9 +2565,14 @@ export default function Home() {
                           <tbody>
                             {run.stubs.map((s) => (
                               <tr key={s.employeeId}>
-                                <td>{s.name}</td>
+                                <td>
+                                  {s.name}
+                                  {s.bonus ? <small className="text-muted d-block">incl. {fmt(s.bonus)} bonus</small> : null}
+                                  {s.hoursWorked !== undefined ? <small className="text-muted d-block">{s.hoursWorked}h this run</small> : null}
+                                </td>
                                 <td className="text-end">{fmt(s.gross)}</td>
                                 <td className="text-end">{fmt(s.cpp)}</td>
+                                {run.stubs.some((x) => (x.cpp2 ?? 0) > 0) && <td className="text-end">{fmt(s.cpp2 ?? 0)}</td>}
                                 <td className="text-end">{fmt(s.ei)}</td>
                                 <td className="text-end">{fmt(s.fedTax)}</td>
                                 <td className="text-end">{fmt(s.provTax)}</td>
@@ -2550,11 +2588,84 @@ export default function Home() {
                         </table>
                       </div>
                     )}
+                    {expanded && (
+                      <dl className="row mt-3 mb-0 small">
+                        <dt className="col-7">Employer CPP (matched) + CPP2</dt>
+                        <dd className="col-5 text-end">{fmt(round2(run.stubs.reduce((s, x) => s + (x.employerCpp ?? 0), 0)))}</dd>
+                        <dt className="col-7">Employer EI (1.4× employee)</dt>
+                        <dd className="col-5 text-end">{fmt(round2(run.stubs.reduce((s, x) => s + (x.employerEi ?? 0), 0)))}</dd>
+                        <dt className="col-7 fw-bold">Total to remit to CRA</dt>
+                        <dd className="col-5 text-end fw-bold">
+                          {fmt(
+                            run.totalRemittance ??
+                              payRunTotals(run.stubs).totalRemittance
+                          )}
+                        </dd>
+                        <dt className="col-7">Remittance due</dt>
+                        <dd className="col-5 text-end">
+                          {run.remittanceDue ?? remittanceDueDate(run.date)} (15th of the month after the pay date)
+                        </dd>
+                      </dl>
+                    )}
                   </div>
                 </div>
               );
             })}
             {data.payRuns.length === 0 && <p className="text-muted">No pay runs yet.</p>}
+
+            {data.payRuns.length > 0 && (
+              <div className="card mt-4" data-testid="payroll-register">
+                <div className="card-body">
+                  <div className="d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <h2 className="h6 mb-0">Payroll register</h2>
+                    <button type="button" className="btn btn-outline-secondary btn-sm" onClick={() => window.print()}>
+                      Print register
+                    </button>
+                  </div>
+                  <p className="text-muted small mb-2">
+                    Every run, with the gross-to-net totals and what is owed to CRA. Use it for the remittance and
+                    for T4 preparation. All figures are estimates from the 2026 CRA tables (T4032-ON).
+                  </p>
+                  <div className="table-responsive">
+                    <table className="table table-sm mb-0">
+                      <thead>
+                        <tr>
+                          <th>Period</th>
+                          <th>Status</th>
+                          <th className="text-end">Gross</th>
+                          <th className="text-end">Net</th>
+                          <th className="text-end">CPP + CPP2</th>
+                          <th className="text-end">EI</th>
+                          <th className="text-end">Income tax</th>
+                          <th className="text-end">Employer share</th>
+                          <th className="text-end">Total to remit</th>
+                          <th className="text-end">Due</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {data.payRuns.map((r) => {
+                          const t = payRunTotals(r.stubs);
+                          return (
+                            <tr key={r.id}>
+                              <td>{r.period}</td>
+                              <td>{r.status}</td>
+                              <td className="text-end">{fmt(t.gross)}</td>
+                              <td className="text-end">{fmt(t.net)}</td>
+                              <td className="text-end">{fmt(t.cpp)}</td>
+                              <td className="text-end">{fmt(t.ei)}</td>
+                              <td className="text-end">{fmt(round2(t.fedTax + t.provTax))}</td>
+                              <td className="text-end">{fmt(round2(t.employerCpp + t.employerEi))}</td>
+                              <td className="text-end fw-bold">{fmt(t.totalRemittance)}</td>
+                              <td className="text-end">{r.remittanceDue ?? remittanceDueDate(r.date)}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
           </section>
         )}
 
@@ -3772,7 +3883,7 @@ export default function Home() {
                         </dl>
                         <p className="text-muted small mt-1 mb-0">
                           Totals trace back to the paid pay runs and the reconciled ledger. Payroll tax figures are
-                          estimates from simplified CRA brackets.
+                          estimates from the 2026 CRA payroll tables (T4032-ON).
                         </p>
                       </div>
                       <div className="col-md-6">
@@ -4656,6 +4767,34 @@ export default function Home() {
               }
             }
           }, `Imported ${postable.length} bank transaction${postable.length === 1 ? "" : "s"} — posted to the ledger.`);
+        }}
+      />
+    )}
+
+    {modal?.kind === "payroll-run" && (
+      <PayrollRunModal
+        employees={data.employees}
+        today={today}
+        guestBlocked={payrollGuestBlocked}
+        onClose={() => setModal(null)}
+        onApprove={(stubs, period, date) => {
+          const totals = payRunTotals(stubs);
+          update((d2) => {
+            d2.payRuns.push({
+              id: uid("pr"),
+              period,
+              date,
+              status: "Approved",
+              stubs,
+              gross: totals.gross,
+              net: totals.net,
+              employerCpp: totals.employerCpp,
+              employerEi: totals.employerEi,
+              totalRemittance: totals.totalRemittance,
+              remittanceDue: remittanceDueDate(date),
+            });
+          }, `Pay run approved — ${period}. Mark it Paid to post it to the ledger.`);
+          setModal(null);
         }}
       />
     )}
@@ -5735,6 +5874,254 @@ function StatementImportModal({
           )}
         </>
       )}
+    </Modal>
+  );
+}
+
+/* ---------- guided payroll run: Period → Review & adjust → Preview & approve ---------- */
+
+function PayrollRunModal({
+  employees,
+  today,
+  guestBlocked,
+  onClose,
+  onApprove,
+}: {
+  employees: Employee[];
+  today: string;
+  guestBlocked: boolean;
+  onClose: () => void;
+  onApprove: (stubs: PayStub[], period: string, date: string) => void;
+}) {
+  const [step, setStep] = useState<0 | 1 | 2>(0);
+  const [period, setPeriod] = useState(() => new Date().toLocaleDateString("en-CA", { month: "long", year: "numeric" }));
+  const [payDate, setPayDate] = useState(today);
+  const [included, setIncluded] = useState<string[]>(() => employees.map((e) => e.id));
+  const [adj, setAdj] = useState<Record<string, { hours: number; bonus: number }>>(() =>
+    Object.fromEntries(employees.map((e) => [e.id, { hours: e.hours, bonus: 0 }]))
+  );
+  const setOne = (id: string, patch: Partial<{ hours: number; bonus: number }>) =>
+    setAdj((a) => ({ ...a, [id]: { ...a[id], ...patch } }));
+
+  const chosen = employees.filter((e) => included.includes(e.id));
+  const stubs = useMemo(
+    () => chosen.map((e) => stubForAdjusted(e, { hours: adj[e.id]?.hours ?? e.hours, bonus: adj[e.id]?.bonus ?? 0 })),
+    [chosen, adj]
+  );
+  const totals = useMemo(() => payRunTotals(stubs), [stubs]);
+  const due = remittanceDueDate(payDate || today);
+  const hasCpp2 = stubs.some((s) => (s.cpp2 ?? 0) > 0);
+
+  return (
+    <Modal title="Guided pay run" onClose={onClose} wide>
+      <div data-testid="payroll-run-wizard">
+        <Stepper steps={["Period", "Review & adjust", "Preview & approve"]} current={step} />
+        {guestBlocked && (
+          <div className="alert alert-warning">
+            You are in guest mode — you can preview this run as an estimate, but saving it needs a signed-in
+            account. Sign in to save pay runs to your books.
+          </div>
+        )}
+        {step === 0 && (
+          <>
+            <p className="text-muted small">Step 1 — pick the pay period, the pay date, and who is in this run.</p>
+            <div className="row g-2 mb-3">
+              <div className="col-md-6">
+                <label className="form-label small" htmlFor="pr-period">Pay period</label>
+                <input id="pr-period" className="form-control" value={period} onChange={(e) => setPeriod(e.target.value)} />
+              </div>
+              <div className="col-md-6">
+                <label className="form-label small" htmlFor="pr-date">Pay date</label>
+                <input id="pr-date" type="date" className="form-control" value={payDate} onChange={(e) => setPayDate(e.target.value)} />
+              </div>
+            </div>
+            <div className="list-group">
+              {employees.map((e) => (
+                <label key={e.id} className="list-group-item d-flex justify-content-between align-items-center">
+                  <span>
+                    <input
+                      type="checkbox"
+                      className="form-check-input me-2"
+                      checked={included.includes(e.id)}
+                      onChange={(ev) =>
+                        setIncluded((ids) => (ev.target.checked ? [...ids, e.id] : ids.filter((x) => x !== e.id)))
+                      }
+                    />
+                    {e.name} <span className="text-muted small">· {e.role} · {e.type === "salary" ? `Salary ${fmt(e.salary)}/mo` : e.type === "hourly" ? `Hourly ${fmt(e.hourlyRate)} × ${e.hours}h` : `Contractor ${fmt(e.salary)}`}</span>
+                  </span>
+                  <span className="text-muted small">{fmt(grossFor(e))}</span>
+                </label>
+              ))}
+            </div>
+            <div className="d-flex justify-content-end gap-2 mt-3">
+              <button type="button" className="btn btn-outline-secondary" onClick={onClose}>Cancel</button>
+              <button type="button" className="btn btn-primary" disabled={chosen.length === 0} onClick={() => setStep(1)}>
+                Next — review pay →
+              </button>
+            </div>
+            {chosen.length === 0 && <small className="text-danger d-block mt-1">Pick at least one employee.</small>}
+          </>
+        )}
+        {step === 1 && (
+          <>
+            <p className="text-muted small">
+              Step 2 — adjust hours (hourly staff) or add a bonus for this run only. Deductions update live below.
+            </p>
+            <div className="table-responsive">
+              <table className="table table-sm align-middle">
+                <thead>
+                  <tr>
+                    <th>Employee</th>
+                    <th>Hours</th>
+                    <th>Bonus</th>
+                    <th className="text-end">Gross</th>
+                    <th className="text-end">CPP</th>
+                    <th className="text-end">EI</th>
+                    <th className="text-end">Tax</th>
+                    <th className="text-end">Net</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {chosen.map((e, i) => {
+                    const s = stubs[i];
+                    return (
+                      <tr key={e.id}>
+                        <td>
+                          {e.name}
+                          <small className="text-muted d-block">{e.type === "salary" ? "Salary" : e.type === "hourly" ? "Hourly" : "Contractor"}</small>
+                        </td>
+                        <td>
+                          {e.type === "hourly" ? (
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.5"
+                              className="form-control form-control-sm"
+                              style={{ maxWidth: 90 }}
+                              value={adj[e.id]?.hours ?? e.hours}
+                              onChange={(ev) => setOne(e.id, { hours: parseFloat(ev.target.value) || 0 })}
+                              aria-label={`Hours for ${e.name}`}
+                            />
+                          ) : (
+                            <span className="text-muted small">—</span>
+                          )}
+                        </td>
+                        <td>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            className="form-control form-control-sm"
+                            style={{ maxWidth: 110 }}
+                            value={adj[e.id]?.bonus ?? 0}
+                            onChange={(ev) => setOne(e.id, { bonus: parseFloat(ev.target.value) || 0 })}
+                            aria-label={`Bonus for ${e.name}`}
+                          />
+                        </td>
+                        <td className="text-end">{fmt(s.gross)}</td>
+                        <td className="text-end">{fmt(s.cpp + (s.cpp2 ?? 0))}</td>
+                        <td className="text-end">{fmt(s.ei)}</td>
+                        <td className="text-end">{fmt(round2(s.fedTax + s.provTax))}</td>
+                        <td className="text-end fw-bold">{fmt(s.net)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="d-flex justify-content-between mt-3">
+              <button type="button" className="btn btn-outline-secondary" onClick={() => setStep(0)}>← Back</button>
+              <button type="button" className="btn btn-primary" onClick={() => setStep(2)}>
+                Next — preview →
+              </button>
+            </div>
+          </>
+        )}
+        {step === 2 && (
+          <>
+            <p className="text-muted small">Step 3 — check the gross-to-net preview and the remittance, then approve.</p>
+            <div className="table-responsive">
+              <table className="table table-sm mb-3">
+                <thead>
+                  <tr>
+                    <th>Employee</th>
+                    <th className="text-end">Gross</th>
+                    <th className="text-end">CPP</th>
+                    {hasCpp2 && <th className="text-end">CPP2</th>}
+                    <th className="text-end">EI</th>
+                    <th className="text-end">Fed tax</th>
+                    <th className="text-end">ON tax</th>
+                    <th className="text-end">Net</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {stubs.map((s) => (
+                    <tr key={s.employeeId}>
+                      <td>{s.name}</td>
+                      <td className="text-end">{fmt(s.gross)}</td>
+                      <td className="text-end">{fmt(s.cpp)}</td>
+                      {hasCpp2 && <td className="text-end">{fmt(s.cpp2 ?? 0)}</td>}
+                      <td className="text-end">{fmt(s.ei)}</td>
+                      <td className="text-end">{fmt(s.fedTax)}</td>
+                      <td className="text-end">{fmt(s.provTax)}</td>
+                      <td className="text-end fw-bold">{fmt(s.net)}</td>
+                    </tr>
+                  ))}
+                  <tr className="fw-bold border-top">
+                    <td>Total</td>
+                    <td className="text-end">{fmt(totals.gross)}</td>
+                    <td className="text-end">{fmt(round2(totals.cpp - stubs.reduce((t, s) => t + (s.cpp2 ?? 0), 0)))}</td>
+                    {hasCpp2 && <td className="text-end">{fmt(stubs.reduce((t, s) => t + (s.cpp2 ?? 0), 0))}</td>}
+                    <td className="text-end">{fmt(totals.ei)}</td>
+                    <td className="text-end">{fmt(totals.fedTax)}</td>
+                    <td className="text-end">{fmt(totals.provTax)}</td>
+                    <td className="text-end">{fmt(totals.net)}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div className="card mb-3">
+              <div className="card-body py-2">
+                <h3 className="h6 mb-1">Remittance summary — what is owed to CRA</h3>
+                <dl className="row mb-0 small">
+                  <dt className="col-7">Employee CPP + CPP2</dt>
+                  <dd className="col-5 text-end">{fmt(totals.cpp)}</dd>
+                  <dt className="col-7">Employer CPP + CPP2 (matched)</dt>
+                  <dd className="col-5 text-end">{fmt(totals.employerCpp)}</dd>
+                  <dt className="col-7">Employee EI</dt>
+                  <dd className="col-5 text-end">{fmt(totals.ei)}</dd>
+                  <dt className="col-7">Employer EI (1.4×)</dt>
+                  <dd className="col-5 text-end">{fmt(totals.employerEi)}</dd>
+                  <dt className="col-7">Income tax (federal + Ontario)</dt>
+                  <dd className="col-5 text-end">{fmt(round2(totals.fedTax + totals.provTax))}</dd>
+                  <dt className="col-7 fw-bold">Total to remit</dt>
+                  <dd className="col-5 text-end fw-bold">{fmt(totals.totalRemittance)}</dd>
+                  <dt className="col-7">Due</dt>
+                  <dd className="col-5 text-end">{due} (15th of the month after the pay date)</dd>
+                </dl>
+              </div>
+            </div>
+            <p className="text-muted small">
+              Rates: 2026 CRA payroll tables (T4032-ON) — CPP 5.95% + CPP2 4%, EI 1.63%, federal 14% lowest,
+              Ontario 5.05% lowest. Estimates only: Ontario surtax and the Health Premium are not included, and
+              the PDOC calculator is more accurate for high earners. Confirm against CRA tables before remitting.
+              Approving saves the run as Approved; mark it Paid to post it to the ledger and generate pay stubs.
+            </p>
+            <div className="d-flex justify-content-between">
+              <button type="button" className="btn btn-outline-secondary" onClick={() => setStep(1)}>← Back</button>
+              <button
+                type="button"
+                className="btn btn-success"
+                disabled={guestBlocked || chosen.length === 0 || !period.trim() || !payDate}
+                onClick={() => onApprove(stubs, period.trim(), payDate)}
+              >
+                Approve run — {fmt(totals.net)} net
+              </button>
+            </div>
+            {guestBlocked && <small className="text-muted d-block mt-1">Sign in to save this pay run to your account.</small>}
+          </>
+        )}
+      </div>
     </Modal>
   );
 }
@@ -8197,7 +8584,7 @@ function BillDoc({ bill, vendor, details, onClose }: { bill: Bill; vendor?: Vend
   );
 }
 
-function StubDoc({ run, stub, details, onClose }: { run: PayRun; stub: { name: string; gross: number; cpp: number; ei: number; fedTax: number; provTax: number; net: number }; details: ProfileDetails; onClose: () => void }) {
+function StubDoc({ run, stub, details, onClose }: { run: PayRun; stub: { name: string; gross: number; cpp: number; cpp2?: number; ei: number; fedTax: number; provTax: number; net: number; bonus?: number }; details: ProfileDetails; onClose: () => void }) {
   return (
     <div className="modal-backdrop-custom" onClick={onClose} role="presentation">
       <div className="modal-card wide p-4 print-area" role="dialog" aria-modal="true" aria-label={`Pay stub for ${stub.name}`} onClick={(e) => e.stopPropagation()}>
@@ -8213,7 +8600,7 @@ function StubDoc({ run, stub, details, onClose }: { run: PayRun; stub: { name: s
         <table className="table">
           <tbody>
             <tr>
-              <td>Gross pay</td>
+              <td>Gross pay{stub.bonus ? ` (incl. ${fmt(stub.bonus)} bonus)` : ""}</td>
               <td className="text-end">{fmt(stub.gross)}</td>
             </tr>
             <tr>
@@ -8225,6 +8612,12 @@ function StubDoc({ run, stub, details, onClose }: { run: PayRun; stub: { name: s
               <td>Canada Pension Plan (CPP)</td>
               <td className="text-end">({fmt(stub.cpp)})</td>
             </tr>
+            {(stub.cpp2 ?? 0) > 0 && (
+              <tr>
+                <td>Second additional CPP (CPP2)</td>
+                <td className="text-end">({fmt(stub.cpp2 ?? 0)})</td>
+              </tr>
+            )}
             <tr>
               <td>Employment Insurance (EI)</td>
               <td className="text-end">({fmt(stub.ei)})</td>
@@ -8244,7 +8637,8 @@ function StubDoc({ run, stub, details, onClose }: { run: PayRun; stub: { name: s
           </tbody>
         </table>
         <p className="text-muted small">
-          Deductions are estimates from simplified 2026 CRA brackets. Verify against official payroll tables.
+          Deductions are estimates from the 2026 CRA payroll tables (T4032-ON): CPP 5.95% + CPP2 4%, EI 1.63%.
+          Ontario surtax and the Health Premium are not included. Verify against official payroll tables.
         </p>
         <div className="d-flex gap-2 justify-content-end no-print">
           <button type="button" className="btn btn-outline-secondary" onClick={() => window.print()}>

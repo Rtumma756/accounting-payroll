@@ -14,7 +14,8 @@ lives in the browser (localStorage).
 - **Books** — general ledger, full chart of accounts, quick "Add transaction".
 - **Payroll** — salary / hourly / contractor employees; pay runs calculate CPP,
   EI, federal + Ontario tax; pay stubs; Draft → Review → Approve → Paid flow
-  that posts to the ledger; remittance totals.
+  that posts to the ledger; remittance totals; guided 3-step pay-run wizard
+  (Period → Review & adjust → Preview & approve), preview-only in guest mode.
 - **Reports** — P&L, balance-sheet snapshot (with balance check), GST/HST net
   owing, T4-prep totals.
 - **Company & Personal** — personal and company details (legal name, BN,
@@ -34,7 +35,7 @@ Seeded once with demo company "Demo Consulting Ltd." — every name, company and
 $19,000), cash $80,000, HST collected $4,459 / owing $3,305.90, demo
 remittance due Dec 15, 2026. Every seeded row is editable or deletable, and
 "Reset demo data" restores the seed. Payroll tax figures are estimates from
-simplified CRA brackets — verify before remitting. Guest mode never loads the
+2026 CRA tables (T4032-ON) — confirm against CRA tables / PDOC before remitting. Guest mode never loads the
 demo automatically — it only appears when the user explicitly chooses
 "Load demo data".
 
