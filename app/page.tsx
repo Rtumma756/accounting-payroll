@@ -31,7 +31,7 @@ import type {
   Vendor,
 } from "@/lib/types";
 import { fmt, HST_RATE, round2, uid } from "@/lib/types";
-import { calcTax, defaultTaxModeId, taxModeById, TAX_MODES } from "@/lib/tax";
+import { calcTax, defaultTaxModeId, hstFilingDue, taxModeById, TAX_MODES } from "@/lib/tax";
 import { dataUrlBytes, formatBytes, makeAttachment, processImageFile } from "@/lib/attachments";
 import {
   parseBankCsv,
@@ -84,6 +84,7 @@ import type { User } from "@supabase/supabase-js";
 import { grossFor, payRunTotals, remittanceDueDate, defaultAccounts, seedCompany, seedPersonal, stubFor, stubForAdjusted } from "@/lib/seed";
 import {
   detectRecurring,
+  detectRecurringInvoices,
   findDuplicates,
   learnRulesFromHistory,
   mergeLearnedRules,
@@ -92,6 +93,7 @@ import {
   suggestCategory,
   suggestLedgerMatches,
   type CategorySuggestion,
+  type RecurringInvoiceSuggestion,
   type RecurringSuggestion,
 } from "@/lib/automation";
 
@@ -208,6 +210,13 @@ function readLocalProfile(p: ProfileKey): AppData | null {
     /* ignore */
   }
   return null;
+}
+
+/** Next invoice number for these books (INV-1001, INV-1002, …) — the
+    highest numeric invoice number plus one, never below 1001. */
+function nextInvoiceNumber(invoices: Invoice[]): string {
+  const nums = invoices.map((i) => parseInt(i.number.replace(/\D/g, ""), 10) || 0);
+  return `INV-${Math.max(1000, ...nums) + 1}`;
 }
 
 function monthLabel(iso: string): string {
@@ -1084,6 +1093,34 @@ export default function Home() {
       is never "Overdue" — nothing assigns it — so the list, the badge
       and the filter all derive it on read. */
   const isInvoiceOverdue = (inv: Invoice) => inv.status !== "Paid" && inv.dueDate < today;
+  /** Create a new invoice from an existing one (same customer, lines,
+      amounts and tax) dated `date`, due 30 days later, and post it.
+      The body the row "Duplicate" button and the Automation recurring
+      invoice action share. */
+  const createInvoiceFromTemplate = (d2: AppData, template: Invoice, date: string): Invoice => {
+    const number = nextInvoiceNumber(d2.invoices);
+    const due = new Date(date + "T00:00:00");
+    due.setDate(due.getDate() + 30);
+    const next: Invoice = {
+      ...template,
+      id: uid("inv"),
+      number,
+      date,
+      dueDate: due.toISOString().slice(0, 10),
+      status: "Unpaid",
+      sentAt: undefined,
+      amountPaid: undefined,
+    };
+    d2.invoices.push(next);
+    const custName = d2.customers.find((c) => c.id === next.customerId)?.name ?? "";
+    postEntries(d2, [
+      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: receivablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
+      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal, ref: next.number },
+      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: hstPayableLabel(d2), debit: 0, credit: next.hst, ref: next.number },
+    ]);
+    return next;
+  };
+
   /** Post the still-unpaid balance of one invoice as received. The
       body the per-row "Mark paid" button and the bulk "Mark selected
       paid" action share — a partial payment already recorded is not
@@ -1147,6 +1184,13 @@ export default function Home() {
       ...data.bills.map((b) => ({ date: b.date, description: b.description, amount: b.total, kind: "expense" as const, account: b.expenseAccount, category: "" })),
     ];
     return detectRecurring(items);
+  }, [data]);
+
+  /** Invoices that repeat for the same customer (3+ times, regular
+      spacing) — the Automation card offers to raise the next one. */
+  const recurringInvoiceSuggestions: RecurringInvoiceSuggestion[] = useMemo(() => {
+    if (!data) return [];
+    return detectRecurringInvoices(data.invoices, (id) => data.customers.find((c) => c.id === id)?.name ?? "Unknown customer");
   }, [data]);
 
   /** Unmatched statement lines, each with its best fuzzy ledger match
@@ -1324,6 +1368,12 @@ export default function Home() {
   // Placeholder until the mount effect below sets the real local date —
   // calling new Date() during render breaks the static prerender.
   const [today, setToday] = useState("");
+
+  /** HST/GST return due dates (CRA rules, estimates): annual filers
+      3 months after the fiscal year-end, quarterly filers 1 month
+      after the quarter ends. The business's CRA-assigned reporting
+      period decides which schedule applies. */
+  const hstDue = useMemo(() => (data ? hstFilingDue(data.details?.fiscalYearEnd, today) : null), [data, today]);
 
   if (authState === "loading") {
     return (
@@ -2109,30 +2159,10 @@ export default function Home() {
                               className="btn btn-sm btn-outline-secondary me-1"
                               onClick={() => {
                                 if (guardLocked(today)) return;
-                                const nums = data.invoices.map((i) => parseInt(i.number.replace(/\D/g, ""), 10) || 0);
-                                const number = `INV-${Math.max(1000, ...nums) + 1}`;
-                                const due = new Date(today + "T00:00:00");
-                                due.setDate(due.getDate() + 30);
-                                const dueDate = due.toISOString().slice(0, 10);
+                                const number = nextInvoiceNumber(data.invoices);
                                 update(
                                   (d2) => {
-                                    const next: Invoice = {
-                                      ...inv,
-                                      id: uid("inv"),
-                                      number,
-                                      date: today,
-                                      dueDate,
-                                      status: "Unpaid",
-                                      sentAt: undefined,
-                                      amountPaid: undefined,
-                                    };
-                                    d2.invoices.push(next);
-                                    const custName = d2.customers.find((c) => c.id === next.customerId)?.name ?? "";
-                                    postEntries(d2, [
-                                      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: receivablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
-                                      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal, ref: next.number },
-                                      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: hstPayableLabel(d2), debit: 0, credit: next.hst, ref: next.number },
-                                    ]);
+                                    createInvoiceFromTemplate(d2, inv, today);
                                   },
                                   `Invoice duplicated as ${number} — posted to the ledger.`
                                 );
@@ -3712,6 +3742,95 @@ export default function Home() {
               <div className="col-md-6">
                 <div className="card h-100">
                   <div className="card-body">
+                    <h3 className="h6">Recurring invoices</h3>
+                    <p className="text-muted small">
+                      Same customer + same work + same total, 3 or more times, roughly monthly, biweekly or weekly.
+                      Tap “Create next invoice” to raise the next one from the most recent invoice — it still needs
+                      your tap, and it never posts into a locked period.
+                    </p>
+                    {recurringInvoiceSuggestions.length === 0 ? (
+                      <p className="text-muted small mb-0">None detected yet — they appear once a customer is billed the same way 3+ times.</p>
+                    ) : (
+                      <ul className="list-group list-group-flush">
+                        {recurringInvoiceSuggestions.slice(0, 6).map((r) => (
+                          <li key={r.id} className="list-group-item px-0">
+                            <div className="d-flex justify-content-between align-items-start gap-2">
+                              <span className="small">
+                                <strong>{r.customerName}</strong> · {r.description} · {fmt(r.amount)} · {r.frequency} · {r.occurrences}×
+                                <span className="text-muted d-block">
+                                  Last {dateLabel(r.lastDate)} · next expected {dateLabel(r.nextDate)}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-outline-primary text-nowrap"
+                                onClick={() => {
+                                  if (guardLocked(r.nextDate)) return;
+                                  const number = nextInvoiceNumber(data.invoices);
+                                  const due = new Date(r.nextDate + "T00:00:00");
+                                  due.setDate(due.getDate() + 30);
+                                  update((d2) => {
+                                    const template = d2.invoices.find((i) => i.id === r.templateInvoiceId);
+                                    if (template) createInvoiceFromTemplate(d2, template, r.nextDate);
+                                  }, `Invoice ${number} created for ${r.customerName} — ${fmt(r.amount)}, due ${dateLabel(due.toISOString().slice(0, 10))}.`);
+                                }}
+                              >
+                                Create next invoice
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="col-md-6">
+                <div className="card h-100">
+                  <div className="card-body">
+                    <h3 className="h6">Filing &amp; payroll reminders</h3>
+                    <p className="text-muted small">
+                      Dates, not filings — check the CRA's numbers before you file. Your CRA-assigned reporting
+                      period decides which HST schedule applies; payroll remittances are due the 15th of the month
+                      after each pay date.
+                    </p>
+                    {hstDue && (
+                      <ul className="list-group list-group-flush">
+                        <li className="list-group-item px-0 small">
+                          <strong>HST return — annual filer</strong>
+                          <span className="text-muted d-block">
+                            Due {dateLabel(hstDue.annual)} — 3 months after your fiscal year-end ({hstDue.yearEndLabel}
+                            {hstDue.yearEndFallback ? ", assumed — set it in Setup if yours differs" : ""}).
+                          </span>
+                        </li>
+                        <li className="list-group-item px-0 small">
+                          <strong>HST return — quarterly filer</strong>
+                          <span className="text-muted d-block">Due {dateLabel(hstDue.quarterly)} — 1 month after the quarter ends.</span>
+                        </li>
+                        <li className="list-group-item px-0 small">
+                          <strong>Payroll remittance</strong>
+                          <span className="text-muted d-block">
+                            {nextRemittance
+                              ? `Next remittance due ${nextRemittance} — the 15th of the month after the latest pay run (CPP, EI and tax withheld).`
+                              : "No pay runs yet — remittance dates appear once you have payroll."}
+                          </span>
+                        </li>
+                        <li className="list-group-item px-0 small">
+                          <strong>HST owing</strong>
+                          <span className="text-muted d-block">
+                            {hstOwing > 0 ? `${fmt(hstOwing)} owing on sales so far — set it aside for the return.` : hstOwing < 0 ? `${fmt(-hstOwing)} in input tax credits so far — you may be owed a refund.` : "Nothing owing on sales so far."}
+                          </span>
+                        </li>
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="col-md-6">
+                <div className="card h-100">
+                  <div className="card-body">
                     <h3 className="h6">Reconciliation help — unmatched lines</h3>
                     <p className="text-muted small">
                       Statement lines with no ledger match yet, with the closest match suggested (exact amount +
@@ -4862,6 +4981,7 @@ export default function Home() {
       <Modal title={modal.id ? "Edit vendor" : "Add vendor"} onClose={() => setModal(null)}>
         <VendorForm
           initial={modal.id ? data.vendors.find((v) => v.id === modal.id) : undefined}
+          expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
           onClose={() => setModal(null)}
           onSave={(v) => {
             update((d2) => {
@@ -5067,7 +5187,14 @@ export default function Home() {
         <ExpenseForm
           initial={modal.id ? data.expenses.find((e) => e.id === modal.id) : undefined}
           expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
+          vendors={data.vendors}
+          province={data.details.province}
           onClose={() => setModal(null)}
+          onAddVendor={(v) =>
+            update((d2) => {
+              d2.vendors.push(v);
+            }, `Vendor “${v.name}” added.`)
+          }
           onSave={(vals) => {
             if (guardLocked(vals.date)) return;
             if (modal.id) {
@@ -5226,6 +5353,7 @@ export default function Home() {
         expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
         accounts={data.accounts}
         learnedRules={learnedRules}
+        vendors={data.vendors}
         existingTxns={[
           ...data.transactions.map((t) => ({ date: t.date, description: t.description, amount: t.kind === "income" ? t.amount : -t.amount, label: t.description })),
           ...ledger
@@ -5839,6 +5967,9 @@ interface OcrApply {
   number: string;
   lines: InvoiceLine[];
   subtotal: number;
+  /** Total to save — subtotal + sales tax for bills/invoices, the
+      receipt total itself for expenses (no tax split). */
+  total: number;
   ocrText: string;
 }
 
@@ -5854,7 +5985,7 @@ function OcrReviewModal({
   onConfirm,
   onClose,
 }: {
-  kind: "bill" | "invoice";
+  kind: "bill" | "invoice" | "expense";
   imageName: string;
   imageDataUrl: string;
   parsed: ParsedInvoiceDoc;
@@ -5881,17 +6012,25 @@ function OcrReviewModal({
       ? parsed.lines.map((l) => ({ desc: l.desc, qty: l.qty, rate: l.rate }))
       : [{ desc: parsed.description.value || "Item", qty: 1, rate: parsed.total.value || 0 }]
   );
-  const [subtotalStr, setSubtotalStr] = useState(String(parsed.subtotal.value || parsed.total.value || 0));
+  /* Receipts carry one number — the total paid — so the amount field
+     starts from the parsed total, not the pre-tax subtotal. */
+  const [subtotalStr, setSubtotalStr] = useState(
+    String(kind === "expense" ? parsed.total.value || parsed.subtotal.value || 0 : parsed.subtotal.value || parsed.total.value || 0)
+  );
   const [amountPaidStr, setAmountPaidStr] = useState(parsed.amountPaid.value > 0 ? String(parsed.amountPaid.value) : "");
   const [paymentMethod, setPaymentMethod] = useState(parsed.paymentMethod.value);
   const [showRaw, setShowRaw] = useState(false);
   const [err, setErr] = useState("");
 
   const isBill = kind === "bill";
+  const isExpense = kind === "expense";
   const lineSubtotal = round2(lines.reduce((s, l) => s + l.qty * l.rate, 0));
   const effSubtotal = isBill ? parseFloat(subtotalStr) || 0 : lineSubtotal;
-  const hstCalc = round2(effSubtotal * (defaultTaxRate ?? HST_RATE));
-  const totalCalc = round2(effSubtotal + hstCalc);
+  /* Receipts carry one number — the total paid. No tax split: the
+     expense is saved at the receipt total, and the form's account and
+     category decide where it lands. */
+  const hstCalc = isExpense ? 0 : round2(effSubtotal * (defaultTaxRate ?? HST_RATE));
+  const totalCalc = isExpense ? round2(parseFloat(subtotalStr) || 0) : round2(effSubtotal + hstCalc);
   const amountPaid = parseFloat(amountPaidStr) || 0;
   const paymentNote = amountPaid > 0 ? ` — Paid ${fmt(amountPaid)}${paymentMethod ? ` via ${paymentMethod}` : ""}` : "";
   const finalDescription = isBill
@@ -5912,8 +6051,8 @@ function OcrReviewModal({
       setErr("Pick a date for this record.");
       return;
     }
-    if (effSubtotal <= 0) {
-      setErr(isBill ? "Enter a subtotal greater than $0." : "Add at least one line with an amount.");
+    if (isExpense ? totalCalc <= 0 : effSubtotal <= 0) {
+      setErr(isExpense ? "Enter a total greater than $0." : isBill ? "Enter a subtotal greater than $0." : "Add at least one line with an amount.");
       return;
     }
     onConfirm({
@@ -5925,6 +6064,7 @@ function OcrReviewModal({
       number,
       lines,
       subtotal: round2(effSubtotal),
+      total: round2(totalCalc),
       ocrText: parsed.rawText,
     });
   };
@@ -5964,20 +6104,24 @@ function OcrReviewModal({
                 )}
                 {partySel !== "__new__" && <small className="text-muted">Will use the existing {partyLabel.toLowerCase()}.</small>}
               </div>
-              <div className="col-md-6">
-                <label className="form-label" htmlFor="ocr-number">Document number <ConfBadge c={parsed.number.confidence} /></label>
-                <input id="ocr-number" className="form-control" value={number} onChange={(e) => setNumber(e.target.value)} placeholder="e.g. INV-1234" />
-                <small className="text-muted">{isBill ? "Saved at the start of the description." : "The app numbers invoices itself; the document number is kept with the image."}</small>
-              </div>
+              {!isExpense && (
+                <div className="col-md-6">
+                  <label className="form-label" htmlFor="ocr-number">Document number <ConfBadge c={parsed.number.confidence} /></label>
+                  <input id="ocr-number" className="form-control" value={number} onChange={(e) => setNumber(e.target.value)} placeholder="e.g. INV-1234" />
+                  <small className="text-muted">{isBill ? "Saved at the start of the description." : "The app numbers invoices itself; the document number is kept with the image."}</small>
+                </div>
+              )}
               <div className="col-md-6">
                 <label className="form-label" htmlFor="ocr-date">Date <ConfBadge c={parsed.date.confidence} /></label>
                 <input id="ocr-date" type="date" className="form-control" value={date} onChange={(e) => setDate(e.target.value)} />
                 {parsed.date.note && <small className="text-warning d-block">{parsed.date.note}</small>}
               </div>
-              <div className="col-md-6">
-                <label className="form-label" htmlFor="ocr-due-date">Due date <ConfBadge c={parsed.dueDate.confidence} /></label>
-                <input id="ocr-due-date" type="date" className="form-control" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
-              </div>
+              {!isExpense && (
+                <div className="col-md-6">
+                  <label className="form-label" htmlFor="ocr-due-date">Due date <ConfBadge c={parsed.dueDate.confidence} /></label>
+                  <input id="ocr-due-date" type="date" className="form-control" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
+                </div>
+              )}
               <div className="col-12">
                 <label className="form-label" htmlFor="ocr-description">Description</label>
                 <input id="ocr-description" className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} />
@@ -5986,6 +6130,12 @@ function OcrReviewModal({
                 <div className="col-md-6">
                   <label className="form-label" htmlFor="ocr-subtotal">Subtotal (before HST) <ConfBadge c={parsed.subtotal.confidence} /></label>
                   <input id="ocr-subtotal" type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => setSubtotalStr(e.target.value)} />
+                </div>
+              ) : isExpense ? (
+                <div className="col-md-6">
+                  <label className="form-label" htmlFor="ocr-total">Total on the receipt <ConfBadge c={parsed.total.confidence} /></label>
+                  <input id="ocr-total" type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => setSubtotalStr(e.target.value)} />
+                  <small className="text-muted">The full amount paid — saved as the expense, no tax split.</small>
                 </div>
               ) : (
                 <div className="col-12">
@@ -6009,24 +6159,30 @@ function OcrReviewModal({
                   <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0 }])}>+ Add line</button>
                 </div>
               )}
-              <div className="col-md-6">
-                <label className="form-label" htmlFor="ocr-paid">Amount already paid</label>
-                <input id="ocr-paid" type="number" min="0" step="0.01" className="form-control" value={amountPaidStr} onChange={(e) => setAmountPaidStr(e.target.value)} placeholder="0.00" />
-              </div>
-              <div className="col-md-6">
-                <label className="form-label" htmlFor="ocr-method">Payment method</label>
-                <input id="ocr-method" className="form-control" value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} placeholder="e.g. Visa, Interac, cash" />
-                <small className="text-muted">Kept as a note on the description — mark the record paid from the list when ready.</small>
-              </div>
+              {!isExpense && (
+                <>
+                  <div className="col-md-6">
+                    <label className="form-label" htmlFor="ocr-paid">Amount already paid</label>
+                    <input id="ocr-paid" type="number" min="0" step="0.01" className="form-control" value={amountPaidStr} onChange={(e) => setAmountPaidStr(e.target.value)} placeholder="0.00" />
+                  </div>
+                  <div className="col-md-6">
+                    <label className="form-label" htmlFor="ocr-method">Payment method</label>
+                    <input id="ocr-method" className="form-control" value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} placeholder="e.g. Visa, Interac, cash" />
+                    <small className="text-muted">Kept as a note on the description — mark the record paid from the list when ready.</small>
+                  </div>
+                </>
+              )}
             </div>
             <div className="card mt-3">
               <div className="card-body py-2">
-                <div className="d-flex justify-content-between"><span>Subtotal</span><strong>{fmt(effSubtotal)}</strong></div>
-                <div className="d-flex justify-content-between">
-                  <span>Sales tax ({defaultTaxLabel ?? "HST 13%"}, calculated by the app)</span>
-                  <strong>{fmt(hstCalc)}</strong>
-                </div>
-                <div className="d-flex justify-content-between border-top pt-1"><span>Total — this is what will be saved</span><strong>{fmt(totalCalc)}</strong></div>
+                {!isExpense && <div className="d-flex justify-content-between"><span>Subtotal</span><strong>{fmt(effSubtotal)}</strong></div>}
+                {!isExpense && (
+                  <div className="d-flex justify-content-between">
+                    <span>Sales tax ({defaultTaxLabel ?? "HST 13%"}, calculated by the app)</span>
+                    <strong>{fmt(hstCalc)}</strong>
+                  </div>
+                )}
+                <div className="d-flex justify-content-between border-top pt-1"><span>{isExpense ? "Total on the receipt — this is what will be saved" : "Total — this is what will be saved"}</span><strong>{fmt(totalCalc)}</strong></div>
                 {parsed.total.value > 0 && (
                   <small className={ocrTotalMismatch ? "text-warning d-block" : "text-muted d-block"}>
                     Total on the document: {fmt(parsed.total.value)}
@@ -6068,6 +6224,7 @@ function StatementImportModal({
   expenseAccounts,
   accounts,
   learnedRules,
+  vendors,
   existingTxns,
   mappingProfiles,
   onSaveMappingProfile,
@@ -6080,6 +6237,10 @@ function StatementImportModal({
   expenseAccounts: string[];
   accounts: Account[];
   learnedRules: LearnedRule[];
+  /** Vendors with a default account — statement lines naming one are
+      categorised to that account (after learned rules, before
+      keywords). */
+  vendors: Vendor[];
   existingTxns: { date: string; description: string; amount: number; label: string }[];
   /** Saved column-mapping profiles (CSV only) — applying one maps the
       columns by header, so the same bank's file maps itself. */
@@ -6105,15 +6266,16 @@ function StatementImportModal({
   const [rows, setRows] = useState<StatementRowEdit[]>([]);
 
   /** Parsed rows → editable review rows: each gets an auto-category
-      suggestion (learned rules beat keyword rules) and a duplicate
-      check against the books — flagged rows start unticked. */
+      suggestion (learned rules beat vendor defaults beat keyword
+      rules) and a duplicate check against the books — flagged rows
+      start unticked. */
   const toEditRows = (parsed: ParsedStatementRow[]): StatementRowEdit[] => {
     const signed = parsed.map((r) => ({ date: r.date, description: r.description, amount: r.kind === "credit" ? r.amount : -r.amount }));
     const dupFlags = findDuplicates(signed, existingTxns);
     const dupByIndex = new Map(dupFlags.map((f) => [f.index, f.matchLabel]));
     return parsed.map((r, i) => {
       const txnKind = r.kind === "credit" ? "income" : "expense";
-      const suggestion = suggestCategory(r.description, txnKind, accounts, learnedRules);
+      const suggestion = suggestCategory(r.description, txnKind, accounts, learnedRules, vendors);
       return {
         ...r,
         id: `srow-${i}-${Date.now().toString(36)}`,
@@ -7076,11 +7238,12 @@ function CustomerForm({ initial, onSave, onClose }: { initial?: Customer; onSave
   );
 }
 
-function VendorForm({ initial, onSave, onClose }: { initial?: Vendor; onSave: (v: Vendor) => void; onClose: () => void }) {
+function VendorForm({ initial, expenseAccounts, onSave, onClose }: { initial?: Vendor; /** Expense accounts to offer as the vendor's default — bills and receipts from this vendor prefill it. */ expenseAccounts: string[]; onSave: (v: Vendor) => void; onClose: () => void }) {
   const [name, setName] = useState(initial?.name ?? "");
   const [email, setEmail] = useState(initial?.email ?? "");
   const [phone, setPhone] = useState(initial?.phone ?? "");
   const [category, setCategory] = useState(initial?.category ?? "");
+  const [defaultAccount, setDefaultAccount] = useState(initial?.defaultAccount ?? "");
   const [err, setErr] = useState("");
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -7088,7 +7251,7 @@ function VendorForm({ initial, onSave, onClose }: { initial?: Vendor; onSave: (v
       setErr("Name is required.");
       return;
     }
-    onSave({ id: initial?.id ?? uid("v"), name: name.trim(), email: email.trim(), phone: phone.trim(), category: category.trim() });
+    onSave({ id: initial?.id ?? uid("v"), name: name.trim(), email: email.trim(), phone: phone.trim(), category: category.trim(), defaultAccount: defaultAccount || undefined });
   };
   return (
     <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
@@ -7097,6 +7260,17 @@ function VendorForm({ initial, onSave, onClose }: { initial?: Vendor; onSave: (v
       </F>
       <F label="Category">
         <input className="form-control" value={category} onChange={(e) => setCategory(e.target.value)} placeholder="e.g. Software, Telecom, Office supplies" />
+      </F>
+      <F label="Default expense account">
+        <select className="form-select" value={defaultAccount} onChange={(e) => setDefaultAccount(e.target.value)}>
+          <option value="">— No default —</option>
+          {expenseAccounts.map((a) => (
+            <option key={a} value={a}>
+              {a}
+            </option>
+          ))}
+        </select>
+        <small className="text-muted">Bills and receipts from this vendor prefill this account, and imported statement lines naming this vendor are categorised here.</small>
       </F>
       <F label="Email">
         <input type="email" className="form-control" value={email} onChange={(e) => setEmail(e.target.value)} />
@@ -8655,7 +8829,17 @@ function BillForm({
       <div className="row">
         <div className="col-md-6">
           <F label="Vendor *" error={err}>
-            <select className="form-select" value={vendorId} onChange={(e) => setVendorId(e.target.value)} disabled={locked}>
+            <select
+              className="form-select"
+              value={vendorId}
+              onChange={(e) => {
+                const id = e.target.value;
+                setVendorId(id);
+                const v = vendors.find((x) => x.id === id);
+                if (v?.defaultAccount) setExpenseAccount(v.defaultAccount);
+              }}
+              disabled={locked}
+            >
               {vendors.map((v) => (
                 <option key={v.id} value={v.id}>
                   {v.name}
@@ -8732,20 +8916,71 @@ function BillForm({
 function ExpenseForm({
   initial,
   expenseAccounts,
+  vendors,
+  province,
   onSave,
   onClose,
+  onAddVendor,
 }: {
   initial?: Expense;
   expenseAccounts: string[];
+  /** Vendors — the receipt's vendor fills the description and, when
+      the vendor has a default account, the account and category. */
+  vendors: Vendor[];
+  /** Business province — the OCR review's tax recalculation defaults from it. */
+  province?: string;
   onSave: (v: Omit<Expense, "id">) => void;
   onClose: () => void;
+  onAddVendor: (v: Vendor) => void;
 }) {
   const [date, setDate] = useState(initial?.date ?? "");
   const [description, setDescription] = useState(initial?.description ?? "");
   const [category, setCategory] = useState(initial?.category ?? "");
   const [amount, setAmount] = useState(initial ? String(initial.amount) : "");
   const [account, setAccount] = useState(initial?.account ?? expenseAccounts[0] ?? "");
+  const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
+  const [ocrBusy, setOcrBusy] = useState<string | null>(null);
+  const [ocrError, setOcrError] = useState("");
+  const [ocrResult, setOcrResult] = useState<{ att: Attachment; parsed: ParsedInvoiceDoc } | null>(null);
+
+  const runOcrFor = async (att: Attachment) => {
+    setOcrError("");
+    setOcrBusy("Starting…");
+    try {
+      const res = await runOcr(att.dataUrl, (status, p) => setOcrBusy(`Reading image… ${status} ${Math.round(p * 100)}%`));
+      const parsed = parseInvoiceText(res.text, res.meanConfidence);
+      if (!parsed.rawText.trim()) {
+        setOcrError("No text found in that image — try a clearer photo.");
+        return;
+      }
+      setOcrResult({ att, parsed });
+    } catch (e) {
+      setOcrError(e instanceof Error ? e.message : "Could not read that image.");
+    } finally {
+      setOcrBusy(null);
+    }
+  };
+
+  /** A receipt fills the form: date, description and the total paid.
+      The vendor's default account (when the user set one) becomes the
+      account, and the vendor's category becomes the category — both
+      still editable before saving. */
+  const applyOcr = (apply: OcrApply) => {
+    let vid = apply.partyId;
+    if (!vid) {
+      vid = uid("v");
+      onAddVendor({ id: vid, name: apply.partyName, email: "", phone: "", category: "" });
+    }
+    const v = vendors.find((x) => x.id === vid);
+    if (v?.defaultAccount) setAccount(v.defaultAccount);
+    if (v?.category) setCategory(v.category);
+    setDate(apply.date);
+    setDescription(apply.description);
+    setAmount(String(apply.total));
+    setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
+    setOcrResult(null);
+  };
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const amt = parseFloat(amount);
@@ -8758,9 +8993,10 @@ function ExpenseForm({
       return;
     }
     const d = date || localToday();
-    onSave({ date: d, description: description.trim(), category: category.trim(), amount: round2(amt), account });
+    onSave({ date: d, description: description.trim(), category: category.trim(), amount: round2(amt), account, attachments });
   };
   return (
+    <>
     <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <F label="Description *" error={err}>
         <input className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} autoFocus />
@@ -8795,8 +9031,27 @@ function ExpenseForm({
           </F>
         </div>
       </div>
+      <p className="text-muted small mb-2">Attach a receipt photo — the app reads the date, vendor and total for you, and the photo stays with the expense.</p>
+      {ocrBusy && <div className="alert alert-info py-2">{ocrBusy}</div>}
+      {ocrError && <div className="alert alert-danger py-2">{ocrError}<button type="button" className="btn-close float-end" aria-label="Dismiss" onClick={() => setOcrError("")} /></div>}
+      <AttachmentPicker attachments={attachments} onChange={setAttachments} onOcr={(att) => void runOcrFor(att)} />
       <FormActions onClose={onClose} saveLabel={initial ? "Save changes" : "Add expense"} />
     </form>
+    {ocrResult && (
+      <OcrReviewModal
+        kind="expense"
+        imageName={ocrResult.att.name}
+        imageDataUrl={ocrResult.att.dataUrl}
+        parsed={ocrResult.parsed}
+        parties={vendors}
+        partyLabel="Vendor"
+        defaultTaxRate={taxModeById(defaultTaxModeId(province)).totalRate}
+        defaultTaxLabel={taxModeById(defaultTaxModeId(province)).label}
+        onConfirm={applyOcr}
+        onClose={() => setOcrResult(null)}
+      />
+    )}
+    </>
   );
 }
 

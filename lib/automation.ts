@@ -18,7 +18,7 @@
  *    lower — the user still confirms the match).
  */
 import { parseDateToken, type ParsedStatementRow } from "./extract";
-import { round2, type Account, type LearnedRule } from "./types";
+import { round2, type Account, type Invoice, type LearnedRule, type Vendor } from "./types";
 
 /* ---------------- shared text helpers ---------------- */
 
@@ -106,7 +106,7 @@ export interface CategorySuggestion {
   category: string;
   confidence: "high" | "medium" | "low";
   reason: string;
-  source: "learned" | "rule" | "default";
+  source: "learned" | "vendor" | "rule" | "default";
 }
 
 interface Rule {
@@ -148,15 +148,17 @@ function resolveAccount(accounts: Account[], hints: string[], type: "Income" | "
 /**
  * Suggest an account + category for one imported line. Learned rules
  * (built from the user's own past categorisations, 2+ hits) beat
- * keyword rules; keyword rules beat the plain default. The caller must
- * show the suggestion with its reason and let the user change it —
- * nothing here ever posts on its own.
+ * vendor defaults (a vendor the user gave a default account); vendor
+ * defaults beat keyword rules; keyword rules beat the plain default.
+ * The caller must show the suggestion with its reason and let the
+ * user change it — nothing here ever posts on its own.
  */
 export function suggestCategory(
   description: string,
   kind: "income" | "expense",
   accounts: Account[],
-  learned: LearnedRule[] = []
+  learned: LearnedRule[] = [],
+  vendors: Vendor[] = []
 ): CategorySuggestion {
   const type: "Income" | "Expense" = kind === "income" ? "Income" : "Expense";
   const key = payeeKey(description);
@@ -169,6 +171,34 @@ export function suggestCategory(
       reason: `You categorised “${learnedHit.payee}” this way ${learnedHit.hits} times before`,
       source: "learned",
     };
+  }
+  /* Vendor defaults: the statement line names a vendor the user gave a
+     default account. Match on the payee key, or on the vendor's first
+     name token appearing in the description (bank lines rarely spell
+     the full vendor name the way the user wrote it). */
+  if (key !== "") {
+    const descNorm = normalizePayee(description);
+    const vHit = vendors.find((v) => {
+      if (!v.defaultAccount) return false;
+      const vKey = payeeKey(v.name);
+      if (!vKey) return false;
+      const vFirst = normalizePayee(v.name).split(" ").filter(Boolean)[0] ?? "";
+      return (
+        key === vKey ||
+        key.startsWith(vKey) ||
+        vKey.startsWith(key) ||
+        (vFirst.length > 2 && descNorm.split(" ").includes(vFirst))
+      );
+    });
+    if (vHit?.defaultAccount) {
+      return {
+        account: vHit.defaultAccount,
+        category: vHit.category ?? "",
+        confidence: "high",
+        reason: `Vendor “${vHit.name}” defaults to this account`,
+        source: "vendor",
+      };
+    }
   }
   for (const rule of RULES) {
     if (rule.match.test(description)) {
@@ -333,6 +363,75 @@ export function detectRecurring(
       lastDate: last.date,
       nextDate: next.toISOString().slice(0, 10),
       medianGapDays: medianGap,
+    });
+  }
+  return out.sort((a, b) => a.nextDate.localeCompare(b.nextDate));
+}
+
+/* ---------------- recurring invoices ---------------- */
+
+export interface RecurringInvoiceSuggestion {
+  id: string;
+  customerId: string;
+  customerName: string;
+  /** First line's description — the pattern the invoices repeat. */
+  description: string;
+  amount: number; // invoice total
+  frequency: "weekly" | "biweekly" | "monthly" | "irregular";
+  occurrences: number;
+  lastDate: string;
+  nextDate: string;
+  medianGapDays: number;
+  /** The most recent invoice — the template "Create next invoice" copies. */
+  templateInvoiceId: string;
+}
+
+/**
+ * Find invoices that repeat: same customer + same first-line
+ * description pattern + same total, 3 or more times, roughly regular
+ * spacing. Mirrors detectRecurring, but groups by customer as well —
+ * two customers billed the same amount for the same work are not the
+ * same recurring invoice.
+ */
+export function detectRecurringInvoices(
+  invoices: Invoice[],
+  customerName: (id: string) => string
+): RecurringInvoiceSuggestion[] {
+  const groups = new Map<string, Invoice[]>();
+  for (const inv of invoices) {
+    const key = payeeKey(inv.lines[0]?.desc ?? "");
+    if (!key) continue;
+    const gkey = `${inv.customerId}|${key}|${Math.round(inv.total)}`;
+    const g = groups.get(gkey) ?? [];
+    g.push(inv);
+    groups.set(gkey, g);
+  }
+  const out: RecurringInvoiceSuggestion[] = [];
+  for (const g of groups.values()) {
+    if (g.length < 3) continue;
+    const sorted = [...g].sort((a, b) => a.date.localeCompare(b.date));
+    const gaps: number[] = [];
+    for (let i = 1; i < sorted.length; i++) gaps.push(daysBetween(sorted[i - 1].date, sorted[i].date));
+    gaps.sort((a, b) => a - b);
+    const medianGap = gaps[Math.floor(gaps.length / 2)];
+    const frequency: RecurringInvoiceSuggestion["frequency"] =
+      medianGap >= 6 && medianGap <= 8 ? "weekly" : medianGap >= 12 && medianGap <= 16 ? "biweekly" : medianGap >= 25 && medianGap <= 35 ? "monthly" : "irregular";
+    if (frequency === "irregular") continue;
+    const last = sorted[sorted.length - 1];
+    const next = new Date(last.date + "T00:00:00");
+    next.setDate(next.getDate() + medianGap);
+    out.push({
+      id: `recinv-${last.customerId}-${payeeKey(last.lines[0]?.desc ?? "").replace(/[^a-z0-9]/g, "-")}-${Math.round(last.total)}`,
+      customerId: last.customerId,
+      customerName: customerName(last.customerId),
+      description: last.lines[0]?.desc ?? "",
+      amount: round2(last.total),
+      frequency,
+      occurrences: sorted.length,
+      lastDate: last.date,
+      nextDate: next.toISOString().slice(0, 10),
+      medianGapDays: medianGap,
+      templateInvoiceId: last.id,
     });
   }
   return out.sort((a, b) => a.nextDate.localeCompare(b.nextDate));

@@ -109,3 +109,91 @@ export function calcTax(lines: TaxableLine[], mode: TaxMode): { subtotal: number
   }
   return { subtotal, taxableBase, tax, total: round2(subtotal + tax) };
 }
+
+/* ---------------- filing & remittance dates ---------------- */
+
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+
+/** Parse a fiscal year-end written as "December 31", "Dec 31",
+    "12-31" or "2026-12-31" into a 0-based month and a day. Falls back
+    to December 31 — the most common year-end — when it can't be read,
+    and reports that in `fallback` so the UI can say so. */
+export function parseFiscalYearEnd(raw?: string): { month: number; day: number; label: string; fallback: boolean } {
+  const text = (raw ?? "").trim();
+  const monthName = MONTH_NAMES.findIndex((m) => new RegExp(`^${m.slice(0, 3)}`, "i").test(text));
+  if (monthName >= 0) {
+    const dayMatch = text.match(/(\d{1,2})\s*$/);
+    const day = dayMatch ? parseInt(dayMatch[1], 10) : 31;
+    const d = day >= 1 && day <= 31 ? day : 31;
+    return { month: monthName, day: d, label: `${MONTH_NAMES[monthName]} ${d}`, fallback: false };
+  }
+  const mdy = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (mdy) {
+    const month = Number(mdy[2]) - 1;
+    const day = Number(mdy[3]);
+    if (month >= 0 && month <= 11 && day >= 1 && day <= 31) {
+      return { month, day, label: `${MONTH_NAMES[month]} ${day}`, fallback: false };
+    }
+  }
+  const md = text.match(/^(\d{1,2})[./-](\d{1,2})$/);
+  if (md) {
+    const month = Number(md[1]) - 1;
+    const day = Number(md[2]);
+    if (month >= 0 && month <= 11 && day >= 1 && day <= 31) {
+      return { month, day, label: `${MONTH_NAMES[month]} ${day}`, fallback: false };
+    }
+  }
+  return { month: 11, day: 31, label: "December 31", fallback: true };
+}
+
+function isoOf(y: number, m0: number, d: number): string {
+  // Clamp the day (Feb 29 year-ends land on Feb 28 in other years).
+  const last = new Date(y, m0 + 1, 0).getDate();
+  const dd = Math.min(d, last);
+  return `${y}-${String(m0 + 1).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+}
+
+function addMonthsIso(iso: string, months: number): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  const total = (y * 12 + (m - 1) + months);
+  const ny = Math.floor(total / 12);
+  const nm = total % 12;
+  return isoOf(ny, nm, d);
+}
+
+/** HST/GST return due dates (CRA rules, estimates — the business's
+    CRA-assigned reporting period decides which schedule applies):
+    - Annual filers: 3 months after the fiscal year-end.
+    - Quarterly filers: 1 month after the end of the current quarter.
+    Both are returned as ISO dates: the next due date on each schedule
+    that has not passed yet. */
+export function hstFilingDue(
+  fiscalYearEnd: string | undefined,
+  todayIso: string
+): { annual: string; quarterly: string; yearEndLabel: string; yearEndFallback: boolean } {
+  const { month, day, label, fallback } = parseFiscalYearEnd(fiscalYearEnd);
+  const todayYear = Number(todayIso.slice(0, 4));
+  let annual = "";
+  for (let y = todayYear; y <= todayYear + 2; y++) {
+    const due = addMonthsIso(isoOf(y, month, day), 3);
+    if (due >= todayIso) {
+      annual = due;
+      break;
+    }
+  }
+  // Next quarter-end + 1 month that hasn't passed yet.
+  let quarterly = "";
+  const starts = [0, 3, 6, 9].map((m0) => isoOf(todayYear, m0 + 2, [31, 30, 30, 31][m0 / 3]));
+  const ends = [...starts, ...[0, 3, 6, 9].map((m0) => isoOf(todayYear + 1, m0 + 2, [31, 30, 30, 31][m0 / 3]))];
+  for (const end of ends) {
+    const due = addMonthsIso(end, 1);
+    if (due >= todayIso) {
+      quarterly = due;
+      break;
+    }
+  }
+  return { annual, quarterly, yearEndLabel: label, yearEndFallback: fallback };
+}

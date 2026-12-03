@@ -237,6 +237,10 @@ export interface Vendor {
   email: string;
   phone: string;
   category: string;
+  /** Default expense account for this vendor's bills — prefilled when
+      you pick the vendor on a bill, and used by auto-categorisation
+      when the vendor's name appears on an imported statement line. */
+  defaultAccount?: string;
 }
 
 export interface Product {
@@ -351,6 +355,8 @@ export interface Expense {
   category: string;
   amount: number;
   account: string;
+  /** Receipt photos attached to this expense (OCR text kept on each). */
+  attachments?: Attachment[];
 }
 
 export interface Txn {
