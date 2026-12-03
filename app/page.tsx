@@ -13,6 +13,7 @@ import type {
   Expense,
   Invoice,
   InvoiceLine,
+  LearnedRule,
   LedgerEntry,
   PayRun,
   PeriodLock,
@@ -78,6 +79,17 @@ import type { GenieContext } from "@/lib/genie";
 import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
 import { grossFor, seedCompany, seedPersonal, stubFor } from "@/lib/seed";
+import {
+  detectRecurring,
+  findDuplicates,
+  learnRulesFromHistory,
+  mergeLearnedRules,
+  parseOfx,
+  suggestCategory,
+  suggestLedgerMatches,
+  type CategorySuggestion,
+  type RecurringSuggestion,
+} from "@/lib/automation";
 
 type Tab =
   | "overview"
@@ -88,6 +100,7 @@ type Tab =
   | "planning"
   | "revenue"
   | "bank-feeds"
+  | "automation"
   | "recon"
   | "reports"
   | "setup";
@@ -917,6 +930,40 @@ export default function Home() {
   const reconRecords: ReconRecord[] = data?.details.reconRecords ?? [];
   const periodLocks: PeriodLock[] = data?.details.periodLocks ?? [];
   const savedReports: SavedReport[] = data?.details.savedReports ?? [];
+  const learnedRules: LearnedRule[] = data?.details.learnedRules ?? [];
+
+  /* ---------- bookkeeping automation (Automation tab) ----------
+     Recurring transactions are detected live from the books (same
+     payee + amount, 3+ times, roughly regular spacing) — nothing is
+     stored for them, so they can never go stale. */
+  const recurringSuggestions: RecurringSuggestion[] = useMemo(() => {
+    if (!data) return [];
+    const items: { date: string; description: string; amount: number; kind: "income" | "expense"; account: string; category: string }[] = [
+      ...data.transactions.map((t) => ({ date: t.date, description: t.description, amount: t.amount, kind: t.kind, account: t.account, category: t.category })),
+      ...data.expenses.map((e) => ({ date: e.date, description: e.description, amount: e.amount, kind: "expense" as const, account: e.account, category: e.category })),
+      ...data.bills.map((b) => ({ date: b.date, description: b.description, amount: b.total, kind: "expense" as const, account: b.expenseAccount, category: "" })),
+    ];
+    return detectRecurring(items);
+  }, [data]);
+
+  /** Unmatched statement lines, each with its best fuzzy ledger match
+      (exact amount + near date scores highest). Shown in Automation so
+      the user can confirm matches without opening Reconciliation. */
+  const unmatchedWithMatches = useMemo(() => {
+    if (!data) return [];
+    const used = new Set<string>();
+    for (const s of bankStatements)
+      for (const l of s.lines) if (l.status === "matched" && l.matchedLedgerId) used.add(l.matchedLedgerId);
+    const bankLedger = ledger.filter((l) => isBankCode(l.account.split(" ")[0]));
+    const out: { statementId: string; statementName: string; line: BankStatement["lines"][number]; matches: ReturnType<typeof suggestLedgerMatches> }[] = [];
+    for (const s of bankStatements) {
+      for (const l of s.lines) {
+        if (l.status === "matched") continue;
+        out.push({ statementId: s.id, statementName: s.name, line: l, matches: suggestLedgerMatches(l, bankLedger, used) });
+      }
+    }
+    return out;
+  }, [data, bankStatements, ledger]);
 
   /** Is a date inside a locked accounting period? (Unlocked periods
       stay listed as history and don't count.) */
@@ -1312,6 +1359,7 @@ export default function Home() {
     ["planning", "Planning"],
     ["revenue", "Revenue"],
     ["bank-feeds", "Bank feeds"],
+    ["automation", "Automation"],
     ["recon", "Reconciliation"],
     ["reports", "Reports"],
     ["setup", "Setup"],
@@ -2968,6 +3016,224 @@ export default function Home() {
           </section>
         )}
 
+        {tab === "automation" && (
+          <section data-testid="automation-review-queue">
+            <h2 className="h5 mb-1">Bookkeeping automation</h2>
+            <p className="text-muted small mb-4">
+              The app suggests — you confirm. Auto-categories, recurring entries and ledger matches are always
+              shown with their reason first, and nothing posts until you say so.
+            </p>
+
+            <div className="row g-3">
+              <div className="col-md-6">
+                <div className="card h-100">
+                  <div className="card-body">
+                    <h3 className="h6">Auto-categorisation</h3>
+                    <p className="text-muted small">
+                      Keyword rules (Rogers → Telecom, Shell → Fuel…) plus rules learned from your own books: a
+                      payee you have categorised the same way twice or more wins over a keyword rule. Every
+                      suggestion still waits for your confirm at import.
+                    </p>
+                    {learnedRules.length === 0 ? (
+                      <p className="text-muted small mb-2">
+                        No learned rules yet — import a statement or post a few transactions, then come back and
+                        tap “Learn from my books”.
+                      </p>
+                    ) : (
+                      <ul className="list-group list-group-flush mb-2">
+                        {learnedRules.slice(0, 8).map((r) => (
+                          <li key={r.id} className="list-group-item d-flex justify-content-between align-items-center px-0">
+                            <span className="small">
+                              <strong>{r.payee}</strong> → {r.account}
+                              <span className="text-muted d-block">{r.category} · used {r.hits}×</span>
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-outline-danger"
+                              onClick={() =>
+                                update((d2) => {
+                                  d2.details.learnedRules = (d2.details.learnedRules ?? []).filter((x) => x.id !== r.id);
+                                }, "Learned rule removed.")
+                              }
+                            >
+                              Remove
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-outline-primary btn-sm"
+                      onClick={() => {
+                        const items = [
+                          ...data.transactions.map((t) => ({ description: t.description, account: t.account, category: t.category })),
+                          ...data.expenses.map((e) => ({ description: e.description, account: e.account, category: e.category })),
+                          ...data.bills.map((b) => ({ description: b.description, account: b.expenseAccount, category: "" })),
+                        ];
+                        const fresh = learnRulesFromHistory(items);
+                        update((d2) => {
+                          d2.details.learnedRules = mergeLearnedRules(d2.details.learnedRules ?? [], fresh);
+                        }, fresh.length === 0 ? "Nothing to learn yet — no payee appears twice with the same account." : `Learned ${fresh.length} rule${fresh.length === 1 ? "" : "s"} from your books.`);
+                      }}
+                    >
+                      Learn from my books
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="col-md-6">
+                <div className="card h-100">
+                  <div className="card-body">
+                    <h3 className="h6">Recurring transactions</h3>
+                    <p className="text-muted small">
+                      Same payee + same amount, 3 or more times, roughly monthly, biweekly or weekly. Tap “Create
+                      next entry” to post the next one — it still needs your tap, and it never posts into a locked
+                      period.
+                    </p>
+                    {recurringSuggestions.length === 0 ? (
+                      <p className="text-muted small mb-0">None detected yet — they appear once a payee repeats 3+ times.</p>
+                    ) : (
+                      <ul className="list-group list-group-flush">
+                        {recurringSuggestions.slice(0, 6).map((r) => (
+                          <li key={r.id} className="list-group-item px-0">
+                            <div className="d-flex justify-content-between align-items-start gap-2">
+                              <span className="small">
+                                <strong>{r.description}</strong> · {fmt(r.amount)} · {r.frequency} · {r.occurrences}×
+                                <span className="text-muted d-block">
+                                  Last {r.lastDate} · next expected {r.nextDate} → {r.account}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-outline-primary text-nowrap"
+                                onClick={() => {
+                                  if (guardLocked(r.nextDate)) return;
+                                  update((d2) => {
+                                    const t: Txn = { id: uid("tx"), date: r.nextDate, account: r.account, description: r.description, amount: r.amount, kind: r.kind, category: r.category, source: `Recurring — ${r.frequency}` };
+                                    d2.transactions.push(t);
+                                    if (r.kind === "income") {
+                                      postEntries(d2, [
+                                        { date: r.nextDate, description: r.description, account: bankLabel(d2), debit: r.amount, credit: 0, ref: t.id },
+                                        { date: r.nextDate, description: r.description, account: r.account, debit: 0, credit: r.amount, ref: t.id },
+                                      ]);
+                                    } else {
+                                      postEntries(d2, [
+                                        { date: r.nextDate, description: r.description, account: r.account, debit: r.amount, credit: 0, ref: t.id },
+                                        { date: r.nextDate, description: r.description, account: bankLabel(d2), debit: 0, credit: r.amount, ref: t.id },
+                                      ]);
+                                    }
+                                  }, `Posted recurring entry for ${r.nextDate} — ${fmt(r.amount)}.`);
+                                }}
+                              >
+                                Create next entry
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="col-md-6">
+                <div className="card h-100">
+                  <div className="card-body">
+                    <h3 className="h6">Reconciliation help — unmatched lines</h3>
+                    <p className="text-muted small">
+                      Statement lines with no ledger match yet, with the closest match suggested (exact amount +
+                      near date scores highest). Confirm a match here, or match by hand in Reconciliation.
+                    </p>
+                    {unmatchedWithMatches.length === 0 ? (
+                      <p className="text-muted small mb-0">
+                        Nothing unmatched — import a statement to see lines here.
+                      </p>
+                    ) : (
+                      <ul className="list-group list-group-flush">
+                        {unmatchedWithMatches.slice(0, 8).map(({ statementId, statementName, line, matches }) => {
+                          const best = matches[0];
+                          const bestEntry = best ? ledger.find((l) => l.id === best.ledgerId) : undefined;
+                          return (
+                            <li key={line.id} className="list-group-item px-0">
+                              <div className="small">
+                                <strong>{line.description}</strong> · {line.date} · <span className={line.amount >= 0 ? "text-success" : "text-danger"}>{fmt(line.amount)}</span>
+                                <span className="text-muted d-block">{statementName}</span>
+                                {best && bestEntry ? (
+                                  <span className="d-block">
+                                    Suggested: {bestEntry.description} ({bestEntry.date}, {fmt(round2(bestEntry.debit - bestEntry.credit))}) —{" "}
+                                    <span className={`badge ${best.confidence === "high" ? "bg-success" : "bg-warning text-dark"}`}>{best.confidence}</span>{" "}
+                                    <span className="text-muted">{best.reason}</span>
+                                  </span>
+                                ) : (
+                                  <span className="text-muted d-block">No close ledger match — match by hand in Reconciliation.</span>
+                                )}
+                              </div>
+                              {best && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-outline-primary mt-1"
+                                  onClick={() =>
+                                    update((d2) => {
+                                      const st = (d2.details.bankStatements ?? []).find((s) => s.id === statementId);
+                                      const ln = st?.lines.find((x) => x.id === line.id);
+                                      if (ln) {
+                                        ln.status = "matched";
+                                        ln.matchedLedgerId = best.ledgerId;
+                                      }
+                                    }, "Statement line matched to the ledger.")
+                                  }
+                                >
+                                  Match this entry
+                                </button>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                    <button type="button" className="btn btn-outline-primary btn-sm mt-2" onClick={() => setTab("recon")}>
+                      Open Reconciliation
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="col-md-6">
+                <div className="card h-100 border-success">
+                  <div className="card-body">
+                    <h3 className="h6">Import — the review queue</h3>
+                    <p className="mb-2">
+                      Import is a 3-step review, not a silent sync: <strong>choose a file → review &amp;
+                      categorise → confirm &amp; post</strong>. Every line gets an auto-category suggestion with
+                      its reason, possible duplicates are flagged and unticked, and nothing is saved until you
+                      confirm.
+                    </p>
+                    <p className="text-muted small mb-3">
+                      Works with CSV and OFX/QFX exports (RBC, TD, Scotiabank, BMO, CIBC) or a photo of the
+                      statement (read by OCR in your browser). Direct bank feeds (Plaid / Flinks) are still{" "}
+                      <span className="badge text-bg-warning text-dark">Not connected</span> — see Bank feeds for
+                      the honest setup steps. The app never asks for a bank login.
+                    </p>
+                    <span className="d-flex gap-2 flex-wrap">
+                      <button type="button" className="btn btn-success btn-sm" onClick={() => setModal({ kind: "statement-import" })}>
+                        Import bank statement
+                      </button>
+                      <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "import-records" })}>
+                        Import records
+                      </button>
+                      <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setTab("bank-feeds")}>
+                        Bank feeds
+                      </button>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
         {tab === "bank-feeds" && (
           <section>
             <h2 className="h5 mb-1">Bank feeds</h2>
@@ -3036,8 +3302,10 @@ export default function Home() {
                     <h3 className="h6">What works today — import a statement</h3>
                     <p className="mb-2">
                       Until a direct feed is set up, the working path is the bank-statement import: a photo of the
-                      statement (read by OCR in your browser) or a .csv export from your bank. You review every
-                      line before anything is saved, and every imported line is kept for reconciliation.
+                      statement (read by OCR in your browser) or a .csv / .ofx export from your bank. You review
+                      every line before anything is saved — each line gets an auto-category suggestion with its
+                      reason, duplicates are flagged and unticked — and every imported line is kept for
+                      reconciliation. See the Automation tab for learned rules, recurring entries and match help.
                     </p>
                     <p className="text-muted small mb-3">
                       {bankStatements.length === 0
@@ -4330,6 +4598,19 @@ export default function Home() {
       <StatementImportModal
         incomeAccounts={data.accounts.filter((a) => a.type === "Income").map((a) => `${a.code} ${a.name}`)}
         expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
+        accounts={data.accounts}
+        learnedRules={learnedRules}
+        existingTxns={[
+          ...data.transactions.map((t) => ({ date: t.date, description: t.description, amount: t.kind === "income" ? t.amount : -t.amount, label: t.description })),
+          ...ledger
+            .filter((l) => isBankCode(l.account.split(" ")[0]))
+            .map((l) => ({ date: l.date, description: l.description, amount: round2(l.debit - l.credit), label: `${l.description} (ledger)` })),
+        ]}
+        onLearned={(fresh) =>
+          update((d2) => {
+            d2.details.learnedRules = mergeLearnedRules(d2.details.learnedRules ?? [], fresh);
+          })
+        }
         onClose={() => setModal(null)}
         onStatement={(stmt) => {
           // The statement itself is always kept for reconciliation —
@@ -5100,21 +5381,36 @@ interface StatementRowEdit extends ParsedStatementRow {
   selected: boolean;
   account: string;
   txnKind: "income" | "expense";
+  /** Auto-category suggestion (rule or learned) with its reason — shown
+      for the user to confirm or change, never posted silently. */
+  suggestion?: CategorySuggestion;
+  /** Label of the existing record this row looks like a duplicate of. */
+  duplicateOf?: string;
 }
 
 function StatementImportModal({
   incomeAccounts,
   expenseAccounts,
+  accounts,
+  learnedRules,
+  existingTxns,
   onImport,
   onStatement,
+  onLearned,
   onClose,
 }: {
   incomeAccounts: string[];
   expenseAccounts: string[];
+  accounts: Account[];
+  learnedRules: LearnedRule[];
+  existingTxns: { date: string; description: string; amount: number; label: string }[];
   onImport: (txns: { date: string; description: string; amount: number; kind: "income" | "expense"; account: string; source: string }[]) => void;
   /** The raw statement lines, kept for bank reconciliation — signed:
       positive = money in, negative = money out. */
   onStatement?: (stmt: { name: string; lines: { date: string; description: string; amount: number }[] }) => void;
+  /** Rules learned from the rows the user just confirmed, to merge into
+      the stored learned rules. */
+  onLearned?: (rules: LearnedRule[]) => void;
   onClose: () => void;
 }) {
   const [fileName, setFileName] = useState("");
@@ -5127,14 +5423,27 @@ function StatementImportModal({
   const [warnings, setWarnings] = useState<string[]>([]);
   const [rows, setRows] = useState<StatementRowEdit[]>([]);
 
-  const toEditRows = (parsed: ParsedStatementRow[]): StatementRowEdit[] =>
-    parsed.map((r, i) => ({
-      ...r,
-      id: `srow-${i}-${Date.now().toString(36)}`,
-      selected: true,
-      txnKind: r.kind === "credit" ? "income" : "expense",
-      account: r.kind === "credit" ? incomeAccounts[0] ?? "" : expenseAccounts[0] ?? "",
-    }));
+  /** Parsed rows → editable review rows: each gets an auto-category
+      suggestion (learned rules beat keyword rules) and a duplicate
+      check against the books — flagged rows start unticked. */
+  const toEditRows = (parsed: ParsedStatementRow[]): StatementRowEdit[] => {
+    const signed = parsed.map((r) => ({ date: r.date, description: r.description, amount: r.kind === "credit" ? r.amount : -r.amount }));
+    const dupFlags = findDuplicates(signed, existingTxns);
+    const dupByIndex = new Map(dupFlags.map((f) => [f.index, f.matchLabel]));
+    return parsed.map((r, i) => {
+      const txnKind = r.kind === "credit" ? "income" : "expense";
+      const suggestion = suggestCategory(r.description, txnKind, accounts, learnedRules);
+      return {
+        ...r,
+        id: `srow-${i}-${Date.now().toString(36)}`,
+        selected: !dupByIndex.has(i),
+        txnKind,
+        account: suggestion.account || (txnKind === "income" ? incomeAccounts[0] ?? "" : expenseAccounts[0] ?? ""),
+        suggestion,
+        duplicateOf: dupByIndex.get(i),
+      };
+    });
+  };
 
   const handleFile = async (file: File) => {
     setError("");
@@ -5142,7 +5451,8 @@ function StatementImportModal({
     setRows([]);
     setFileName(file.name);
     const isCsv = /\.csv$/i.test(file.name) || file.type.includes("csv");
-    setBusy(isCsv ? "Reading CSV…" : "Reading image — OCR runs in your browser…");
+    const isOfx = /\.ofx$/i.test(file.name) || /\.qfx$/i.test(file.name) || file.type.includes("ofx");
+    setBusy(isCsv ? "Reading CSV…" : isOfx ? "Reading OFX…" : "Reading image — OCR runs in your browser…");
     try {
       if (isCsv) {
         const text = await file.text();
@@ -5153,6 +5463,13 @@ function StatementImportModal({
         setHasHeader(parsed.hasHeader);
         setWarnings(parsed.warnings);
         setRows(toEditRows(parsed.rows));
+      } else if (isOfx) {
+        const text = await file.text();
+        const parsed = parseOfx(text);
+        setRawCsv("");
+        setColumns([]);
+        if (parsed.length === 0) setWarnings(["No transactions found in that OFX file — check it is a bank statement export, or import the CSV instead."]);
+        setRows(toEditRows(parsed));
       } else if (file.type.startsWith("image/")) {
         const dataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
@@ -5165,7 +5482,7 @@ function StatementImportModal({
         if (parsed.length === 0) setWarnings(["No transactions found in the image — try a clearer photo, or import the CSV instead."]);
         setRows(toEditRows(parsed));
       } else {
-        setError("Choose an image of the statement, or a .csv export from your bank.");
+        setError("Choose an image of the statement, or a .csv / .ofx export from your bank.");
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not read that file.");
@@ -5221,11 +5538,14 @@ function StatementImportModal({
 
   return (
     <Modal title="Import bank statement" onClose={onClose} wide>
+      <Stepper steps={["Choose file", "Review & categorise", "Confirm & post"]} current={rows.length === 0 && !busy ? 0 : 1} />
       {rows.length === 0 && !busy ? (
         <>
           <p className="text-muted">
-            Import a bank statement as a photo (read by OCR in your browser) or as a .csv export from your bank
-            (RBC, TD, Scotiabank, BMO, CIBC and generic layouts). Review every transaction below before anything is saved.
+            Import a bank statement as a photo (read by OCR in your browser) or as a .csv / .ofx export from your
+            bank (RBC, TD, Scotiabank, BMO, CIBC and generic layouts). Every line gets an auto-category suggestion
+            with its reason, possible duplicates are flagged and unticked, and you review every transaction below
+            before anything is saved.
           </p>
           <div className="d-flex flex-wrap gap-2">
             {cameraSupported() && (
@@ -5244,7 +5564,7 @@ function StatementImportModal({
           <input
             ref={fileRef}
             type="file"
-            accept="image/*,.csv,text/csv"
+            accept="image/*,.csv,text/csv,.ofx,.qfx"
             className="d-none"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -5313,6 +5633,7 @@ function StatementImportModal({
                     <th className="text-end">Amount</th>
                     <th>Type</th>
                     <th>Account</th>
+                    <th>Suggested — why</th>
                     <th></th>
                   </tr>
                 </thead>
@@ -5345,6 +5666,24 @@ function StatementImportModal({
                           ))}
                         </select>
                       </td>
+                      <td className="small text-muted">
+                        {r.suggestion ? (
+                          <span title={r.suggestion.reason}>
+                            {r.suggestion.category} ·{" "}
+                            <span className={`badge ${r.suggestion.confidence === "high" ? "bg-success" : r.suggestion.confidence === "medium" ? "bg-warning text-dark" : "bg-secondary"}`}>
+                              {r.suggestion.source === "learned" ? "learned" : r.suggestion.source === "rule" ? "rule" : "guess"}
+                            </span>
+                            <span className="d-block">{r.suggestion.reason}</span>
+                          </span>
+                        ) : (
+                          "—"
+                        )}
+                        {r.duplicateOf && (
+                          <span className="badge text-bg-warning text-dark d-block mt-1" title={r.duplicateOf}>
+                            Possible duplicate — unticked
+                          </span>
+                        )}
+                      </td>
                       <td>{r.confidence === "low" && <span className="badge text-bg-warning text-dark" title="Direction or amount is a guess — check it">!</span>}</td>
                     </tr>
                   ))}
@@ -5363,6 +5702,18 @@ function StatementImportModal({
                 className="btn btn-primary"
                 disabled={selected.length === 0 || selected.some((r) => !r.date || r.amount <= 0 || !r.account)}
                 onClick={() => {
+                  // Learn from what the user just confirmed: the account
+                  // each payee was posted to becomes (or strengthens) a
+                  // learned rule for the next import.
+                  onLearned?.(
+                    learnRulesFromHistory(
+                      selected.map((r) => ({
+                        description: r.description,
+                        account: r.account,
+                        category: r.suggestion?.category ?? "",
+                      }))
+                    )
+                  );
                   onStatement?.({
                     name: fileName,
                     lines: selected.map((r) => ({

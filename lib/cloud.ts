@@ -49,6 +49,7 @@ export function normalizeAppData(d: AppData): AppData {
     reconRecords: arr(d.details.reconRecords),
     periodLocks: arr(d.details.periodLocks),
     savedReports: arr(d.details.savedReports),
+    learnedRules: arr(d.details.learnedRules),
   };
   return {
     ...d,

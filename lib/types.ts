@@ -180,6 +180,28 @@ export interface ProfileDetails {
   periodLocks?: PeriodLock[];
   /** Named reports saved from the custom report builder. */
   savedReports?: SavedReport[];
+  /* ---- bookkeeping automation (stored here, in profiles.details
+      JSONB, so it syncs through the existing cloud save/load with no
+      migration and no new tables — see lib/cloud.ts) ---- */
+  /** Rules learned from the user's own past categorisations. */
+  learnedRules?: LearnedRule[];
+}
+
+/* ---------- Bookkeeping automation ---------- */
+
+/** One learned categorisation rule: a payee the user has posted to the
+    same account 2+ times. Learned rules beat keyword rules in
+    suggestCategory — but every suggestion is still shown for the user
+    to confirm, never posted silently. */
+export interface LearnedRule {
+  id: string;
+  /** Normalised payee key, e.g. "rogers communications". */
+  payee: string;
+  /** "code name" chart label. */
+  account: string;
+  category: string;
+  hits: number;
+  lastUsed: string; // ISO date
 }
 
 export interface Customer {
