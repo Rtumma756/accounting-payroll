@@ -541,6 +541,17 @@ export default function Home() {
   /** Record-payment dialog for one invoice (item: record payment
       against an invoice, including partial payments). */
   const [payModal, setPayModal] = useState<{ invoiceId: string } | null>(null);
+  /* Sales tab: which sub-section is showing — the page used to stack
+     invoices, customers and products in one scroll. */
+  const [salesSub, setSalesSub] = useState<"invoices" | "customers" | "products">("invoices");
+  /* Invoice list: status filter (Overdue is derived — due before today
+     and not Paid) and the row selection for the bulk action. */
+  const [invStatusFilter, setInvStatusFilter] = useState<"all" | "Unpaid" | "Paid" | "Overdue">("all");
+  const [selectedInvIds, setSelectedInvIds] = useState<string[]>([]);
+  /* Books tab: which sub-section is showing — the page used to stack
+     chart, ledger, trial balance, journals, categories and quick
+     transactions in one scroll. */
+  const [booksSub, setBooksSub] = useState<"accounts" | "ledger" | "trial" | "journals" | "categories" | "transactions">("accounts");
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
   /* Planning tab: how many months the cash-flow forecast projects. */
   const [forecastMonths, setForecastMonths] = useState(6);
@@ -1068,6 +1079,25 @@ export default function Home() {
   const acctBalance = (code: string): number => accountBalance(data?.accounts ?? [], ledger, code);
 
   const openInvoices = useMemo(() => (data?.invoices ?? []).filter((i) => i.status !== "Paid"), [data]);
+  /** Derived overdue: due before today and not Paid. The stored status
+      is never "Overdue" — nothing assigns it — so the list, the badge
+      and the filter all derive it on read. */
+  const isInvoiceOverdue = (inv: Invoice) => inv.status !== "Paid" && inv.dueDate < today;
+  /** Post the still-unpaid balance of one invoice as received. The
+      body the per-row "Mark paid" button and the bulk "Mark selected
+      paid" action share — a partial payment already recorded is not
+      posted twice. */
+  const postInvoicePayment = (d2: AppData, inv: Invoice) => {
+    const x = d2.invoices.find((i) => i.id === inv.id);
+    if (!x) return;
+    const remaining = round2(x.total - (x.amountPaid ?? 0));
+    x.amountPaid = x.total;
+    x.status = "Paid";
+    postEntries(d2, [
+      { date: today, description: `Payment received — ${x.number}`, account: bankLabel(d2), debit: remaining, credit: 0, ref: x.number },
+      { date: today, description: `Payment received — ${x.number}`, account: receivablesLabel(d2), debit: 0, credit: remaining, ref: x.number },
+    ]);
+  };
   const openBills = useMemo(() => (data?.bills ?? []).filter((b) => b.status !== "Paid"), [data]);
   const openInvTotal = round2(openInvoices.reduce((s, i) => s + i.total, 0));
   const openBillTotal = round2(openBills.reduce((s, b) => s + b.total, 0));
@@ -1376,9 +1406,15 @@ export default function Home() {
   })();
 
   const invRows = invSort.apply(
-    data.invoices,
+    data.invoices.filter((i) =>
+      invStatusFilter === "all"
+        ? true
+        : invStatusFilter === "Overdue"
+          ? isInvoiceOverdue(i)
+          : i.status === invStatusFilter
+    ),
     (i) => `${i.number} ${data.customers.find((c) => c.id === i.customerId)?.name ?? ""} ${i.status}`,
-    (i, k) => (k === "date" ? i.date : k === "total" ? i.total : k === "subtotal" ? i.subtotal : i.number)
+    (i, k) => (k === "date" ? i.date : k === "due" ? i.dueDate : k === "total" ? i.total : k === "subtotal" ? i.subtotal : i.number)
   );
   const billRows = billSort.apply(
     data.bills,
@@ -1868,26 +1904,109 @@ export default function Home() {
         {tab === "sales" && (
           <section>
             <div className="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
-              <h2 className="h5 mb-0">Invoices</h2>
-              <span className="d-flex gap-2 align-items-center">
-                <SearchBox value={invSort.query} onChange={invSort.setQuery} placeholder="Search invoices…" />
-                <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "import-records" })}>
-                  Import records
+              <h2 className="h5 mb-0">Sales</h2>
+              <div className="btn-group" role="group" aria-label="Sales sections">
+                <button type="button" className={`btn btn-sm ${salesSub === "invoices" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setSalesSub("invoices")}>
+                  Invoices ({data.invoices.length})
                 </button>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => setModal({ kind: "invoice" })}>
-                  + Add invoice
+                <button type="button" className={`btn btn-sm ${salesSub === "customers" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setSalesSub("customers")}>
+                  Customers ({data.customers.length})
                 </button>
-              </span>
+                <button type="button" className={`btn btn-sm ${salesSub === "products" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setSalesSub("products")}>
+                  Products ({data.products.length})
+                </button>
+              </div>
             </div>
-            <div className="card mb-4">
+            {salesSub === "invoices" && (
+              <>
+                <div className="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+                  <span className="d-flex gap-2 align-items-center flex-wrap">
+                    <SearchBox value={invSort.query} onChange={invSort.setQuery} placeholder="Search invoices…" />
+                    <select
+                      className="form-select form-select-sm"
+                      style={{ maxWidth: 150 }}
+                      value={invStatusFilter}
+                      onChange={(e) => setInvStatusFilter(e.target.value as typeof invStatusFilter)}
+                      aria-label="Filter invoices by status"
+                    >
+                      <option value="all">All statuses</option>
+                      <option value="Unpaid">Unpaid</option>
+                      <option value="Paid">Paid</option>
+                      <option value="Overdue">Overdue</option>
+                    </select>
+                  </span>
+                  <span className="d-flex gap-2 align-items-center">
+                    <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "import-records" })}>
+                      Import records
+                    </button>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => setModal({ kind: "invoice" })}>
+                      + Add invoice
+                    </button>
+                  </span>
+                </div>
+                {openInvoices.length > 0 && (
+                  <div className="d-flex gap-3 flex-wrap small text-muted mb-2" aria-label="Accounts receivable aging">
+                    <span>
+                      Current: <strong>{fmt(arAging.current)}</strong>
+                    </span>
+                    <span>
+                      1–30 days: <strong>{fmt(arAging.d30)}</strong>
+                    </span>
+                    <span>
+                      31–60 days: <strong>{fmt(arAging.d60)}</strong>
+                    </span>
+                    <span>
+                      61–90 days: <strong>{fmt(arAging.d90)}</strong>
+                    </span>
+                    <span>
+                      90+ days: <strong>{fmt(arAging.over90)}</strong>
+                    </span>
+                  </div>
+                )}
+                {selectedInvIds.length > 0 && (
+                  <div className="alert alert-info py-2 d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <span>
+                      {selectedInvIds.length} invoice{selectedInvIds.length === 1 ? "" : "s"} selected
+                    </span>
+                    <span className="d-flex gap-2">
+                      <button
+                        type="button"
+                        className="btn btn-success btn-sm"
+                        onClick={() => {
+                          if (guardLocked(today)) return;
+                          const targets = data.invoices.filter((i) => selectedInvIds.includes(i.id) && i.status !== "Paid");
+                          if (targets.length === 0) return;
+                          update((d2) => {
+                            targets.forEach((t) => postInvoicePayment(d2, t));
+                          }, `${targets.length} invoice${targets.length === 1 ? "" : "s"} marked paid.`);
+                          setSelectedInvIds([]);
+                        }}
+                      >
+                        Mark selected paid
+                      </button>
+                      <button type="button" className="btn btn-outline-secondary btn-sm" onClick={() => setSelectedInvIds([])}>
+                        Clear selection
+                      </button>
+                    </span>
+                  </div>
+                )}
+                <div className="card mb-4">
               <div className="table-responsive">
                 <table className="table table-hover mb-0">
                   <thead>
                     <tr>
+                      <th>
+                        <input
+                          type="checkbox"
+                          checked={invRows.length > 0 && invRows.every((i) => selectedInvIds.includes(i.id))}
+                          onChange={(e) => setSelectedInvIds(e.target.checked ? invRows.map((i) => i.id) : [])}
+                          aria-label="Select all invoices shown"
+                        />
+                      </th>
                       <SortTh label="Invoice" k="number" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} />
                       <th>Customer</th>
                       <SortTh label="Date" k="date" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} />
-                      <th>Due</th>
+                      <SortTh label="Due" k="due" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} />
                       <th className="text-end">Subtotal</th>
                       <th className="text-end">Tax</th>
                       <SortTh label="Total" k="total" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} className="text-end" />
@@ -1901,6 +2020,14 @@ export default function Home() {
                       return (
                         <tr key={inv.id}>
                           <td>
+                            <input
+                              type="checkbox"
+                              checked={selectedInvIds.includes(inv.id)}
+                              onChange={(e) => setSelectedInvIds((ids) => (e.target.checked ? [...ids, inv.id] : ids.filter((x) => x !== inv.id)))}
+                              aria-label={`Select invoice ${inv.number}`}
+                            />
+                          </td>
+                          <td>
                             {inv.number}
                             {(inv.attachments?.length ?? 0) > 0 && (
                               <span className="badge bg-secondary ms-1" title={`${inv.attachments.length} image${inv.attachments.length === 1 ? "" : "s"} attached`}>
@@ -1910,7 +2037,7 @@ export default function Home() {
                           </td>
                           <td>{cust?.name ?? "—"}</td>
                           <td>{dateLabel(inv.date)}</td>
-                          <td>{dateLabel(inv.dueDate)}</td>
+                          <td className={isInvoiceOverdue(inv) ? "text-danger fw-bold" : ""}>{dateLabel(inv.dueDate)}</td>
                           <td className="text-end">{fmt(inv.subtotal)}</td>
                           <td className="text-end">
                             {fmt(inv.hst)}
@@ -1918,8 +2045,10 @@ export default function Home() {
                           </td>
                           <td className="text-end fw-bold">{fmt(inv.total)}</td>
                           <td>
-                            <span className={`badge ${inv.status === "Paid" ? "bg-success" : "bg-warning text-dark"}`}>
-                              {inv.status}
+                            <span
+                              className={`badge ${inv.status === "Paid" ? "bg-success" : isInvoiceOverdue(inv) ? "bg-danger" : "bg-warning text-dark"}`}
+                            >
+                              {inv.status === "Paid" ? "Paid" : isInvoiceOverdue(inv) ? "Overdue" : "Unpaid"}
                             </span>
                             {inv.sentAt && <div className="small text-muted">Sent {dateLabel(inv.sentAt)}</div>}
                             {(inv.amountPaid ?? 0) > 0 && inv.status !== "Paid" && (
@@ -1944,19 +2073,7 @@ export default function Home() {
                                 onClick={() => {
                                   if (guardLocked(today)) return;
                                   update(
-                                    (d2) => {
-                                      const x = d2.invoices.find((i) => i.id === inv.id);
-                                      if (!x) return;
-                                      // Post only the still-unpaid balance — a
-                                      // partial payment may already be recorded.
-                                      const remaining = round2(x.total - (x.amountPaid ?? 0));
-                                      x.amountPaid = x.total;
-                                      x.status = "Paid";
-                                      postEntries(d2, [
-                                        { date: today, description: `Payment received — ${x.number}`, account: bankLabel(d2), debit: remaining, credit: 0, ref: x.number },
-                                        { date: today, description: `Payment received — ${x.number}`, account: receivablesLabel(d2), debit: 0, credit: remaining, ref: x.number },
-                                      ]);
-                                    },
+                                    (d2) => postInvoicePayment(d2, inv),
                                     `Invoice ${inv.number} marked paid — ${fmt(inv.total)} received.`
                                   );
                                 }}
@@ -2046,7 +2163,7 @@ export default function Home() {
                     })}
                     {invRows.length === 0 && (
                       <tr>
-                        <td colSpan={9} className="text-muted text-center py-3">
+                        <td colSpan={10} className="text-muted text-center py-3">
                           {data.invoices.length === 0
                             ? "No invoices yet — add your first one."
                             : "No invoices match that search."}
@@ -2057,9 +2174,11 @@ export default function Home() {
                 </table>
               </div>
             </div>
+              </>
+            )}
 
-            <div className="row g-3">
-              <div className="col-md-6">
+            {salesSub === "customers" && (
+              <>
                 <div className="d-flex justify-content-between align-items-center mb-2">
                   <h2 className="h5 mb-0">Customers</h2>
                   <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "customer" })}>
@@ -2095,8 +2214,11 @@ export default function Home() {
                     {data.customers.length === 0 && <li className="list-group-item text-muted">No customers yet.</li>}
                   </ul>
                 </div>
-              </div>
-              <div className="col-md-6">
+              </>
+            )}
+
+            {salesSub === "products" && (
+              <>
                 <div className="d-flex justify-content-between align-items-center mb-2">
                   <h2 className="h5 mb-0">Products &amp; services</h2>
                   <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "product" })}>
@@ -2132,8 +2254,8 @@ export default function Home() {
                     {data.products.length === 0 && <li className="list-group-item text-muted">No products yet.</li>}
                   </ul>
                 </div>
-              </div>
-            </div>
+              </>
+            )}
           </section>
         )}
 
@@ -2343,9 +2465,8 @@ export default function Home() {
         {tab === "books" && (
           <section>
             <div className="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
-              <h2 className="h5 mb-0">Chart of accounts</h2>
+              <h2 className="h5 mb-0">Books</h2>
               <span className="d-flex gap-2 align-items-center flex-wrap">
-                <SearchBox value={acctSort.query} onChange={acctSort.setQuery} placeholder="Search accounts…" />
                 <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "statement-import" })}>
                   Import bank statement
                 </button>
@@ -2360,7 +2481,33 @@ export default function Home() {
                 </button>
               </span>
             </div>
-            <div className="card mb-4">
+            <div className="btn-group mb-3 flex-wrap" role="group" aria-label="Books sections">
+              <button type="button" className={`btn btn-sm ${booksSub === "accounts" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setBooksSub("accounts")}>
+                Chart of accounts ({data.accounts.length})
+              </button>
+              <button type="button" className={`btn btn-sm ${booksSub === "ledger" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setBooksSub("ledger")}>
+                General ledger
+              </button>
+              <button type="button" className={`btn btn-sm ${booksSub === "trial" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setBooksSub("trial")}>
+                Trial balance
+              </button>
+              <button type="button" className={`btn btn-sm ${booksSub === "journals" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setBooksSub("journals")}>
+                Journals ({journalGroups.length})
+              </button>
+              <button type="button" className={`btn btn-sm ${booksSub === "categories" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setBooksSub("categories")}>
+                Categories
+              </button>
+              <button type="button" className={`btn btn-sm ${booksSub === "transactions" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setBooksSub("transactions")}>
+                Transactions ({data.transactions.length})
+              </button>
+            </div>
+            {booksSub === "accounts" && (
+              <>
+                <div className="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+                  <h2 className="h5 mb-0">Chart of accounts</h2>
+                  <SearchBox value={acctSort.query} onChange={acctSort.setQuery} placeholder="Search accounts…" />
+                </div>
+                <div className="card mb-4">
               <div className="table-responsive">
                 <table className="table table-hover mb-0">
                   <thead>
@@ -2398,11 +2545,14 @@ export default function Home() {
                 </table>
               </div>
             </div>
-
-            <div className="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
-              <h2 className="h5 mb-0">General ledger</h2>
-              <SearchBox value={ledgerSort.query} onChange={ledgerSort.setQuery} placeholder="Search ledger…" />
-            </div>
+              </>
+            )}
+            {booksSub === "ledger" && (
+              <>
+                <div className="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+                  <h2 className="h5 mb-0">General ledger</h2>
+                  <SearchBox value={ledgerSort.query} onChange={ledgerSort.setQuery} placeholder="Search ledger…" />
+                </div>
             <p className="text-muted small">
               Every invoice, bill, payment, expense and pay run posts here automatically. &ldquo;Add transaction&rdquo;
               posts a simple cash entry: income credits the account you pick and debits cash; an expense debits the
@@ -2436,8 +2586,11 @@ export default function Home() {
                 </table>
               </div>
             </div>
-
-            <h2 className="h5 mt-4 mb-3">Trial balance</h2>
+              </>
+            )}
+            {booksSub === "trial" && (
+              <>
+                <h2 className="h5 mt-4 mb-3">Trial balance</h2>
             <p className="text-muted small">
               Every account&apos;s balance, split into debit and credit. The two totals must agree — if they
               don&apos;t, something posted out of balance.
@@ -2486,8 +2639,11 @@ export default function Home() {
                 </table>
               </div>
             </div>
-
-            <h2 className="h5 mt-4 mb-3">Journal entries</h2>
+              </>
+            )}
+            {booksSub === "journals" && (
+              <>
+                <h2 className="h5 mt-4 mb-3">Journal entries</h2>
             <p className="text-muted small">
               Full double-entry journals you posted by hand. Every journal must balance — debits equal credits —
               before it saves. Reversing a journal posts the mirror image, so the original stays on the record.
@@ -2549,8 +2705,10 @@ export default function Home() {
                 </table>
               </div>
             </div>
-
-            <CategoriesCard
+              </>
+            )}
+            {booksSub === "categories" && (
+              <CategoriesCard
               revenueCategories={data.details.revenueCategories ?? []}
               expenseCategories={data.details.expenseCategories ?? []}
               onChange={(rev, exp) =>
@@ -2559,41 +2717,48 @@ export default function Home() {
                   d2.details.expenseCategories = exp;
                 }, "Categories updated.")
               }
-            />
+              />
+            )}
 
-            {data.transactions.length > 0 && (
+            {booksSub === "transactions" && (
               <>
-                <h2 className="h5 mt-4 mb-3">Quick transactions</h2>
-                <div className="card">
-                  <ul className="list-group list-group-flush">
-                    {data.transactions.map((t) => (
-                      <li key={t.id} className="list-group-item d-flex justify-content-between align-items-start gap-2">
-                        <span>
-                          <strong>{t.description}</strong> — {fmt(t.amount)} · {t.kind}
-                          <br />
-                          <small className="text-muted">
-                            {dateLabel(t.date)} · {t.category} · {t.account}
-                            {t.source ? ` · ${t.source}` : ""}
-                          </small>
-                        </span>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-outline-danger"
-                          aria-label={`Delete transaction ${t.description}`}
-                          onClick={() => {
-                            if (guardLocked(t.date) || guardLocked(today)) return;
-                            update((d2) => {
-                              reverseRef(d2, t.id, today, `delete transaction ${t.description}`);
-                              d2.transactions = d2.transactions.filter((x) => x.id !== t.id);
-                            });
-                          }}
-                        >
-                          Delete
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
+                {data.transactions.length === 0 ? (
+                  <p className="text-muted">No quick transactions yet — use “+ Add transaction” above to post one.</p>
+                ) : (
+                  <>
+                    <h2 className="h5 mt-4 mb-3">Quick transactions</h2>
+                    <div className="card">
+                      <ul className="list-group list-group-flush">
+                        {data.transactions.map((t) => (
+                          <li key={t.id} className="list-group-item d-flex justify-content-between align-items-start gap-2">
+                            <span>
+                              <strong>{t.description}</strong> — {fmt(t.amount)} · {t.kind}
+                              <br />
+                              <small className="text-muted">
+                                {dateLabel(t.date)} · {t.category} · {t.account}
+                                {t.source ? ` · ${t.source}` : ""}
+                              </small>
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-outline-danger"
+                              aria-label={`Delete transaction ${t.description}`}
+                              onClick={() => {
+                                if (guardLocked(t.date) || guardLocked(today)) return;
+                                update((d2) => {
+                                  reverseRef(d2, t.id, today, `delete transaction ${t.description}`);
+                                  d2.transactions = d2.transactions.filter((x) => x.id !== t.id);
+                                });
+                              }}
+                            >
+                              Delete
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </>
+                )}
               </>
             )}
           </section>
