@@ -17,6 +17,7 @@ import {
   uid,
   Vendor,
 } from "./types";
+import { assignChartCodes, buildChartPicks, qbTypeFor } from "./onboarding";
 
 /* ---------- Canadian payroll estimates (2026, CRA T4032-ON) ----------
    Source: CRA Payroll Deductions Tables T4032-ON, effective Jan 1, 2026
@@ -444,8 +445,41 @@ export function seedCompany(): AppData {
 
 /* ---------- Empty start: what a brand-new account begins with ---------- */
 
+/** The standard Canadian chart of accounts a brand-new profile starts
+    with — the ticked-by-default entries from STANDARD_ACCOUNTS (the
+    same list the setup wizard offers), numbered the same way the
+    wizard numbers them. Non-corporation variant (Owner's Equity, not
+    Share Capital) since a fresh profile hasn't picked a business type
+    yet. The chart is structure, not figures: seeding it never changes
+    any balance, and the wizard still lets the user tick/untick/rename
+    every account afterwards. */
+export function defaultAccounts(): Account[] {
+  const picks = buildChartPicks({
+    businessType: "",
+    existing: [],
+    bankAccounts: [],
+    incomeSources: [],
+    revenueCategories: [],
+    expenseCategories: [],
+    assets: [],
+    liabilities: [],
+  });
+  const codes = assignChartCodes(picks, []);
+  return picks
+    .filter((p) => p.ticked)
+    .map((p) => ({
+      id: uid("a"),
+      code: codes.get(p.key) ?? "1000",
+      name: p.name,
+      type: qbTypeFor(p.qbType).appType,
+    }));
+}
+
 /** A brand-new profile starts with empty books — no demo company, no
-    sample invoices, no ledger entries. The setup wizard fills the
+    sample invoices, no ledger entries — but WITH the standard chart of
+    accounts above, so the Chart of Accounts, general ledger, trial
+    balance and categories are usable from the first screen instead of
+    empty until the user hand-builds a chart. The setup wizard fills the
     details in afterwards. `seedCompany()` / `seedPersonal()` above are
     only used by the explicit "Load demo data" button in Settings. */
 export function emptyData(profile: ProfileKey): AppData {
@@ -475,7 +509,7 @@ export function emptyData(profile: ProfileKey): AppData {
     customers: [],
     vendors: [],
     products: [],
-    accounts: [],
+    accounts: defaultAccounts(),
     employees: [],
     invoices: [],
     bills: [],

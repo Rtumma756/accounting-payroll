@@ -39,6 +39,8 @@ export interface OnboardingDraft {
   businessNumber: string;
   hstNumber: string;
   fiscalYearEnd: string;
+  /** Business province — drives the sales-tax rate on invoices. */
+  province: string;
   // Step 2 — accounts
   bankAccounts: BankAccountItem[];
   // Step 3 — income sources
@@ -134,6 +136,10 @@ export interface ProfileDetails {
   // ---- onboarding (all optional — older profiles simply lack them) ----
   /** sole proprietorship / partnership / corporation / other (free text) */
   businessType?: string;
+  /** Province / territory the business is based in — drives the
+      sales-tax rate on invoices (HST 13% in Ontario, GST 5% in
+      Alberta, GST+QST in Quebec, …). */
+  province?: string;
   /** First day the business existed — the books start here. */
   businessStartDate?: string;
   /** First day income is tracked from — may differ from the business start. */
@@ -254,6 +260,9 @@ export interface InvoiceLine {
   desc: string;
   qty: number;
   rate: number;
+  /** Per-line sales tax: "taxable" (default) counts toward the tax
+      base; "zero" (zero-rated) and "exempt" don't. */
+  tax?: "taxable" | "zero" | "exempt";
 }
 
 /** A photo attached to a bill or invoice (receipt, supplier invoice, etc.).
@@ -280,12 +289,29 @@ export interface Invoice {
   dueDate: string;
   lines: InvoiceLine[];
   subtotal: number;
+  /** Sales-tax amount on this invoice — named "hst" for history, but it
+      holds whatever tax the invoice's tax mode charges (GST, PST, QST,
+      HST, or 0 for zero-rated/exempt). */
   hst: number;
   total: number;
   status: "Unpaid" | "Paid" | "Overdue";
   attachments: Attachment[];
   /** Where this record came from, e.g. "Imported from bills-nov.xlsx". */
   source?: string;
+  /** Sales-tax mode id (lib/tax.ts TAX_MODES) — default from the
+      business province, overridable per invoice. */
+  taxMode?: string;
+  /** Human tax label shown on the invoice, e.g. "HST 13%" or
+      "GST 5% + QST 9.975%". */
+  taxLabel?: string;
+  /** Combined tax rate actually applied (used by the "tax on file"
+      checks instead of assuming 13%). */
+  taxRate?: number;
+  /** Date the invoice was sent to the customer (mark-sent). */
+  sentAt?: string;
+  /** Amount paid so far (partial payments); status becomes Paid when
+      amountPaid >= total. */
+  amountPaid?: number;
 }
 
 export interface Bill {

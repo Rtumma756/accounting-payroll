@@ -30,6 +30,7 @@ import type {
   Vendor,
 } from "@/lib/types";
 import { fmt, HST_RATE, round2, uid } from "@/lib/types";
+import { calcTax, defaultTaxModeId, taxModeById, TAX_MODES } from "@/lib/tax";
 import { dataUrlBytes, formatBytes, makeAttachment, processImageFile } from "@/lib/attachments";
 import {
   parseBankCsv,
@@ -79,7 +80,7 @@ import Genie from "../components/Genie";
 import type { GenieContext } from "@/lib/genie";
 import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
-import { grossFor, payRunTotals, remittanceDueDate, seedCompany, seedPersonal, stubFor, stubForAdjusted } from "@/lib/seed";
+import { grossFor, payRunTotals, remittanceDueDate, defaultAccounts, seedCompany, seedPersonal, stubFor, stubForAdjusted } from "@/lib/seed";
 import {
   detectRecurring,
   findDuplicates,
@@ -105,6 +106,22 @@ type Tab =
   | "recon"
   | "reports"
   | "setup";
+
+/** Every tab id, in nav order — the ?tab= deep link is validated against this. */
+const TABS: readonly Tab[] = [
+  "overview",
+  "sales",
+  "expenses",
+  "books",
+  "payroll",
+  "planning",
+  "revenue",
+  "bank-feeds",
+  "automation",
+  "recon",
+  "reports",
+  "setup",
+];
 
 type ModalState =
   | { kind: "customer"; id?: string }
@@ -137,7 +154,7 @@ const GUEST_KEY = (p: ProfileKey) => `ap-guest-${p}-v1`;
 function loadGuestProfile(p: ProfileKey): AppData {
   try {
     const raw = sessionStorage.getItem(GUEST_KEY(p));
-    if (raw) return JSON.parse(raw) as AppData;
+    if (raw) return ensureDefaultChart(JSON.parse(raw) as AppData);
   } catch {
     /* fall through to empty start */
   }
@@ -153,7 +170,7 @@ function loadGuestProfile(p: ProfileKey): AppData {
 function loadProfile(p: ProfileKey): AppData {
   try {
     const raw = localStorage.getItem(KEY(p));
-    if (raw) return JSON.parse(raw) as AppData;
+    if (raw) return ensureDefaultChart(JSON.parse(raw) as AppData);
   } catch {
     /* fall through to empty start */
   }
@@ -164,6 +181,18 @@ function loadProfile(p: ProfileKey): AppData {
     localStorage.setItem(KEY(p), JSON.stringify(d));
   } catch {
     /* storage unavailable */
+  }
+  return d;
+}
+
+/** Books saved before the default chart existed (empty accounts, no
+    postings yet) get the standard chart on load. The chart is
+    structure, not figures, so seeding it never changes any balance —
+    and a user who already has ledger entries keeps exactly the chart
+    they have. */
+function ensureDefaultChart(d: AppData): AppData {
+  if (d.accounts.length === 0 && isFreshBooks(d)) {
+    d.accounts = defaultAccounts();
   }
   return d;
 }
@@ -508,6 +537,9 @@ export default function Home() {
   const [tab, setTab] = useState<Tab>("overview");
   const [modal, setModal] = useState<ModalState | null>(null);
   const [doc, setDoc] = useState<DocState | null>(null);
+  /** Record-payment dialog for one invoice (item: record payment
+      against an invoice, including partial payments). */
+  const [payModal, setPayModal] = useState<{ invoiceId: string } | null>(null);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
   /* Planning tab: how many months the cash-flow forecast projects. */
   const [forecastMonths, setForecastMonths] = useState(6);
@@ -770,6 +802,11 @@ export default function Home() {
     // Never auto-open the wizard over the migration dialog — the user
     // is choosing what happens to the browser books first.
     if (migration) return;
+    // Guests land on the dashboard first (empty state + "Explore with
+    // sample data" + the setup reminder banner) instead of being thrown
+    // into the wizard before seeing a single screen. Signed-in fresh
+    // accounts still get the wizard up front.
+    if (!user) return;
     if (!det.onboardingDone && isFreshBooks(data) && !det.onboardingStarted) {
       openWizardFor(data);
     }
@@ -905,6 +942,66 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile, authState]);
 
+  /* ---------- shareable URLs: ?tab= + ?invoice= ----------
+     Tab switches and invoice views are real URLs, so a section or a
+     single invoice is bookmarkable and the back button works (item 8,
+     first slice). A fresh load still lands on the first page first —
+     the deep link is applied only after explicit entry, once the books
+     are loaded, so the Dec 2 fresh-open rule is preserved. An unknown
+     ?tab= is ignored; an unknown invoice id opens nothing. */
+  const deepLinkDone = useRef(false);
+  const applyUrlParams = useCallback((d: AppData | null) => {
+    const p = new URLSearchParams(window.location.search);
+    const t = p.get("tab");
+    if (t && (TABS as readonly string[]).includes(t)) setTab(t as Tab);
+    const invId = p.get("invoice");
+    if (invId && d) {
+      if (d.invoices.some((i) => i.id === invId)) {
+        setTab("sales");
+        setDoc({ kind: "invoice", id: invId });
+      } else if (d.bills.some((b) => b.id === invId)) {
+        setTab("expenses");
+        setDoc({ kind: "bill", id: invId });
+      }
+    }
+  }, []);
+  useEffect(() => {
+    if (authState !== "ready" || !data || deepLinkDone.current) return;
+    deepLinkDone.current = true;
+    applyUrlParams(data);
+  }, [authState, data, applyUrlParams]);
+  useEffect(() => {
+    const onPop = () => {
+      if (authState !== "ready") return;
+      applyUrlParams(dataRef.current);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [authState, applyUrlParams]);
+  /** Switch tab and push its URL. Leaving a tab drops the invoice param. */
+  const goTab = (t: Tab) => {
+    setTab(t);
+    setDoc(null);
+    const p = new URLSearchParams(window.location.search);
+    p.set("tab", t);
+    p.delete("invoice");
+    window.history.pushState(null, "", `${window.location.pathname}?${p.toString()}`);
+  };
+  /** Open/close a document view and sync its URL (invoices get
+      ?tab=sales&invoice=<id>, the link InvoiceDoc's "Copy link" makes). */
+  const openDoc = (d: DocState | null) => {
+    setDoc(d);
+    const p = new URLSearchParams(window.location.search);
+    if (d && d.kind === "invoice") {
+      p.set("tab", "sales");
+      p.set("invoice", d.id);
+    } else {
+      p.delete("invoice");
+      if (!p.get("tab")) p.set("tab", tab);
+    }
+    window.history.pushState(null, "", `${window.location.pathname}?${p.toString()}`);
+  };
+
   const save = (next: AppData) => {
     setData(next);
     dataRef.current = next;
@@ -941,6 +1038,18 @@ export default function Home() {
     fn(next);
     save(next);
     if (toastMsg) showToast(toastMsg, toastKind);
+  };
+
+  /** Load the fictional sample company (Demo Consulting Ltd.) — the
+      same loader the Setup page's DemoDataCard uses. Replaces the
+      current books for this profile; the dashboard's empty state and
+      the wizard's first screen both offer it so a new user sees value
+      before doing any work. */
+  const loadDemoData = () => {
+    setShowWizard(false);
+    const fresh = profile === "company" ? seedCompany() : seedPersonal();
+    save(fresh);
+    showToast("Demo data loaded — it replaced the current books for this profile.");
   };
 
   /* ---------- chart-account resolution (by NAME, not hardcoded codes) ----------
@@ -1058,6 +1167,9 @@ export default function Home() {
   const hstCollected = balanceByName("HST Payable");
   const hstItc = balanceByName("HST Receivable (ITC)");
   const hstOwing = round2(hstCollected - hstItc);
+  /** The province's default sales-tax mode — labels the dashboard and
+      reports tax rows ("HST 13%" in Ontario, "GST 5%" in Alberta…). */
+  const provinceTaxMode = taxModeById(defaultTaxModeId(data?.details.province));
   const cppPayable = balanceByName("CPP Payable");
   const eiPayable = balanceByName("EI Payable");
   const incomeTaxPayable = balanceByName("Income Tax Payable");
@@ -1442,7 +1554,7 @@ export default function Home() {
               key={key}
               type="button"
               className={`nav-link text-start ${tab === key ? "active" : ""}`}
-              onClick={() => setTab(key)}
+              onClick={() => goTab(key)}
               aria-current={tab === key ? "page" : undefined}
             >
               {label}
@@ -1526,7 +1638,7 @@ export default function Home() {
                   </button>
                 </>
               )}
-              <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setTab("setup")}>
+              <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => goTab("setup")}>
                 Company &amp; Personal details
               </button>
             </div>
@@ -1534,7 +1646,7 @@ export default function Home() {
           <div className="container-fluid d-lg-none mt-2">
             <nav className="mobile-nav d-flex gap-1" aria-label="Sections">
               {NAV.map(([key, label]) => (
-                <button key={key} type="button" className={`nav-link ${tab === key ? "active" : ""}`} onClick={() => setTab(key)}>
+                <button key={key} type="button" className={`nav-link ${tab === key ? "active" : ""}`} onClick={() => goTab(key)}>
                   {label}
                 </button>
               ))}
@@ -1655,7 +1767,20 @@ export default function Home() {
                   <div className="card-body">
                     <h2 className="h6">Cash flow — money in vs money out</h2>
                     {cashFlow.length === 0 ? (
-                      <p className="text-muted">No cash movements yet.</p>
+                      <div>
+                        <p className="text-muted">No cash movements yet.</p>
+                        {isFreshBooks(data) && (
+                          <div>
+                            <button type="button" className="btn btn-primary btn-sm" onClick={loadDemoData}>
+                              Explore with sample data
+                            </button>
+                            <p className="text-muted small mb-0 mt-2">
+                              Loads a fictional sample company so you can see the app with books in it. You can clear
+                              it any time from Setup.
+                            </p>
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <>
                         <CashFlowChart data={cashFlow} />
@@ -1676,11 +1801,11 @@ export default function Home() {
                   <div className="card-body">
                     <h2 className="h6">Tax &amp; remittance</h2>
                     <dl className="row mb-0">
-                      <dt className="col-7">HST collected</dt>
+                      <dt className="col-7">Sales tax collected ({provinceTaxMode.label})</dt>
                       <dd className="col-5 text-end">{fmt(hstCollected)}</dd>
-                      <dt className="col-7">HST paid (input tax credits)</dt>
+                      <dt className="col-7">Sales tax paid (input tax credits)</dt>
                       <dd className="col-5 text-end">{fmt(hstItc)}</dd>
-                      <dt className="col-7 fw-bold">HST net owing</dt>
+                      <dt className="col-7 fw-bold">Sales tax net owing</dt>
                       <dd className="col-5 text-end fw-bold">{fmt(hstOwing)}</dd>
                       <dt className="col-7">Payroll deductions payable</dt>
                       <dd className="col-5 text-end">{fmt(deductionsPayable)}</dd>
@@ -1733,7 +1858,7 @@ export default function Home() {
                       <SortTh label="Date" k="date" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} />
                       <th>Due</th>
                       <th className="text-end">Subtotal</th>
-                      <th className="text-end">HST 13%</th>
+                      <th className="text-end">Tax</th>
                       <SortTh label="Total" k="total" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} className="text-end" />
                       <th>Status</th>
                       <th></th>
@@ -1756,15 +1881,24 @@ export default function Home() {
                           <td>{dateLabel(inv.date)}</td>
                           <td>{dateLabel(inv.dueDate)}</td>
                           <td className="text-end">{fmt(inv.subtotal)}</td>
-                          <td className="text-end">{fmt(inv.hst)}</td>
+                          <td className="text-end">
+                            {fmt(inv.hst)}
+                            <div className="small text-muted">{inv.taxLabel ?? "HST 13%"}</div>
+                          </td>
                           <td className="text-end fw-bold">{fmt(inv.total)}</td>
                           <td>
                             <span className={`badge ${inv.status === "Paid" ? "bg-success" : "bg-warning text-dark"}`}>
                               {inv.status}
                             </span>
+                            {inv.sentAt && <div className="small text-muted">Sent {dateLabel(inv.sentAt)}</div>}
+                            {(inv.amountPaid ?? 0) > 0 && inv.status !== "Paid" && (
+                              <div className="small text-muted">
+                                Paid {fmt(inv.amountPaid ?? 0)} of {fmt(inv.total)}
+                              </div>
+                            )}
                           </td>
                           <td className="text-nowrap">
-                            <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setDoc({ kind: "invoice", id: inv.id })}>
+                            <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => openDoc({ kind: "invoice", id: inv.id })}>
                               View
                             </button>
                             {inv.status !== "Paid" && (
@@ -1782,10 +1916,14 @@ export default function Home() {
                                     (d2) => {
                                       const x = d2.invoices.find((i) => i.id === inv.id);
                                       if (!x) return;
+                                      // Post only the still-unpaid balance — a
+                                      // partial payment may already be recorded.
+                                      const remaining = round2(x.total - (x.amountPaid ?? 0));
+                                      x.amountPaid = x.total;
                                       x.status = "Paid";
                                       postEntries(d2, [
-                                        { date: today, description: `Payment received — ${x.number}`, account: bankLabel(d2), debit: x.total, credit: 0, ref: x.number },
-                                        { date: today, description: `Payment received — ${x.number}`, account: receivablesLabel(d2), debit: 0, credit: x.total, ref: x.number },
+                                        { date: today, description: `Payment received — ${x.number}`, account: bankLabel(d2), debit: remaining, credit: 0, ref: x.number },
+                                        { date: today, description: `Payment received — ${x.number}`, account: receivablesLabel(d2), debit: 0, credit: remaining, ref: x.number },
                                       ]);
                                     },
                                     `Invoice ${inv.number} marked paid — ${fmt(inv.total)} received.`
@@ -1795,6 +1933,64 @@ export default function Home() {
                                 Mark paid
                               </button>
                             )}
+                            {inv.status !== "Paid" && (
+                              <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setPayModal({ invoiceId: inv.id })}>
+                                Record payment
+                              </button>
+                            )}
+                            {!inv.sentAt && inv.status !== "Paid" && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-outline-secondary me-1"
+                                onClick={() =>
+                                  update(
+                                    (d2) => {
+                                      const x = d2.invoices.find((i) => i.id === inv.id);
+                                      if (x) x.sentAt = today;
+                                    },
+                                    `Invoice ${inv.number} marked sent.`
+                                  )
+                                }
+                              >
+                                Mark sent
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-outline-secondary me-1"
+                              onClick={() => {
+                                if (guardLocked(today)) return;
+                                const nums = data.invoices.map((i) => parseInt(i.number.replace(/\D/g, ""), 10) || 0);
+                                const number = `INV-${Math.max(1000, ...nums) + 1}`;
+                                const due = new Date(today + "T00:00:00");
+                                due.setDate(due.getDate() + 30);
+                                const dueDate = due.toISOString().slice(0, 10);
+                                update(
+                                  (d2) => {
+                                    const next: Invoice = {
+                                      ...inv,
+                                      id: uid("inv"),
+                                      number,
+                                      date: today,
+                                      dueDate,
+                                      status: "Unpaid",
+                                      sentAt: undefined,
+                                      amountPaid: undefined,
+                                    };
+                                    d2.invoices.push(next);
+                                    const custName = d2.customers.find((c) => c.id === next.customerId)?.name ?? "";
+                                    postEntries(d2, [
+                                      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: receivablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
+                                      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal, ref: next.number },
+                                      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: hstPayableLabel(d2), debit: 0, credit: next.hst, ref: next.number },
+                                    ]);
+                                  },
+                                  `Invoice duplicated as ${number} — posted to the ledger.`
+                                );
+                              }}
+                            >
+                              Duplicate
+                            </button>
                             <button
                               type="button"
                               className="btn btn-sm btn-outline-danger"
@@ -1882,7 +2078,7 @@ export default function Home() {
                           <strong>{p.name}</strong> — {fmt(p.price)}
                           <br />
                           <small className="text-muted">
-                            {p.description} · {p.taxable ? "HST applies" : "No HST"}
+                            {p.description} · {p.taxable ? "Sales tax applies" : "No sales tax"}
                           </small>
                         </span>
                         <span className="text-nowrap">
@@ -1960,7 +2156,7 @@ export default function Home() {
                             <span className={`badge ${b.status === "Paid" ? "bg-success" : "bg-warning text-dark"}`}>{b.status}</span>
                           </td>
                           <td className="text-nowrap">
-                            <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setDoc({ kind: "bill", id: b.id })}>
+                            <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => openDoc({ kind: "bill", id: b.id })}>
                               View
                             </button>
                             {b.status !== "Paid" && (
@@ -2633,7 +2829,7 @@ export default function Home() {
                                 <td className="text-end">{fmt(s.provTax)}</td>
                                 <td className="text-end fw-bold">{fmt(s.net)}</td>
                                 <td>
-                                  <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setDoc({ kind: "stub", runId: run.id, employeeId: s.employeeId })}>
+                                  <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => openDoc({ kind: "stub", runId: run.id, employeeId: s.employeeId })}>
                                     Pay stub
                                   </button>
                                 </td>
@@ -3359,7 +3555,7 @@ export default function Home() {
                         })}
                       </ul>
                     )}
-                    <button type="button" className="btn btn-outline-primary btn-sm mt-2" onClick={() => setTab("recon")}>
+                    <button type="button" className="btn btn-outline-primary btn-sm mt-2" onClick={() => goTab("recon")}>
                       Open Reconciliation
                     </button>
                   </div>
@@ -3389,7 +3585,7 @@ export default function Home() {
                       <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setModal({ kind: "import-records" })}>
                         Import records
                       </button>
-                      <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setTab("bank-feeds")}>
+                      <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => goTab("bank-feeds")}>
                         Bank feeds
                       </button>
                     </span>
@@ -3482,7 +3678,7 @@ export default function Home() {
                       <button type="button" className="btn btn-success btn-sm" onClick={() => setModal({ kind: "statement-import" })}>
                         Import bank statement
                       </button>
-                      <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => setTab("recon")}>
+                      <button type="button" className="btn btn-outline-primary btn-sm" onClick={() => goTab("recon")}>
                         Go to Reconciliation
                       </button>
                     </span>
@@ -3913,13 +4109,13 @@ export default function Home() {
                     </p>
                     <div className="row g-3">
                       <div className="col-md-6">
-                        <h4 className="h6 small fw-bold">HST / GST return — {recPeriod}</h4>
+                        <h4 className="h6 small fw-bold">Sales tax return — {recPeriod}</h4>
                         <dl className="row mb-0 small">
-                          <dt className="col-7">HST collected on sales</dt>
+                          <dt className="col-7">Sales tax collected on sales ({provinceTaxMode.label})</dt>
                           <dd className="col-5 text-end">{fmt(hstCollected)}</dd>
-                          <dt className="col-7">HST paid (input tax credits)</dt>
+                          <dt className="col-7">Sales tax paid (input tax credits)</dt>
                           <dd className="col-5 text-end">{fmt(hstItc)}</dd>
-                          <dt className="col-7 fw-bold">Net HST owing</dt>
+                          <dt className="col-7 fw-bold">Net sales tax owing</dt>
                           <dd className="col-5 text-end fw-bold">{fmt(hstOwing)}</dd>
                         </dl>
                         <p className="text-muted small mt-1 mb-0">
@@ -4282,15 +4478,15 @@ export default function Home() {
                   <div className="card-body">
                     <h2 className="h5">GST / HST summary</h2>
                     <dl className="row mb-0">
-                      <dt className="col-7">HST collected on sales (13%)</dt>
+                      <dt className="col-7">Sales tax collected on sales ({provinceTaxMode.label})</dt>
                       <dd className="col-5 text-end">{fmt(hstCollected)}</dd>
-                      <dt className="col-7">HST paid on purchases (ITCs)</dt>
+                      <dt className="col-7">Sales tax paid on purchases (ITCs)</dt>
                       <dd className="col-5 text-end">{fmt(hstItc)}</dd>
-                      <dt className="col-7 fw-bold">Net HST owing</dt>
+                      <dt className="col-7 fw-bold">Net sales tax owing</dt>
                       <dd className="col-5 text-end fw-bold">{fmt(hstOwing)}</dd>
                     </dl>
                     <p className="text-muted small mt-2 mb-0">
-                      Ontario HST at 13%. File and remit per your CRA schedule.
+                      {data.details.province ? `${data.details.province} ` : ""}{provinceTaxMode.label}. File and remit per your CRA schedule.
                     </p>
                   </div>
                 </div>
@@ -4399,9 +4595,7 @@ export default function Home() {
                 (data.details.fullName === "Alex Morgan" && data.details.email === "alex.morgan@example.com")
               }
               onLoad={() => {
-                const fresh = profile === "company" ? seedCompany() : seedPersonal();
-                save(fresh);
-                showToast("Demo data loaded — it replaced the current books for this profile.");
+                loadDemoData();
               }}
             />
             <ClearDataCard
@@ -4455,6 +4649,7 @@ export default function Home() {
       <Modal title={modal.id ? "Edit product / service" : "Add product / service"} onClose={() => setModal(null)}>
         <ProductForm
           initial={modal.id ? data.products.find((p) => p.id === modal.id) : undefined}
+          province={data.details.province}
           onClose={() => setModal(null)}
           onSave={(p) => {
             update((d2) => {
@@ -4508,6 +4703,7 @@ export default function Home() {
           initial={modal.id ? data.invoices.find((i) => i.id === modal.id) : undefined}
           customers={data.customers}
           products={data.products}
+          province={data.details.province}
           onClose={() => setModal(null)}
           onAddCustomer={(c) =>
             update((d2) => {
@@ -4552,12 +4748,46 @@ export default function Home() {
       </Modal>
     )}
 
+    {payModal &&
+      (() => {
+        const inv = data.invoices.find((i) => i.id === payModal.invoiceId);
+        if (!inv) return null;
+        return (
+          <Modal title={`Record payment — ${inv.number}`} onClose={() => setPayModal(null)}>
+            <RecordPaymentForm
+              invoice={inv}
+              today={today}
+              onClose={() => setPayModal(null)}
+              onSave={(amount, payDate) => {
+                if (guardLocked(payDate)) return;
+                update(
+                  (d2) => {
+                    const x = d2.invoices.find((i) => i.id === inv.id);
+                    if (!x) return;
+                    const paid = round2((x.amountPaid ?? 0) + amount);
+                    x.amountPaid = paid;
+                    if (paid >= x.total - 0.005) x.status = "Paid";
+                    postEntries(d2, [
+                      { date: payDate, description: `Payment received — ${x.number}`, account: bankLabel(d2), debit: amount, credit: 0, ref: x.number },
+                      { date: payDate, description: `Payment received — ${x.number}`, account: receivablesLabel(d2), debit: 0, credit: amount, ref: x.number },
+                    ]);
+                  },
+                  `Payment of ${fmt(amount)} recorded against ${inv.number}.`
+                );
+                setPayModal(null);
+              }}
+            />
+          </Modal>
+        );
+      })()}
+
     {modal?.kind === "bill" && (
       <Modal title={modal.id ? "Edit bill" : "Add bill"} onClose={() => setModal(null)}>
         <BillForm
           initial={modal.id ? data.bills.find((b) => b.id === modal.id) : undefined}
           vendors={data.vendors}
           expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
+          province={data.details.province}
           onClose={() => setModal(null)}
           onAddVendor={(v) =>
             update((d2) => {
@@ -4861,6 +5091,7 @@ export default function Home() {
         existingBills={data.bills.map((b) => ({ party: data.vendors.find((v) => v.id === b.vendorId)?.name ?? "", number: b.number, total: b.total, label: b.number }))}
         incomeAccounts={data.accounts.filter((a) => a.type === "Income").map((a) => `${a.code} ${a.name}`)}
         expenseAccounts={data.accounts.filter((a) => a.type === "Expense").map((a) => `${a.code} ${a.name}`)}
+        province={data.details.province}
         onClose={() => setModal(null)}
         onImport={(cands, source) => {
           // Records dated in a locked period are skipped, not posted.
@@ -4884,10 +5115,13 @@ export default function Home() {
                 const nums = d2.invoices.map((i) => parseInt(i.number.replace(/\D/g, ""), 10) || 0);
                 const number = `INV-${Math.max(1000, ...nums) + 1}`;
                 const subtotal = round2(c.subtotal);
-                const hst = round2(subtotal * HST_RATE);
+                // Imported invoices charge the business province's
+                // default sales tax (was hardcoded HST 13%).
+                const mode = taxModeById(defaultTaxModeId(d2.details.province));
+                const hst = round2(subtotal * mode.totalRate);
                 const total = round2(subtotal + hst);
                 const desc = c.number ? `[#${c.number}] ${c.description}` : c.description;
-                const next: Invoice = { id: uid("inv"), number, customerId: cust?.id ?? "", date: c.date, dueDate: c.date, lines: [{ desc, qty: 1, rate: subtotal }], subtotal, hst, total, status: c.status, attachments: [], source };
+                const next: Invoice = { id: uid("inv"), number, customerId: cust?.id ?? "", date: c.date, dueDate: c.date, lines: [{ desc, qty: 1, rate: subtotal }], subtotal, hst, total, status: c.status, attachments: [], source, taxMode: mode.id, taxLabel: mode.label, taxRate: mode.totalRate };
                 d2.invoices.push(next);
                 const custName = cust?.name ?? "";
                 postEntries(d2, [
@@ -4981,7 +5215,7 @@ export default function Home() {
         const inv = data.invoices.find((i) => i.id === doc.id);
         if (!inv) return null;
         const cust = data.customers.find((c) => c.id === inv.customerId);
-        return <InvoiceDoc inv={inv} customer={cust} details={data.details} onClose={() => setDoc(null)} />;
+        return <InvoiceDoc inv={inv} customer={cust} details={data.details} onClose={() => openDoc(null)} />;
       })()}
 
     {doc?.kind === "bill" &&
@@ -4989,7 +5223,7 @@ export default function Home() {
         const b = data.bills.find((x) => x.id === doc.id);
         if (!b) return null;
         const vend = data.vendors.find((v) => v.id === b.vendorId);
-        return <BillDoc bill={b} vendor={vend} details={data.details} onClose={() => setDoc(null)} />;
+        return <BillDoc bill={b} vendor={vend} details={data.details} onClose={() => openDoc(null)} />;
       })()}
 
     {doc?.kind === "stub" &&
@@ -4997,7 +5231,7 @@ export default function Home() {
         const run = data.payRuns.find((r) => r.id === doc.runId);
         const stub = run?.stubs.find((s) => s.employeeId === doc.employeeId);
         if (!run || !stub) return null;
-        return <StubDoc run={run} stub={stub} details={data.details} onClose={() => setDoc(null)} />;
+        return <StubDoc run={run} stub={stub} details={data.details} onClose={() => openDoc(null)} />;
       })()}
 
     {showWizard && wizardDraft && (
@@ -5014,6 +5248,7 @@ export default function Home() {
         onSaveDraft={saveWizardDraft}
         onFinish={finishWizard}
         onExit={exitWizard}
+        onLoadDemo={loadDemoData}
         hintDismissed={wizardHintDismissed}
         onDismissHint={() => setWizardHintDismissed(true)}
       />
@@ -5374,6 +5609,8 @@ function OcrReviewModal({
   parsed,
   parties,
   partyLabel,
+  defaultTaxRate,
+  defaultTaxLabel,
   onConfirm,
   onClose,
 }: {
@@ -5383,6 +5620,10 @@ function OcrReviewModal({
   parsed: ParsedInvoiceDoc;
   parties: { id: string; name: string }[];
   partyLabel: "Vendor" | "Customer";
+  /** Sales-tax rate/label the app recalculates with — the business
+      province's default (was hardcoded HST 13%). */
+  defaultTaxRate?: number;
+  defaultTaxLabel?: string;
   onConfirm: (apply: OcrApply) => void;
   onClose: () => void;
 }) {
@@ -5409,7 +5650,7 @@ function OcrReviewModal({
   const isBill = kind === "bill";
   const lineSubtotal = round2(lines.reduce((s, l) => s + l.qty * l.rate, 0));
   const effSubtotal = isBill ? parseFloat(subtotalStr) || 0 : lineSubtotal;
-  const hstCalc = round2(effSubtotal * HST_RATE);
+  const hstCalc = round2(effSubtotal * (defaultTaxRate ?? HST_RATE));
   const totalCalc = round2(effSubtotal + hstCalc);
   const amountPaid = parseFloat(amountPaidStr) || 0;
   const paymentNote = amountPaid > 0 ? ` — Paid ${fmt(amountPaid)}${paymentMethod ? ` via ${paymentMethod}` : ""}` : "";
@@ -5542,7 +5783,7 @@ function OcrReviewModal({
               <div className="card-body py-2">
                 <div className="d-flex justify-content-between"><span>Subtotal</span><strong>{fmt(effSubtotal)}</strong></div>
                 <div className="d-flex justify-content-between">
-                  <span>HST (13%, calculated by the app)</span>
+                  <span>Sales tax ({defaultTaxLabel ?? "HST 13%"}, calculated by the app)</span>
                   <strong>{fmt(hstCalc)}</strong>
                 </div>
                 <div className="d-flex justify-content-between border-top pt-1"><span>Total — this is what will be saved</span><strong>{fmt(totalCalc)}</strong></div>
@@ -6191,6 +6432,7 @@ function ImportRecordsModal({
   existingBills,
   incomeAccounts,
   expenseAccounts,
+  province,
   onImport,
   onClose,
 }: {
@@ -6199,6 +6441,8 @@ function ImportRecordsModal({
   existingBills: { party: string; number: string; total: number; label: string }[];
   incomeAccounts: string[];
   expenseAccounts: string[];
+  /** Business province — the review recalculates sales tax at its default rate. */
+  province?: string;
   onImport: (cands: ReviewCand[], source: string) => void;
   onClose: () => void;
 }) {
@@ -6358,7 +6602,7 @@ function ImportRecordsModal({
                   <th>Number</th>
                   <th>Description</th>
                   <th className="text-end">Subtotal</th>
-                  <th className="text-end">HST (on file)</th>
+                  <th className="text-end">Tax (on file)</th>
                   <th className="text-end">Total — will save</th>
                   <th>Flags</th>
                 </tr>
@@ -6366,7 +6610,8 @@ function ImportRecordsModal({
               <tbody>
                 {cands.map((c, i) => {
                   const sub = c.kind === "payment" ? 0 : c.subtotal;
-                  const hstCalc = round2(sub * HST_RATE);
+                  const taxMode = taxModeById(defaultTaxModeId(province));
+                  const hstCalc = round2(sub * taxMode.totalRate);
                   const totalCalc = c.kind === "payment" ? c.total : round2(sub + hstCalc);
                   return (
                     <tr key={i} className={c.selected ? "" : "opacity-50"}>
@@ -6411,7 +6656,7 @@ function ImportRecordsModal({
                             <span key={j} className={`badge ${/duplicate/i.test(f) ? "text-bg-danger" : "text-bg-warning text-dark"}`}>{f}</span>
                           ))}
                           {c.kind !== "payment" && Math.abs(c.hst - hstCalc) > 0.02 && c.hst > 0 && (
-                            <span className="badge text-bg-warning text-dark" title="The app always calculates HST at 13% from the subtotal — the saved total uses that figure.">HST on file {fmt(c.hst)} ≠ 13% ({fmt(hstCalc)})</span>
+                            <span className="badge text-bg-warning text-dark" title={`The app always calculates sales tax at ${taxMode.label} from the subtotal — the saved total uses that figure.`}>Tax on file {fmt(c.hst)} ≠ {taxMode.label} ({fmt(hstCalc)})</span>
                           )}
                           {c.kind !== "payment" && Math.abs(c.total - totalCalc) > 0.02 && (
                             <span className="badge text-bg-warning text-dark">File total {fmt(c.total)} ≠ will save {fmt(totalCalc)}</span>
@@ -6439,7 +6684,7 @@ function ImportRecordsModal({
           </div>
           <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-3">
             <span className="small text-muted">
-              {selected.length} selected · HST is always calculated at 13% from the subtotal when saving — the “Total — will save” column is what lands in the books.
+              {selected.length} selected · Sales tax is always calculated at {taxModeById(defaultTaxModeId(province)).label} from the subtotal when saving — the “Total — will save” column is what lands in the books.
             </span>
             <span className="d-flex gap-2">
               {headers.length > 0 && <button type="button" className="btn btn-outline-secondary" onClick={() => setStep("map")}>← Back to mapping</button>}
@@ -6554,7 +6799,7 @@ function VendorForm({ initial, onSave, onClose }: { initial?: Vendor; onSave: (v
   );
 }
 
-function ProductForm({ initial, onSave, onClose }: { initial?: Product; onSave: (p: Product) => void; onClose: () => void }) {
+function ProductForm({ initial, province, onSave, onClose }: { initial?: Product; /** Business province — the tax label follows it. */ province?: string; onSave: (p: Product) => void; onClose: () => void }) {
   const [name, setName] = useState(initial?.name ?? "");
   const [description, setDescription] = useState(initial?.description ?? "");
   const [price, setPrice] = useState(initial ? String(initial.price) : "");
@@ -6587,7 +6832,7 @@ function ProductForm({ initial, onSave, onClose }: { initial?: Product; onSave: 
       <div className="form-check mb-3">
         <input type="checkbox" className="form-check-input" id="prod-taxable" checked={taxable} onChange={(e) => setTaxable(e.target.checked)} />
         <label className="form-check-label" htmlFor="prod-taxable">
-          HST applies (13%)
+          Sales tax applies ({taxModeById(defaultTaxModeId(province)).label})
         </label>
       </div>
       <FormActions onClose={onClose} saveLabel={initial ? "Save changes" : "Add product / service"} />
@@ -7636,6 +7881,7 @@ function InvoiceForm({
   initial,
   customers,
   products,
+  province,
   onSave,
   onClose,
   onAddCustomer,
@@ -7643,6 +7889,8 @@ function InvoiceForm({
   initial?: Invoice;
   customers: Customer[];
   products: Product[];
+  /** Business province — the invoice's tax mode defaults from it. */
+  province?: string;
   onSave: (v: Omit<Invoice, "id" | "number" | "status">) => void;
   onClose: () => void;
   onAddCustomer: (c: Customer) => void;
@@ -7656,6 +7904,16 @@ function InvoiceForm({
   const [ocrBusy, setOcrBusy] = useState<string | null>(null);
   const [ocrError, setOcrError] = useState("");
   const [ocrResult, setOcrResult] = useState<{ att: Attachment; parsed: ParsedInvoiceDoc } | null>(null);
+  /** Sales-tax mode for this invoice — defaults from the business
+      province, overridable here (e.g. an Alberta invoice for an
+      Ontario customer, or a zero-rated export). */
+  const [taxModeId, setTaxModeId] = useState(initial?.taxMode ?? defaultTaxModeId(province));
+  const taxMode = taxModeById(taxModeId);
+  /** Inline "add a customer" — the customer dropdown used to be a dead
+      end for new users (empty list, no escape hatch). */
+  const [showNewCustomer, setShowNewCustomer] = useState(false);
+  const [newCustomerName, setNewCustomerName] = useState("");
+  const [newCustomerEmail, setNewCustomerEmail] = useState("");
 
   const runOcrFor = async (att: Attachment) => {
     setOcrError("");
@@ -7689,16 +7947,14 @@ function InvoiceForm({
     setOcrResult(null);
   };
   const locked = initial?.status === "Paid";
-  const subtotal = round2(lines.reduce((s, l) => s + l.qty * l.rate, 0));
-  const hst = round2(subtotal * HST_RATE);
-  const total = round2(subtotal + hst);
+  const { subtotal, tax: hst, total } = calcTax(lines, taxMode);
   const setLine = (i: number, patch: Partial<InvoiceLine>) =>
     setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (locked) return;
     if (!customerId) {
-      setErr("Pick a customer — add one first if the list is empty.");
+      setErr("Pick a customer — or add a new one below.");
       return;
     }
     if (lines.length === 0 || lines.some((l) => !l.desc.trim() || l.qty <= 0 || l.rate < 0)) {
@@ -7706,7 +7962,21 @@ function InvoiceForm({
       return;
     }
     const d = date || localToday();
-    onSave({ customerId, date: d, dueDate: dueDate || d, lines, subtotal, hst, total, attachments });
+    onSave({ customerId, date: d, dueDate: dueDate || d, lines, subtotal, hst, total, taxMode: taxMode.id, taxLabel: taxMode.label, taxRate: taxMode.totalRate, attachments });
+  };
+  const addCustomerInline = () => {
+    const name = newCustomerName.trim();
+    if (!name) {
+      setErr("Type the new customer's name first.");
+      return;
+    }
+    const c: Customer = { id: uid("c"), name, email: newCustomerEmail.trim(), phone: "", address: "" };
+    onAddCustomer(c);
+    setCustomerId(c.id);
+    setNewCustomerName("");
+    setNewCustomerEmail("");
+    setShowNewCustomer(false);
+    setErr("");
   };
   return (
     <>
@@ -7726,6 +7996,41 @@ function InvoiceForm({
                 </option>
               ))}
             </select>
+            {!locked && (
+              <div className="mt-2">
+                {showNewCustomer ? (
+                  <div className="d-flex flex-column gap-2">
+                    <input
+                      className="form-control form-control-sm"
+                      placeholder="New customer name"
+                      value={newCustomerName}
+                      onChange={(e) => setNewCustomerName(e.target.value)}
+                      aria-label="New customer name"
+                    />
+                    <input
+                      type="email"
+                      className="form-control form-control-sm"
+                      placeholder="Email (optional)"
+                      value={newCustomerEmail}
+                      onChange={(e) => setNewCustomerEmail(e.target.value)}
+                      aria-label="New customer email"
+                    />
+                    <span className="d-flex gap-2">
+                      <button type="button" className="btn btn-sm btn-primary" onClick={addCustomerInline}>
+                        Add customer
+                      </button>
+                      <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setShowNewCustomer(false)}>
+                        Cancel
+                      </button>
+                    </span>
+                  </div>
+                ) : (
+                  <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setShowNewCustomer(true)}>
+                    + New customer
+                  </button>
+                )}
+              </div>
+            )}
           </F>
         </div>
         <div className="col-md-4">
@@ -7748,7 +8053,7 @@ function InvoiceForm({
               value=""
               onChange={(e) => {
                 const p = products.find((x) => x.id === e.target.value);
-                if (p) setLine(i, { desc: p.name, rate: p.price });
+                if (p) setLine(i, { desc: p.name, rate: p.price, tax: p.taxable ? "taxable" : "exempt" });
               }}
               disabled={locked}
               aria-label="Fill from product"
@@ -7780,7 +8085,7 @@ function InvoiceForm({
               disabled={locked}
             />
           </div>
-          <div className="col-3">
+          <div className="col-2">
             <input
               type="number"
               min="0"
@@ -7792,17 +8097,30 @@ function InvoiceForm({
               disabled={locked}
             />
           </div>
-          <div className="col-2 d-flex align-items-start gap-1">
-            <span className="form-control-plaintext text-end flex-grow-1">{fmt(round2(l.qty * l.rate))}</span>
-            <button
-              type="button"
-              className="btn btn-sm btn-outline-danger"
-              onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))}
-              disabled={locked || lines.length <= 1}
-              aria-label="Remove line"
+          <div className="col-3 d-flex flex-column gap-1">
+            <select
+              className="form-select form-select-sm"
+              value={l.tax ?? "taxable"}
+              onChange={(e) => setLine(i, { tax: e.target.value as InvoiceLine["tax"] })}
+              disabled={locked}
+              aria-label="Tax on this line"
             >
-              ×
-            </button>
+              <option value="taxable">Taxable</option>
+              <option value="zero">Zero-rated</option>
+              <option value="exempt">Exempt</option>
+            </select>
+            <span className="d-flex align-items-start gap-1">
+              <span className="form-control-plaintext text-end flex-grow-1">{fmt(round2(l.qty * l.rate))}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-danger"
+                onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))}
+                disabled={locked || lines.length <= 1}
+                aria-label="Remove line"
+              >
+                ×
+              </button>
+            </span>
           </div>
         </div>
       ))}
@@ -7820,15 +8138,33 @@ function InvoiceForm({
             <span>Subtotal</span>
             <strong>{fmt(subtotal)}</strong>
           </div>
-          <div className="d-flex justify-content-between">
-            <span>HST (13%)</span>
-            <strong>{fmt(hst)}</strong>
+          <div className="d-flex justify-content-between align-items-center gap-2">
+            <label className="mb-0" htmlFor="inv-tax-mode">
+              Sales tax
+            </label>
+            <span className="d-flex align-items-center gap-2">
+              <select
+                id="inv-tax-mode"
+                className="form-select form-select-sm w-auto"
+                value={taxModeId}
+                onChange={(e) => setTaxModeId(e.target.value)}
+                disabled={locked}
+                aria-label="Sales tax on this invoice"
+              >
+                {TAX_MODES.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.longLabel}
+                  </option>
+                ))}
+              </select>
+              <strong>{fmt(hst)}</strong>
+            </span>
           </div>
           <div className="d-flex justify-content-between border-top pt-1">
             <span>Total</span>
             <strong>{fmt(total)}</strong>
           </div>
-          <small className="text-muted">Totals update live as you edit the lines.</small>
+          <small className="text-muted">Totals update live as you edit the lines. Tax is charged on taxable lines only — zero-rated and exempt lines are excluded.</small>
         </div>
       </div>
       {ocrBusy && <div className="alert alert-info py-2">{ocrBusy}</div>}
@@ -7844,6 +8180,8 @@ function InvoiceForm({
         parsed={ocrResult.parsed}
         parties={customers}
         partyLabel="Customer"
+        defaultTaxRate={taxModeById(defaultTaxModeId(province)).totalRate}
+        defaultTaxLabel={taxModeById(defaultTaxModeId(province)).label}
         onConfirm={applyOcr}
         onClose={() => setOcrResult(null)}
       />
@@ -7852,10 +8190,69 @@ function InvoiceForm({
   );
 }
 
+/** Record a payment against one invoice — full or partial. A partial
+    payment leaves the invoice Unpaid with the amount paid so far
+    shown; paying the rest marks it Paid. Posts Dr bank / Cr Accounts
+    Receivable, the same entries "Mark paid" posts. */
+function RecordPaymentForm({
+  invoice,
+  today,
+  onSave,
+  onClose,
+}: {
+  invoice: Invoice;
+  today: string;
+  onSave: (amount: number, date: string) => void;
+  onClose: () => void;
+}) {
+  const remaining = round2(invoice.total - (invoice.amountPaid ?? 0));
+  const [amountStr, setAmountStr] = useState(String(remaining));
+  const [date, setDate] = useState(today);
+  const [err, setErr] = useState("");
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const amount = round2(parseFloat(amountStr) || 0);
+    if (amount <= 0) {
+      setErr("Enter an amount greater than zero.");
+      return;
+    }
+    if (amount > remaining + 0.005) {
+      setErr(`That is more than the ${fmt(remaining)} still owed on this invoice.`);
+      return;
+    }
+    onSave(amount, date || today);
+  };
+  return (
+    <form onSubmit={submit}>
+      <p className="text-muted small">
+        Invoice {invoice.number} — total {fmt(invoice.total)}
+        {(invoice.amountPaid ?? 0) > 0 ? ` · already paid ${fmt(invoice.amountPaid ?? 0)}` : ""} ·{" "}
+        <strong>{fmt(remaining)} still owed</strong>.
+      </p>
+      <F label="Amount received (CAD) *" error={err}>
+        <input
+          type="number"
+          min="0"
+          step="0.01"
+          className="form-control"
+          value={amountStr}
+          onChange={(e) => setAmountStr(e.target.value)}
+          autoFocus
+        />
+      </F>
+      <F label="Payment date">
+        <input type="date" className="form-control" value={date} onChange={(e) => setDate(e.target.value)} />
+      </F>
+      <FormActions onClose={onClose} saveLabel="Record payment" />
+    </form>
+  );
+}
+
 function BillForm({
   initial,
   vendors,
   expenseAccounts,
+  province,
   onSave,
   onClose,
   onAddVendor,
@@ -7863,6 +8260,8 @@ function BillForm({
   initial?: Bill;
   vendors: Vendor[];
   expenseAccounts: string[];
+  /** Business province — the OCR review's tax recalculation defaults from it. */
+  province?: string;
   onSave: (v: Omit<Bill, "id" | "number" | "status">) => void;
   onClose: () => void;
   onAddVendor: (v: Vendor) => void;
@@ -8008,6 +8407,8 @@ function BillForm({
         parsed={ocrResult.parsed}
         parties={vendors}
         partyLabel="Vendor"
+        defaultTaxRate={taxModeById(defaultTaxModeId(province)).totalRate}
+        defaultTaxLabel={taxModeById(defaultTaxModeId(province)).label}
         onConfirm={applyOcr}
         onClose={() => setOcrResult(null)}
       />
@@ -8392,6 +8793,16 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
                   />
                 )}
               </F>
+              <F label="Province — sets the sales tax on invoices">
+                <select className="form-select" value={v.province ?? ""} onChange={(e) => set("province", e.target.value)}>
+                  <option value="">Pick one…</option>
+                  {PROVINCES.filter((p) => p !== "Federal (Canada)").map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </F>
               <div className="row">
                 <div className="col-6">
                   <F label="Business start date">
@@ -8508,6 +8919,25 @@ function DocHeader({ details }: { details: ProfileDetails }) {
 }
 
 function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; customer?: Customer; details: ProfileDetails; onClose: () => void }) {
+  const [copied, setCopied] = useState(false);
+  /** Shareable link to this invoice — opens the app on the Sales tab
+      with this invoice open (after the first-page entry, per the
+      fresh-open rule). */
+  const copyLink = async () => {
+    const url = `${window.location.origin}${window.location.pathname}?tab=sales&invoice=${inv.id}`;
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = url;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 2500);
+  };
   return (
     <div className="modal-backdrop-custom" onClick={onClose} role="presentation">
       <div className="modal-card wide p-4 print-area" role="dialog" aria-modal="true" aria-label={`Invoice ${inv.number}`} onClick={(e) => e.stopPropagation()}>
@@ -8517,6 +8947,7 @@ function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; custome
             <div className="h5 mb-0">INVOICE {inv.number}</div>
             <small className="text-muted">
               Date {dateLabel(inv.date)} · Due {dateLabel(inv.dueDate)}
+              {inv.sentAt ? ` · Sent ${dateLabel(inv.sentAt)}` : ""}
               {inv.source ? ` · ${inv.source}` : ""}
             </small>
           </div>
@@ -8557,18 +8988,33 @@ function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; custome
                 <td className="text-end">{fmt(inv.subtotal)}</td>
               </tr>
               <tr>
-                <td>HST (13%)</td>
+                <td>{inv.taxLabel ?? "HST (13%)"}</td>
                 <td className="text-end">{fmt(inv.hst)}</td>
               </tr>
               <tr className="fw-bold">
                 <td>Total</td>
                 <td className="text-end">{fmt(inv.total)}</td>
               </tr>
+              {(inv.amountPaid ?? 0) > 0 && (
+                <>
+                  <tr>
+                    <td>Paid</td>
+                    <td className="text-end">({fmt(inv.amountPaid ?? 0)})</td>
+                  </tr>
+                  <tr className="fw-bold">
+                    <td>Balance due</td>
+                    <td className="text-end">{fmt(round2(inv.total - (inv.amountPaid ?? 0)))}</td>
+                  </tr>
+                </>
+              )}
             </tbody>
           </table>
         </div>
         <AttachmentGallery attachments={inv.attachments ?? []} />
         <div className="d-flex gap-2 justify-content-end no-print">
+          <button type="button" className="btn btn-outline-secondary" onClick={() => void copyLink()}>
+            {copied ? "Link copied ✓" : "Copy link"}
+          </button>
           <button type="button" className="btn btn-outline-secondary" onClick={() => window.print()}>
             Print
           </button>

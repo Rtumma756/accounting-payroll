@@ -729,6 +729,7 @@ export function OnboardingWizard({
   onSaveDraft,
   onFinish,
   onExit,
+  onLoadDemo,
   hintDismissed = false,
   onDismissHint,
 }: {
@@ -746,6 +747,9 @@ export function OnboardingWizard({
   onSaveDraft: (draft: OnboardingDraft, step: number) => void;
   onFinish: (draft: OnboardingDraft) => void;
   onExit: () => void;
+  /** Load the fictional sample company and close the wizard — offered
+      on step 1 so a new user can see value before doing any work. */
+  onLoadDemo?: () => void;
   /** "How this works" hint dismissal, owned by the parent so it
       survives wizard remounts (Skip setup / Continue setup, Clear).
       Dismissing once hides it for the whole page session. */
@@ -806,6 +810,53 @@ export function OnboardingWizard({
     saveDraftRef.current(draftRef.current, stepRef.current);
     onExit();
   };
+  /** "Explore with sample data": the demo replaces the books entirely,
+      so mark the wizard finished first — otherwise the unmount save
+      would write this draft's (mostly empty) details over the demo
+      company's details. */
+  const loadDemo = () => {
+    finishedRef.current = true;
+    onLoadDemo?.();
+  };
+  /** Step 1's escape hatches: try the sample company, or skip the whole
+      wizard and go straight to the books. Only offered on fresh books —
+      with existing books the wizard opens on the keep-or-clear question
+      instead. */
+  const demoPanel = !hasExistingBooks && onLoadDemo ? (
+    <div className="alert alert-info d-flex flex-wrap gap-2 justify-content-between align-items-center">
+      <span className="small">
+        Not sure where to start? <strong>Explore with sample data</strong> — see the app with a fictional
+        company&apos;s books in it. You can clear it any time from Setup.
+      </span>
+      <span className="d-inline-flex gap-2">
+        <button type="button" className="btn btn-sm btn-primary" onClick={loadDemo}>
+          Explore with sample data
+        </button>
+        <button type="button" className="btn btn-sm btn-outline-secondary" onClick={exit}>
+          Skip to my books
+        </button>
+      </span>
+    </div>
+  ) : null;
+  /** Provinces for the business-province picker (the incorporation
+      list's "Federal (Canada)" isn't a place of business). */
+  const businessProvinces = PROVINCES.filter((p) => p !== "Federal (Canada)");
+  const provinceField = (
+    <WF
+      label="Province"
+      hint="This sets the sales tax on your invoices — HST 13% in Ontario, GST 5% in Alberta, and so on."
+      help="Your province decides which sales tax your invoices charge. Ontario charges HST at 13%; Alberta, Saskatchewan, Manitoba, BC and the territories charge GST at 5% (plus PST where it applies); Quebec charges GST plus QST. You can change this later in Setup."
+    >
+      <select className="form-select" value={draft.province} onChange={(e) => set({ province: e.target.value })} aria-label="Business province">
+        <option value="">Choose your province…</option>
+        {businessProvinces.map((p) => (
+          <option key={p} value={p}>
+            {p}
+          </option>
+        ))}
+      </select>
+    </WF>
+  );
   const finish = () => {
     finishedRef.current = true;
     onFinish(draft);
@@ -858,8 +909,13 @@ export function OnboardingWizard({
 
   /* ---------------- step bodies ---------------- */
 
+  /* Step 1 is deliberately tiny — three fields. Everything else that
+     used to live here (address, phone, email, BN, HST number, fiscal
+     year-end) is editable later in Setup → Details, so a new user
+     isn't walled off from the app by a nine-field form. */
   const businessStep = (
     <div>
+      {demoPanel}
       {profile === "company" ? (
         <>
           <WF
@@ -868,13 +924,6 @@ export function OnboardingWizard({
             help="Your legal name is the name the business is registered under. For a sole proprietor it's usually your own name; for a corporation it's the name on the certificate of incorporation."
           >
             <input className="form-control" value={draft.legalName} placeholder="e.g. Demo Consulting Ltd." onChange={(e) => set({ legalName: e.target.value })} />
-          </WF>
-          <WF
-            label="Operating name"
-            hint="The name customers see — often the same as the legal name."
-            help="Your operating name (or “trade name”) is what you put on invoices and your website. If you trade under the legal name, just repeat it here."
-          >
-            <input className="form-control" value={draft.operatingName} placeholder="e.g. Demo Consulting Ltd." onChange={(e) => set({ operatingName: e.target.value })} />
           </WF>
           <PresetSelect
             label="Business type"
@@ -887,59 +936,21 @@ export function OnboardingWizard({
             onChange={(v) => set({ businessType: v })}
             onOtherChange={(v) => set({ businessTypeOther: v })}
           />
-          <WF label="Business address" help="Where the business is based. It prints on invoices so customers know where to find you.">
-            <input className="form-control" value={draft.companyAddress} placeholder="e.g. 123 Sample Street, Toronto, ON M1M 1M1" onChange={(e) => set({ companyAddress: e.target.value })} />
-          </WF>
-          <div className="row">
-            <div className="col-md-6">
-              <WF label="Business phone" help="The number customers and suppliers call you on.">
-                <input className="form-control" value={draft.companyPhone} placeholder="e.g. +1 416-555-0100" onChange={(e) => set({ companyPhone: e.target.value })} />
-              </WF>
-            </div>
-            <div className="col-md-6">
-              <WF label="Business email" help="The email for invoices and bills.">
-                <input type="email" className="form-control" value={draft.companyEmail} placeholder="e.g. hello@democonsulting.example" onChange={(e) => set({ companyEmail: e.target.value })} />
-              </WF>
-            </div>
-          </div>
-          <div className="row">
-            <div className="col-md-6">
-              <WF label="Business Number (BN)" help="The 9-digit number the CRA gave you when you registered, usually followed by letters and digits (like 123456789RC0001). It's on your CRA letters. Leave it blank if you don't have one yet — you can add it later in Setup.">
-                <input className="form-control" value={draft.businessNumber} placeholder="e.g. 123456789RC0001" onChange={(e) => set({ businessNumber: e.target.value })} />
-              </WF>
-            </div>
-            <div className="col-md-6">
-              <WF label="HST / GST number" help="Your sales-tax number, if you're registered for GST/HST. It prints on your invoices so customers can claim their tax credits.">
-                <input className="form-control" value={draft.hstNumber} placeholder="e.g. 123456789RT0001" onChange={(e) => set({ hstNumber: e.target.value })} />
-              </WF>
-            </div>
-          </div>
+          {provinceField}
           <WhyAsk>
-            The Business Number and HST number are how the tax office identifies your business. We only ask so they can
-            print correctly on your invoices — if you don't have them yet, skip them and add them later.
+            That&apos;s all setup needs up front. Your address, phone, email, Business Number, HST number and fiscal
+            year-end can all be added later in Setup — they print on your invoices when they&apos;re there.
           </WhyAsk>
-          <WF
-            label="Fiscal year-end"
-            hint="The last day of your business year — most small businesses use December 31."
-            help="Your fiscal year-end is the day your annual books close. It decides which year your income and expenses belong to. December 31 is the usual choice; some businesses pick a different date."
-          >
-            <input className="form-control" value={draft.fiscalYearEnd} placeholder="e.g. December 31" onChange={(e) => set({ fiscalYearEnd: e.target.value })} />
-          </WF>
         </>
       ) : (
         <>
           <WF label="Full name" hint="Your name, as it should appear on your documents." help="This is the name that shows at the top of your personal reports and documents.">
             <input className="form-control" value={draft.fullName} placeholder="e.g. Alex Morgan" onChange={(e) => set({ fullName: e.target.value })} />
           </WF>
-          <WF label="Email" help="Where we reach you about your books.">
-            <input type="email" className="form-control" value={draft.email} placeholder="e.g. alex.morgan@example.com" onChange={(e) => set({ email: e.target.value })} />
-          </WF>
-          <WF label="Phone" help="A number where you can be reached.">
-            <input className="form-control" value={draft.phone} placeholder="e.g. +1 416-555-0100" onChange={(e) => set({ phone: e.target.value })} />
-          </WF>
-          <WF label="Address" help="Your home address, for your records.">
-            <input className="form-control" value={draft.address} placeholder="e.g. 123 Sample Street, Toronto, ON M1M 1M1" onChange={(e) => set({ address: e.target.value })} />
-          </WF>
+          {provinceField}
+          <WhyAsk>
+            That&apos;s all setup needs up front. Your email, phone and address can all be added later in Setup.
+          </WhyAsk>
         </>
       )}
     </div>
@@ -1483,7 +1494,7 @@ export function OnboardingWizard({
         open with these details in place.
       </p>
       {[
-        { step: "business", label: profile === "company" ? "Business" : "About you", text: profile === "company" ? [draft.operatingName || draft.legalName || "—", draft.businessType ? (resolvedBusinessType(draft) || "") : "", draft.companyAddress || ""].filter(Boolean).join(" · ") : [draft.fullName || "—", draft.email || ""].filter(Boolean).join(" · ") },
+        { step: "business", label: profile === "company" ? "Business" : "About you", text: profile === "company" ? [draft.operatingName || draft.legalName || "—", draft.businessType ? (resolvedBusinessType(draft) || "") : "", draft.province || ""].filter(Boolean).join(" · ") : [draft.fullName || "—", draft.province || ""].filter(Boolean).join(" · ") },
         { step: "accounts", label: "Accounts", text: draft.bankAccounts.length === 0 ? "None added" : `${draft.bankAccounts.length} account${draft.bankAccounts.length === 1 ? "" : "s"} · opening ${bankTotal >= 0 ? "+" : "−"}$${Math.abs(bankTotal).toLocaleString("en-CA", { minimumFractionDigits: 2 })}` },
         { step: "income", label: "Income sources", text: draft.incomeSources.length === 0 ? "None added" : draft.incomeSources.map((s) => s.name || "Unnamed").join(", ") },
         { step: "categories", label: "Categories", text: `${draft.revenueCategories.length} revenue · ${draft.expenseCategories.length} expense` },
