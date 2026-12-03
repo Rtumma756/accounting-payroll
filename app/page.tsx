@@ -57,6 +57,7 @@ import {
   type ImportColumn,
 } from "@/lib/importers";
 import { supabase, supabaseConfigured } from "@/lib/supabase";
+import { idbDeleteGuest, idbGetGuest, idbPutGuest } from "@/lib/idb";
 import { clearCloudData, loadCloudData, saveCloudData } from "@/lib/cloud";
 import { emptyData } from "@/lib/seed";
 import { applyDraftDetails, applyOnboardingDraft, defaultDraft, isFreshBooks, localToday, BUSINESS_TYPES, PROVINCES } from "@/lib/onboarding";
@@ -147,28 +148,41 @@ type DocState = { kind: "invoice"; id: string } | { kind: "bill"; id: string } |
 
 const KEY = (p: ProfileKey) => `ap-${p}-v1`;
 
-/** Guest books live in sessionStorage, never localStorage: a guest
-    must never see the signed-in account's browser copy (which is
-    synced to `ap-*-v1` on sign-in and stays there after sign-out),
-    and must never see demo data they didn't ask for in this session.
-    A fresh guest entry is always empty; demo data only ever arrives
-    through the explicit "Load demo data" button in Setup. */
+/** Guest books live in IndexedDB (lib/idb.ts), never localStorage: a
+    guest must never see the signed-in account's browser copy (which is
+    synced to `ap-*-v1` on sign-in and stays there after sign-out), and
+    must never see demo data they didn't ask for in this session.
+    IndexedDB survives closing the tab and reopening the browser;
+    sessionStorage is kept as a fallback mirror for browsers where
+    IndexedDB is unavailable, and the load reads it when IndexedDB has
+    nothing or can't be opened. A fresh guest entry is always empty;
+    demo data only ever arrives through the explicit "Load demo data"
+    button in Setup. */
 const GUEST_KEY = (p: ProfileKey) => `ap-guest-${p}-v1`;
 
-function loadGuestProfile(p: ProfileKey): AppData {
+/** The sessionStorage mirror — the old guest store, kept as the
+    fallback when IndexedDB is unavailable. */
+function loadGuestProfileFromSession(p: ProfileKey): AppData | null {
   try {
     const raw = sessionStorage.getItem(GUEST_KEY(p));
     if (raw) return ensureDefaultChart(JSON.parse(raw) as AppData);
   } catch {
-    /* fall through to empty start */
+    /* no usable mirror */
   }
-  const d = emptyData(p);
+  return null;
+}
+
+/** Guest books: IndexedDB first, sessionStorage mirror second, empty
+    books when neither has anything. Never throws — a guest always
+    gets books to work with. */
+async function loadGuestProfile(p: ProfileKey): Promise<AppData> {
   try {
-    sessionStorage.setItem(GUEST_KEY(p), JSON.stringify(d));
+    const raw = await idbGetGuest(GUEST_KEY(p));
+    if (raw) return ensureDefaultChart(JSON.parse(raw) as AppData);
   } catch {
-    /* storage unavailable */
+    /* IndexedDB unavailable — fall through to the mirror */
   }
-  return d;
+  return loadGuestProfileFromSession(p) ?? emptyData(p);
 }
 
 function loadProfile(p: ProfileKey): AppData {
@@ -531,11 +545,12 @@ function AuthCard({
         </div>
         <hr />
         <button type="button" className="btn btn-outline-secondary w-100" onClick={onLocal}>
-          Continue without an account — your books start empty and stay in this tab only
+          Continue without an account — your books are saved in this browser
         </button>
         <p className="text-muted small mt-2 mb-0">
           Guest mode never shows anyone else&apos;s books or sample data — every page starts empty until you add
-          your own records. Sign in later to save your books to an account.
+          your own records. Your books stay in this browser even if you close the tab; sign in to sync them to
+          your account and across devices.
         </p>
       </div>
     </main>
@@ -582,6 +597,10 @@ export default function Home() {
   const [user, setUser] = useState<User | null>(null);
   const [authState, setAuthState] = useState<"loading" | "auth" | "ready">("loading");
   const [cloudStatus, setCloudStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  /** Guest autosave state — shown in the header next to the Guest
+      badge. IndexedDB writes are async, so the indicator is the only
+      way the user knows a save landed. */
+  const [guestSaveStatus, setGuestSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [migration, setMigration] = useState<AppData | null>(null);
   const dataRef = useRef<AppData | null>(null);
   const userRef = useRef<User | null>(null);
@@ -702,10 +721,11 @@ export default function Home() {
         setData(loadProfile(p));
       }
     } else {
-      // Guest (no account): session storage only, so a guest always
-      // starts empty and can never see another account's books or
-      // demo data loaded in an earlier session.
-      setData(loadGuestProfile(p));
+      // Guest (no account): IndexedDB keeps the books across tabs and
+      // restarts, with the sessionStorage mirror as a fallback — so a
+      // guest always picks up where they left off and can never see
+      // another account's books or demo data from an earlier session.
+      setData(await loadGuestProfile(p));
     }
   };
 
@@ -869,13 +889,17 @@ export default function Home() {
         await clearCloudData(supabase, user.id, profile);
         await saveCloudData(supabase, user.id, profile, fresh);
       } else {
-        // Guest: wipe this profile's session books so a reload can't
-        // resurrect what was just cleared.
+        // Guest: wipe this profile's guest books (IndexedDB + the
+        // sessionStorage mirror) so a reload can't resurrect what was
+        // just cleared.
         try {
           sessionStorage.setItem(GUEST_KEY(profile), JSON.stringify(fresh));
         } catch {
           /* storage unavailable */
         }
+        void idbDeleteGuest(GUEST_KEY(profile)).catch(() => {
+          /* mirror already wiped above */
+        });
       }
       dataRef.current = fresh;
       setData(fresh);
@@ -1041,12 +1065,28 @@ export default function Home() {
         showToast("Couldn't save — browser storage is full. Remove some attached images and try again.", "danger");
       }
     } else {
-      // Guest: session storage only — never the account's localStorage
-      // copy, so guest books can never leak into (or out of) an account.
+      // Guest: IndexedDB first (survives closing the tab), the
+      // sessionStorage mirror second — never the account's
+      // localStorage copy, so guest books can never leak into (or out
+      // of) an account. The mirror write is best-effort: if it fails
+      // (quota), the IndexedDB copy is still the save of record.
+      const raw = JSON.stringify(next);
+      setGuestSaveStatus("saving");
+      void idbPutGuest(GUEST_KEY(profile), raw)
+        .then(() => setGuestSaveStatus("saved"))
+        .catch(() => {
+          try {
+            sessionStorage.setItem(GUEST_KEY(profile), raw);
+            setGuestSaveStatus("saved");
+          } catch {
+            setGuestSaveStatus("error");
+            showToast("Couldn't save — browser storage is full. Remove some attached images and try again.", "danger");
+          }
+        });
       try {
-        sessionStorage.setItem(GUEST_KEY(profile), JSON.stringify(next));
+        sessionStorage.setItem(GUEST_KEY(profile), raw);
       } catch {
-        showToast("Couldn't save — browser storage is full. Remove some attached images and try again.", "danger");
+        /* mirror failed — IndexedDB is the save of record */
       }
     }
     // Cloud sync is debounced: every edit saves instantly in this browser
@@ -1076,6 +1116,20 @@ export default function Home() {
     const fresh = profile === "company" ? seedCompany() : seedPersonal();
     save(fresh);
     showToast("Demo data loaded — it replaced the current books for this profile.");
+  };
+
+  /** Download the current profile's books as a .json backup file. */
+  const downloadBackup = () => {
+    if (!data) return;
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = (today || localToday()).slice(0, 10);
+    a.href = url;
+    a.download = `accounting-payroll-${profile}-backup-${stamp}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("Backup downloaded — keep the .json file somewhere safe.");
   };
 
   /* ---------- chart-account resolution (by NAME, not hardcoded codes) ----------
@@ -1748,8 +1802,11 @@ export default function Home() {
               )}
               {supabaseConfigured && !user && (
                 <>
-                  <span className="badge text-bg-warning text-dark" title="Guest mode — your books start empty and live only in this tab">
-                    Guest — books start empty
+                  <span className="badge text-bg-warning text-dark" title="Guest mode — your books are saved in this browser; sign in to sync them to your account">
+                    Guest — saved in this browser
+                  </span>
+                  <span className="small text-muted" aria-live="polite">
+                    {guestSaveStatus === "saving" ? "Saving…" : guestSaveStatus === "saved" ? "✓ Saved in this browser" : guestSaveStatus === "error" ? "Save failed — kept in this tab" : ""}
                   </span>
                   <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setAuthState("auth")}>
                     Sign in
@@ -1780,8 +1837,8 @@ export default function Home() {
             {user
               ? `Saved to your account (${user.email}) and synced across devices. `
               : !supabaseConfigured
-                ? "Guest mode — your books start empty and live only in this tab; account sign-in is being set up. "
-                : "Guest mode — your books start empty and live only in this tab; sign in to save them to your account. "}
+                ? "Guest mode — your books are saved in this browser; account sign-in is being set up. "
+                : "Guest mode — your books are saved in this browser; sign in to sync them to your account. "}
             {isFreshBooks(data)
               ? "Your books start empty — finish the setup above, or add your first record."
               : "Edit or delete any row, and add your own."}{" "}
@@ -4935,6 +4992,7 @@ export default function Home() {
                 </div>
               </div>
             )}
+            <BackupCard onDownload={downloadBackup} />
             <DemoDataCard
               isDemo={
                 data.details.isDemo === true ||
@@ -9144,6 +9202,28 @@ function TxnForm({
       </p>
       <FormActions onClose={onClose} saveLabel="Add transaction" />
     </form>
+  );
+}
+
+/** Download the current profile's books as a .json file — the guest's
+    way to keep a copy outside the browser (and the signed-in user's
+    way to keep a local copy too). It only ever writes a file; it never
+    changes the books. */
+function BackupCard({ onDownload }: { onDownload: () => void }) {
+  return (
+    <div className="card mt-3">
+      <div className="card-body">
+        <h3 className="h6">Back up your books</h3>
+        <p className="text-muted small">
+          Downloads this profile&apos;s books — invoices, bills, expenses, transactions, pay runs, accounts and
+          settings — as a .json file you can keep anywhere. Guest books live in this browser, so a backup is the
+          copy that survives clearing browser data or switching computers.
+        </p>
+        <button type="button" className="btn btn-outline-secondary btn-sm" onClick={onDownload}>
+          Download a backup (.json)
+        </button>
+      </div>
+    </div>
   );
 }
 
