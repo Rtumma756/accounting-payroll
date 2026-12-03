@@ -8,6 +8,7 @@ import type {
   BankStatement,
   Bill,
   Budget,
+  ColumnMappingProfile,
   Customer,
   Employee,
   Expense,
@@ -3872,7 +3873,7 @@ export default function Home() {
                     <h3 className="h6">What works today — import a statement</h3>
                     <p className="mb-2">
                       Until a direct feed is set up, the working path is the bank-statement import: a photo of the
-                      statement (read by OCR in your browser) or a .csv / .ofx export from your bank. You review
+                      statement (read by OCR in your browser) or a .csv / .ofx / .qfx export from your bank. You review
                       every line before anything is saved — each line gets an auto-category suggestion with its
                       reason, duplicates are flagged and unticked — and every imported line is kept for
                       reconciliation. See the Automation tab for learned rules, recurring entries and match help.
@@ -5236,6 +5237,16 @@ export default function Home() {
             d2.details.learnedRules = mergeLearnedRules(d2.details.learnedRules ?? [], fresh);
           })
         }
+        mappingProfiles={data.details.columnMappingProfiles ?? []}
+        onSaveMappingProfile={(p) =>
+          update((d2) => {
+            const list = d2.details.columnMappingProfiles ?? [];
+            const i = list.findIndex((x) => x.name.toLowerCase() === p.name.toLowerCase());
+            if (i >= 0) list[i] = { ...p, id: list[i].id };
+            else list.push(p);
+            d2.details.columnMappingProfiles = list;
+          }, `Column mapping “${p.name}” saved — next month's file from this bank maps itself.`)
+        }
         onClose={() => setModal(null)}
         onStatement={(stmt) => {
           // The statement itself is always kept for reconciliation —
@@ -6058,6 +6069,8 @@ function StatementImportModal({
   accounts,
   learnedRules,
   existingTxns,
+  mappingProfiles,
+  onSaveMappingProfile,
   onImport,
   onStatement,
   onLearned,
@@ -6068,6 +6081,10 @@ function StatementImportModal({
   accounts: Account[];
   learnedRules: LearnedRule[];
   existingTxns: { date: string; description: string; amount: number; label: string }[];
+  /** Saved column-mapping profiles (CSV only) — applying one maps the
+      columns by header, so the same bank's file maps itself. */
+  mappingProfiles: ColumnMappingProfile[];
+  onSaveMappingProfile: (p: ColumnMappingProfile) => void;
   onImport: (txns: { date: string; description: string; amount: number; kind: "income" | "expense"; account: string; source: string }[]) => void;
   /** The raw statement lines, kept for bank reconciliation — signed:
       positive = money in, negative = money out. */
@@ -6146,7 +6163,7 @@ function StatementImportModal({
         if (parsed.length === 0) setWarnings(["No transactions found in the image — try a clearer photo, or import the CSV instead."]);
         setRows(toEditRows(parsed));
       } else {
-        setError("Choose an image of the statement, or a .csv / .ofx export from your bank.");
+        setError("Choose an image of the statement, or a .csv / .ofx / .qfx export from your bank.");
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not read that file.");
@@ -6196,6 +6213,35 @@ function StatementImportModal({
     setRows(toEditRows(bankCsvRowsWithMapping(rawCsv, next, delimiter, hasHeader)));
   };
 
+  /** Saved column-mapping profiles: apply one by header name (the
+      same bank exports the same headers every month), or save the
+      current mapping under a name for next time. A role claimed by
+      two headers keeps the first and ignores the second, the same
+      rule the per-column picker enforces. */
+  const [profileName, setProfileName] = useState("");
+  const applyMappingProfile = (profile: ColumnMappingProfile) => {
+    const byHeader = new Map(profile.mapping.map((m) => [m.header.trim().toLowerCase(), m.role]));
+    const seen = new Set<CsvColumn["role"]>();
+    const next = columns.map((c) => {
+      const role = byHeader.get(c.header.trim().toLowerCase());
+      if (!role) return c;
+      if (role === "ignore" || seen.has(role)) return { ...c, role: "ignore" as const };
+      seen.add(role);
+      return { ...c, role };
+    });
+    setColumns(next);
+    setRows(toEditRows(bankCsvRowsWithMapping(rawCsv, next, delimiter, hasHeader)));
+  };
+  const saveCurrentMapping = () => {
+    const name = profileName.trim() || fileName.replace(/\.[^.]+$/, "") || "Bank mapping";
+    onSaveMappingProfile({
+      id: uid("cmp"),
+      name,
+      mapping: columns.map((c) => ({ header: c.header, role: c.role })),
+    });
+    setProfileName("");
+  };
+
   const selected = rows.filter((r) => r.selected);
   const inTotal = selected.filter((r) => r.txnKind === "income").reduce((s, r) => s + r.amount, 0);
   const outTotal = selected.filter((r) => r.txnKind === "expense").reduce((s, r) => s + r.amount, 0);
@@ -6206,7 +6252,7 @@ function StatementImportModal({
       {rows.length === 0 && !busy ? (
         <>
           <p className="text-muted">
-            Import a bank statement as a photo (read by OCR in your browser) or as a .csv / .ofx export from your
+            Import a bank statement as a photo (read by OCR in your browser) or as a .csv / .ofx / .qfx export from your
             bank (RBC, TD, Scotiabank, BMO, CIBC and generic layouts). Every line gets an auto-category suggestion
             with its reason, possible duplicates are flagged and unticked, and you review every transaction below
             before anything is saved.
@@ -6222,7 +6268,7 @@ function StatementImportModal({
             </button>
           </div>
           <small className="text-muted d-block mt-2">
-            Take photo opens your camera (rear camera on phones) for a photo of the statement. Choose file picks a photo or a .csv export from your device.
+            Take photo opens your camera (rear camera on phones) for a photo of the statement. Choose file picks a photo or a .csv / .ofx / .qfx export from your device.
           </small>
           {cameraNote && <div className="alert alert-warning mt-3 mb-0">{cameraNote}</div>}
           <input
@@ -6279,6 +6325,41 @@ function StatementImportModal({
                     </div>
                   ))}
                 </div>
+                <div className="d-flex gap-2 flex-wrap align-items-center mt-2">
+                  {mappingProfiles.length > 0 && (
+                    <select
+                      className="form-select form-select-sm"
+                      style={{ maxWidth: 220 }}
+                      value=""
+                      onChange={(e) => {
+                        const p = mappingProfiles.find((x) => x.id === e.target.value);
+                        if (p) applyMappingProfile(p);
+                      }}
+                      aria-label="Apply a saved column mapping"
+                    >
+                      <option value="">Apply a saved mapping…</option>
+                      {mappingProfiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <input
+                    className="form-control form-control-sm"
+                    style={{ maxWidth: 200 }}
+                    value={profileName}
+                    onChange={(e) => setProfileName(e.target.value)}
+                    placeholder="Name this mapping…"
+                    aria-label="Name for this column mapping"
+                  />
+                  <button type="button" className="btn btn-outline-secondary btn-sm" onClick={saveCurrentMapping}>
+                    Save mapping
+                  </button>
+                </div>
+                <small className="text-muted d-block mt-1">
+                  Saved mappings remember which column is the date, description and amount for this bank, so next month&apos;s file maps itself.
+                </small>
               </div>
             </div>
           )}

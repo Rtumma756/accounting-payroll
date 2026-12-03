@@ -191,6 +191,10 @@ export interface ProfileDetails {
       migration and no new tables — see lib/cloud.ts) ---- */
   /** Rules learned from the user's own past categorisations. */
   learnedRules?: LearnedRule[];
+  /** Saved bank-statement column-mapping profiles: a named mapping of
+      CSV column headers to roles, so the same bank's file maps itself
+      next month instead of re-mapping columns on every import. */
+  columnMappingProfiles?: ColumnMappingProfile[];
 }
 
 /* ---------- Bookkeeping automation ---------- */
@@ -208,6 +212,15 @@ export interface LearnedRule {
   category: string;
   hits: number;
   lastUsed: string; // ISO date
+}
+
+/** A saved bank-statement column mapping: which CSV header is the
+    date, the description, the amount, and so on, for one bank's
+    export layout. Headers match case-insensitively on import. */
+export interface ColumnMappingProfile {
+  id: string;
+  name: string;
+  mapping: { header: string; role: "date" | "description" | "amount" | "debit" | "credit" | "ignore" }[];
 }
 
 export interface Customer {
