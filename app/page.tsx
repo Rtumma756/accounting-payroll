@@ -370,7 +370,17 @@ function friendlyAuthError(msg: string): string {
   return msg || "Sign-in failed — please try again.";
 }
 
-function AuthCard({ onLocal }: { onLocal: () => void }) {
+function AuthCard({
+  onLocal,
+  onEnter,
+  sessionEmail,
+}: {
+  onLocal: () => void;
+  /* One-tap entry using the stored session (no password retype). */
+  onEnter: () => void;
+  /* Email of the stored session, if any — null when signed out. */
+  sessionEmail: string | null;
+}) {
   const [mode, setMode] = useState<"in" | "up">("in");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -406,13 +416,15 @@ function AuthCard({ onLocal }: { onLocal: () => void }) {
         });
         if (err) throw err;
         if (data.session) {
-          // Signed in immediately (email confirmation off).
+          // Signed in immediately (email confirmation off) — enter now.
+          onEnter();
           return;
         }
         setNotice("Account created — check your email to confirm it, then sign in.");
       } else {
         const { error: err } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
         if (err) throw err;
+        onEnter();
       }
     } catch (err) {
       setError(friendlyAuthError(err instanceof Error ? err.message : ""));
@@ -429,6 +441,14 @@ function AuthCard({ onLocal }: { onLocal: () => void }) {
           Sign in to keep your books in your account — synced across devices, safe if you clear the
           browser or change phones.
         </p>
+        {sessionEmail && (
+          <>
+            <button type="button" className="btn btn-primary w-100 mb-2" onClick={onEnter}>
+              Continue as {sessionEmail}
+            </button>
+            <p className="text-muted small text-center mb-2">or sign in with a different account below</p>
+          </>
+        )}
         {!supabaseConfigured && (
           <div className="alert alert-warning">
             Account sign-in is being set up — for now your records are saved in this browser only.
@@ -532,30 +552,59 @@ export default function Home() {
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
   };
 
-  /* Sign-in state: when Supabase is configured, the session decides whether
-     the books come from the cloud or the browser. Without env vars the app
-     stays in local mode and shows a "being set up" notice. */
+  /* Sign-in state: a fresh load ALWAYS opens the first page (the
+     sign-in card) — never auto-enter on a stored session. Supabase
+     keeps the session in localStorage, so before this rule a signed-in
+     user skipped the first page entirely and landed straight in the
+     books. The session is kept, not signed out: the first page offers
+     one-tap "Continue as <email>" when one exists, and the normal
+     sign-in form and guest entry are unchanged. Entry happens only
+     through an explicit action in this page session (sign in, sign up
+     with an immediate session, "Continue as", or guest) — never from
+     a stored session, a token refresh, or the INITIAL_SESSION event.
+     Without env vars the app stays in local mode and shows a "being
+     set up" notice on the first page. */
   useEffect(() => {
     if (!supabaseConfigured || !supabase) {
-      setAuthState("ready");
+      setAuthState("auth");
       return;
     }
     let cancelled = false;
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (cancelled) return;
       setUser(session?.user ?? null);
-      setAuthState(session ? "ready" : "auth");
+      setAuthState("auth");
     });
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
+    } = supabase.auth.onAuthStateChange((event, session) => {
       setUser(session?.user ?? null);
-      setAuthState(session ? "ready" : "auth");
+      // Only a sign-out bounces the user out. Every other event —
+      // INITIAL_SESSION on subscribe, SIGNED_IN from a token refresh
+      // or a confirmation-link landing, TOKEN_REFRESHED — must not
+      // open the books on its own: entry is explicit-only.
+      if (event === "SIGNED_OUT") setAuthState("auth");
     });
     return () => {
       cancelled = true;
       subscription.unsubscribe();
     };
+  }, []);
+
+  /* Reopening the app in a live tab (back-forward cache restore) is a
+     fresh open from the user's point of view — go back to the first
+     page instead of showing the last view. A normal load is unaffected
+     (pageshow fires with persisted=false there). */
+  useEffect(() => {
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (!e.persisted) return;
+      setAuthState("auth");
+      setTab("overview");
+      setModal(null);
+      setDoc(null);
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
   }, []);
 
   const loadProfileData = async (p: ProfileKey, u: User | null) => {
@@ -1111,7 +1160,13 @@ export default function Home() {
   }
 
   if (authState === "auth") {
-    return <AuthCard onLocal={() => setAuthState("ready")} />;
+    return (
+      <AuthCard
+        onLocal={() => setAuthState("ready")}
+        onEnter={() => setAuthState("ready")}
+        sessionEmail={user?.email ?? null}
+      />
+    );
   }
 
   if (!data) {
