@@ -40,6 +40,15 @@ body {
   min-height: 100vh;
 }
 
+/* The main column is a flex item of .app-shell. Without min-width: 0 it
+   keeps min-width: auto, so its min-content width (the ~1140px unwrapped
+   mobile nav row, wide tables, etc.) forces the whole shell — and the
+   document — to ~1160px on phones. (The JSX uses a `min-vw-0` class that
+   Bootstrap does not define, so this rule is the real fix.) */
+.app-shell > .flex-grow-1 {
+  min-width: 0;
+}
+
 .sidebar {
   width: 240px;
   flex-shrink: 0;
@@ -85,6 +94,10 @@ body {
   overflow-x: auto;
   white-space: nowrap;
   scrollbar-width: none;
+  /* Never let the 12-item row widen its parent: it must scroll inside
+     its own box (same pattern as Strategy Lab's nav strip). */
+  min-width: 0;
+  max-width: 100%;
 }
 
 .mobile-nav::-webkit-scrollbar {
