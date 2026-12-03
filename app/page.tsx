@@ -591,6 +591,9 @@ export default function Home() {
   /* Bank feeds tab: "copy checklist" feedback. */
   const [checklistCopied, setChecklistCopied] = useState(false);
   const [toasts, setToasts] = useState<{ id: string; text: string; kind: string }[]>([]);
+  /** Command palette (Cmd/Ctrl+K) — quick jump to a section or a
+      "start something" action. */
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark" | "auto">("auto");
 
   /* ---------- accounts (Supabase) ---------- */
@@ -601,6 +604,20 @@ export default function Home() {
       badge. IndexedDB writes are async, so the indicator is the only
       way the user knows a save landed. */
   const [guestSaveStatus, setGuestSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+
+  /* Cmd/Ctrl+K toggles the palette — only once the books are open
+     (the auth screen has no sections to jump to). */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        if (authState !== "ready") return;
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [authState]);
   const [migration, setMigration] = useState<AppData | null>(null);
   const dataRef = useRef<AppData | null>(null);
   const userRef = useRef<User | null>(null);
@@ -1713,6 +1730,19 @@ export default function Home() {
     ["setup", "Setup"],
   ];
 
+  /* Command-palette entries: every section plus the common "start
+     something" actions. Deep links (?tab= / ?invoice=) still work —
+     goTab keeps pushing them, and the palette only ever navigates or
+     opens a form. */
+  const paletteItems: PaletteItem[] = [
+    ...NAV.map(([key, label]): PaletteItem => ({ id: `tab-${key}`, label: `Go to ${label}`, hint: "Section", run: () => goTab(key) })),
+    { id: "add-invoice", label: "Add invoice", hint: "Sales", run: () => setModal({ kind: "invoice" }) },
+    { id: "add-expense", label: "Add expense", hint: "Expenses", run: () => setModal({ kind: "expense" }) },
+    { id: "add-bill", label: "Add bill", hint: "Expenses", run: () => setModal({ kind: "bill" }) },
+    { id: "import-statement", label: "Import bank statement", hint: "Bank feeds", run: () => setModal({ kind: "statement-import" }) },
+    { id: "new-pay-run", label: "New pay run", hint: "Payroll", run: () => setModal({ kind: "payroll-run" }) },
+  ];
+
   return (
     <main className="app-shell d-flex">
       <aside className="sidebar d-none d-lg-flex flex-column p-3">
@@ -1813,6 +1843,9 @@ export default function Home() {
                   </button>
                 </>
               )}
+              <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setPaletteOpen(true)} title="Quick jump — Ctrl/⌘ K">
+                Quick jump ⌘K
+              </button>
               <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => goTab("setup")}>
                 Company &amp; Personal details
               </button>
@@ -5692,6 +5725,8 @@ export default function Home() {
       ))}
     </div>
 
+    {paletteOpen && <CommandPalette items={paletteItems} onClose={() => setPaletteOpen(false)} />}
+
     <Genie ctx={genieCtx} />
     </main>
   );
@@ -5722,6 +5757,88 @@ function Modal({ title, onClose, wide, children }: { title: string; onClose: () 
           <button type="button" className="btn-close" aria-label="Close" onClick={onClose} />
         </div>
         {children}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- command palette (Cmd/Ctrl+K quick jump) ---------- */
+
+export interface PaletteItem {
+  id: string;
+  label: string;
+  hint: string;
+  run: () => void;
+}
+
+/** Quick jump: every section plus the common "start something" actions.
+    Type to filter, ↑↓ to move, Enter to run, Esc to close. It only ever
+    navigates or opens a form — it never posts anything on its own. */
+function CommandPalette({ items, onClose }: { items: PaletteItem[]; onClose: () => void }) {
+  const [query, setQuery] = useState("");
+  const [sel, setSel] = useState(0);
+  const q = query.trim().toLowerCase();
+  const filtered = q === "" ? items : items.filter((it) => `${it.label} ${it.hint}`.toLowerCase().includes(q));
+  const active = filtered[Math.min(sel, Math.max(0, filtered.length - 1))];
+  const run = (it: PaletteItem) => {
+    onClose();
+    it.run();
+  };
+  return (
+    <div className="modal-backdrop-custom no-print" onClick={onClose} role="presentation">
+      <div
+        className="modal-card p-3"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Quick jump"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setSel((s) => Math.min(s + 1, filtered.length - 1));
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setSel((s) => Math.max(s - 1, 0));
+          } else if (e.key === "Enter" && active) {
+            e.preventDefault();
+            run(active);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            onClose();
+          }
+        }}
+      >
+        <input
+          autoFocus
+          className="form-control"
+          placeholder="Jump to a section or start something…"
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setSel(0);
+          }}
+          aria-label="Quick jump — type to filter"
+          role="combobox"
+          aria-expanded={filtered.length > 0}
+          aria-controls="palette-list"
+        />
+        <ul className="list-group list-group-flush mt-2" id="palette-list" role="listbox" aria-label="Commands">
+          {filtered.length === 0 && <li className="list-group-item text-muted small">Nothing matches “{query}”.</li>}
+          {filtered.map((it, i) => (
+            <li key={it.id} role="option" aria-selected={i === sel}>
+              <button
+                type="button"
+                className={`list-group-item list-group-item-action d-flex justify-content-between align-items-center ${i === sel ? "active" : ""}`}
+                onMouseEnter={() => setSel(i)}
+                onClick={() => run(it)}
+              >
+                <span>{it.label}</span>
+                <span className={`small ${i === sel ? "" : "text-muted"}`}>{it.hint}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+        <p className="text-muted small mb-0 mt-2">↑↓ to move · Enter to run · Esc to close · ⌘K / Ctrl+K to open</p>
       </div>
     </div>
   );
