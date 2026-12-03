@@ -145,6 +145,48 @@ function resolveAccount(accounts: Account[], hints: string[], type: "Income" | "
   return first ? `${first.code} ${first.name}` : "";
 }
 
+/** Expense category → account hints, for the manual expense form. The
+    form's category is free text and the account used to sit on the
+    first expense account in the chart ("5000 Salaries & Wages"), so a
+    "Meals" expense silently posted to Salaries & Wages. Hints are
+    matched against the LIVE chart labels ("code name"), first hit wins;
+    an unknown category returns "" so the form leaves the account
+    untouched instead of guessing. */
+/** Word-boundary regexes throughout: bare substrings misfire ("cell"
+    inside "Miscellaneous"). Plurals are allowed; a category that
+    matches nothing returns "" so the form leaves the account alone. */
+const EXPENSE_CATEGORY_HINTS: [RegExp, string[]][] = [
+  [/\bmeals?\b|\bfood\b|\brestaurants?\b|\bdining\b|\blunch\b|\bdinner\b|\bcoffee\b/i, ["Meals", "Travel", "Office"]],
+  [/\btravel\b|\bhotels?\b|\bflights?\b|\bairfare\b|\btaxi\b|\buber\b|\blyft\b|\bfuel\b|\bvehicle\b|\bmileage\b/i, ["Travel", "Vehicle", "Office"]],
+  [/\bsoftware\b|\bsubscriptions?\b|\bsaas\b|\bcloud\b/i, ["Software", "Subscriptions"]],
+  [/\boffice\b|\bsupplies\b|\bstationery\b/i, ["Office", "Supplies"]],
+  [/\brent\b|\bhousing\b|\blease\b|\blandlord\b/i, ["Rent", "Office"]],
+  [/\btelecom\b|\bphone\b|\binternet\b|\bmobile\b|\bcell\b/i, ["Phone", "Internet", "Software"]],
+  [/\butilit(?:y|ies)\b|\bhydro\b|\belectric\b|\bwater\b/i, ["Utilities", "Office"]],
+  [/\bpayroll\b|\bsalar(?:y|ies)\b|\bwages?\b/i, ["Salaries", "Payroll"]],
+  [/\bcontractors?\b|\bfreelance\b/i, ["Contractor", "Salaries"]],
+  [/\bprofessional\b|\blegal\b|\blawyer\b|\baccounting\b|\bbookkeep\w*\b|\bconsult\w*\b/i, ["Professional", "Legal", "Office"]],
+  [/\binsurance\b/i, ["Insurance", "Office"]],
+  [/\bbank\b/i, ["Bank", "Office"]],
+  [/\btax\b|\bhst\b|\bgst\b|\bcra\b/i, ["Tax", "HST"]],
+];
+
+/** Account label ("code name") for a typed expense category, resolved
+    against the live chart labels. "" when the category is unknown. */
+export function accountForExpenseCategory(category: string, expenseAccounts: string[]): string {
+  const c = category.trim();
+  if (!c) return "";
+  for (const [re, hints] of EXPENSE_CATEGORY_HINTS) {
+    if (!re.test(c)) continue;
+    for (const hint of hints) {
+      const hit = expenseAccounts.find((a) => a.toLowerCase().includes(hint.toLowerCase()));
+      if (hit) return hit;
+    }
+    return "";
+  }
+  return "";
+}
+
 /**
  * Suggest an account + category for one imported line. Learned rules
  * (built from the user's own past categorisations, 2+ hits) beat

@@ -83,7 +83,9 @@ import type { GenieContext } from "@/lib/genie";
 import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
 import { grossFor, payRunTotals, remittanceDueDate, defaultAccounts, seedCompany, seedPersonal, stubFor, stubForAdjusted } from "@/lib/seed";
+import { resolveInvoiceRef } from "@/lib/deeplink";
 import {
+  accountForExpenseCategory,
   detectRecurring,
   detectRecurringInvoices,
   findDuplicates,
@@ -1019,12 +1021,15 @@ export default function Home() {
     if (t && (TABS as readonly string[]).includes(t)) setTab(t as Tab);
     const invId = p.get("invoice");
     if (invId && d) {
-      if (d.invoices.some((i) => i.id === invId)) {
+      // Accepts the internal id (what "Copy link" writes) or the visible
+      // invoice/bill number shown on screen (e.g. "INV-1001").
+      const found = resolveInvoiceRef(d.invoices, d.bills, invId);
+      if (found?.kind === "invoice") {
         setTab("sales");
-        setDoc({ kind: "invoice", id: invId });
-      } else if (d.bills.some((b) => b.id === invId)) {
+        setDoc({ kind: "invoice", id: found.id });
+      } else if (found?.kind === "bill") {
         setTab("expenses");
-        setDoc({ kind: "bill", id: invId });
+        setDoc({ kind: "bill", id: found.id });
       }
     }
   }, []);
@@ -1351,14 +1356,14 @@ export default function Home() {
   const incomeTaxPayable = balanceByName("Income Tax Payable");
   const deductionsPayable = round2(cppPayable + eiPayable + incomeTaxPayable);
   /** Next payroll remittance: the 15th of the month after the latest pay
-      run — never a hard-coded demo date on fresh books. */
+      run — never a hard-coded demo date on fresh books. Uses
+      remittanceDueDate, which rolls December over to Jan 15 of the next
+      year; hand-rolled month+1 math produced "2026-13-15" (Invalid Date)
+      once the demo books gained a December pay run. */
   const nextRemittance: string | null = useMemo(() => {
     if (!data || data.payRuns.length === 0) return null;
     const latest = [...data.payRuns].map((r) => r.date).sort().pop()!;
-    const [y, m] = latest.split("-").map(Number);
-    // month m (1-based in the ISO string) is the pay month; the
-    // remittance is due on the 15th of the month after it.
-    return dateLabel(`${y}-${String(m + 1).padStart(2, "0")}-15`);
+    return dateLabel(remittanceDueDate(latest));
   }, [data]);
   const cashBuffer = round2(cash - openBillTotal - (nextRun ? nextRun.net : 0));
 
@@ -9115,6 +9120,17 @@ function ExpenseForm({
   const [account, setAccount] = useState(initial?.account ?? expenseAccounts[0] ?? "");
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
+  /** True once the user picks an account by hand in the dropdown — the
+      category then stops re-mapping it. Until then the account follows
+      the category, so "Meals" no longer saves against the chart's first
+      expense account ("5000 Salaries & Wages"). */
+  const [accountTouched, setAccountTouched] = useState(false);
+  const onCategoryChange = (v: string) => {
+    setCategory(v);
+    if (accountTouched) return;
+    const mapped = accountForExpenseCategory(v, expenseAccounts);
+    if (mapped) setAccount(mapped);
+  };
   const [ocrBusy, setOcrBusy] = useState<string | null>(null);
   const [ocrError, setOcrError] = useState("");
   const [ocrResult, setOcrResult] = useState<{ att: Attachment; parsed: ParsedInvoiceDoc } | null>(null);
@@ -9149,7 +9165,15 @@ function ExpenseForm({
     }
     const v = vendors.find((x) => x.id === vid);
     if (v?.defaultAccount) setAccount(v.defaultAccount);
-    if (v?.category) setCategory(v.category);
+    if (v?.category) {
+      setCategory(v.category);
+      // A vendor with a category but no default account still gets the
+      // category's account (e.g. a restaurant vendor → Travel & Meals).
+      if (!v.defaultAccount) {
+        const mapped = accountForExpenseCategory(v.category, expenseAccounts);
+        if (mapped) setAccount(mapped);
+      }
+    }
     setDate(apply.date);
     setDescription(apply.description);
     setAmount(String(apply.total));
@@ -9191,12 +9215,12 @@ function ExpenseForm({
       <div className="row">
         <div className="col-md-6">
           <F label="Category">
-            <input className="form-control" value={category} onChange={(e) => setCategory(e.target.value)} placeholder="e.g. Travel, Meals, Software" />
+            <input className="form-control" value={category} onChange={(e) => onCategoryChange(e.target.value)} placeholder="e.g. Travel, Meals, Software" />
           </F>
         </div>
         <div className="col-md-6">
           <F label="Account">
-            <select className="form-select" value={account} onChange={(e) => setAccount(e.target.value)}>
+            <select className="form-select" value={account} onChange={(e) => { setAccount(e.target.value); setAccountTouched(true); }}>
               {expenseAccounts.map((a) => (
                 <option key={a} value={a}>
                   {a}
