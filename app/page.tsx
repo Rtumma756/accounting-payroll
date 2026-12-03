@@ -87,6 +87,7 @@ import {
   learnRulesFromHistory,
   mergeLearnedRules,
   parseOfx,
+  payeeKey,
   suggestCategory,
   suggestLedgerMatches,
   type CategorySuggestion,
@@ -978,10 +979,14 @@ export default function Home() {
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, [authState, applyUrlParams]);
-  /** Switch tab and push its URL. Leaving a tab drops the invoice param. */
+  /** Switch tab and push its URL. Leaving a tab drops the invoice param.
+      It also closes any open modal: modals render outside the tab
+      conditionals, so without this a validation error set in Books
+      would still be showing after navigating away and back. */
   const goTab = (t: Tab) => {
     setTab(t);
     setDoc(null);
+    setModal(null);
     const p = new URLSearchParams(window.location.search);
     p.set("tab", t);
     p.delete("invoice");
@@ -1147,10 +1152,35 @@ export default function Home() {
   const guardLocked = (dateStr: string): boolean => {
     if (!isPeriodLocked(dateStr)) return false;
     showToast(
-      `Period ${dateStr.slice(0, 7)} is locked — reconciled periods can't be changed. Unlock it in Reconciliation first.`,
+      `Period ${monthLabel(dateStr.slice(0, 7) + "-01")} is locked — reconciled periods can't be changed. Unlock it in Reconciliation first.`,
       "danger"
     );
     return true;
+  };
+
+  /** "Create rule from this" (Reconciliation): learn a rule from one
+      statement line matched to a ledger entry, so the next time that
+      payee appears it auto-categorises. The rule's account is the
+      NON-bank side of the matched entry (same ref) — the bank leg
+      itself would teach the rule the wrong account. User-created
+      rules start at 2 hits: the explicit tap is the confirmation the
+      learned-rule threshold is for, so the rule applies immediately. */
+  const createRuleFromMatch = (description: string, ledgerEntryId: string) => {
+    const entry = ledger.find((l) => l.id === ledgerEntryId);
+    if (!entry) return;
+    const counterpart = ledger.find(
+      (l) => l.ref === entry.ref && l.id !== entry.id && !isBankCode(l.account.split(" ")[0])
+    );
+    const account = counterpart?.account ?? (!isBankCode(entry.account.split(" ")[0]) ? entry.account : "");
+    const payee = payeeKey(description);
+    if (!payee || !account) {
+      showToast("Couldn't work out the account for that entry — create the rule from the Automation tab instead.", "danger");
+      return;
+    }
+    const rule: LearnedRule = { id: uid("lr"), payee, account, category: "", hits: 2, lastUsed: today };
+    update((d2) => {
+      d2.details.learnedRules = mergeLearnedRules(d2.details.learnedRules ?? [], [rule]);
+    }, `Rule created — “${payee}” will auto-categorise to ${account} next time.`);
   };
 
   /** Reconciliation status of one period (YYYY-MM): "reconciled" only
@@ -1180,8 +1210,9 @@ export default function Home() {
     if (!data || data.payRuns.length === 0) return null;
     const latest = [...data.payRuns].map((r) => r.date).sort().pop()!;
     const [y, m] = latest.split("-").map(Number);
-    const d = new Date(y, m, 15); // month m (0-based m) = the month after
-    return d.toLocaleDateString("en-CA", { month: "short", day: "numeric", year: "numeric" });
+    // month m (1-based in the ISO string) is the pay month; the
+    // remittance is due on the 15th of the month after it.
+    return dateLabel(`${y}-${String(m + 1).padStart(2, "0")}-15`);
   }, [data]);
   const cashBuffer = round2(cash - openBillTotal - (nextRun ? nextRun.net : 0));
 
@@ -1436,7 +1467,7 @@ export default function Home() {
     const base = today ? today.slice(0, 7) : "";
     for (let i = 1; i <= forecastMonths; i++) {
       const d = base ? new Date(Number(base.slice(0, 4)), Number(base.slice(5, 7)) - 1 + i, 1) : null;
-      const label = d ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}` : `Month ${i}`;
+      const label = d ? monthLabel(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`) : `Month ${i}`;
       const inn = round2(avgIn + (i === 1 ? openInvTotal : 0));
       const out = round2(avgOut + (i === 1 ? openBillTotal : 0));
       running = round2(running + inn - out);
@@ -1994,6 +2025,7 @@ export default function Home() {
                             <button
                               type="button"
                               className="btn btn-sm btn-outline-danger"
+                              aria-label={`Delete invoice ${inv.number}`}
                               onClick={() => {
                                 if (guardLocked(inv.date) || guardLocked(today)) return;
                                 update(
@@ -2052,6 +2084,7 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-outline-danger"
+                            aria-label={`Delete customer ${c.name}`}
                             onClick={() => update((d2) => { d2.customers = d2.customers.filter((x) => x.id !== c.id); })}
                           >
                             Delete
@@ -2088,6 +2121,7 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-outline-danger"
+                            aria-label={`Delete product ${p.name}`}
                             onClick={() => update((d2) => { d2.products = d2.products.filter((x) => x.id !== p.id); })}
                           >
                             Delete
@@ -2190,6 +2224,7 @@ export default function Home() {
                             <button
                               type="button"
                               className="btn btn-sm btn-outline-danger"
+                              aria-label={`Delete bill ${b.number}`}
                               onClick={() => {
                                 if (guardLocked(b.date) || guardLocked(today)) return;
                                 update(
@@ -2246,6 +2281,7 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-outline-danger"
+                            aria-label={`Delete vendor ${v.name}`}
                             onClick={() => update((d2) => { d2.vendors = d2.vendors.filter((x) => x.id !== v.id); })}
                           >
                             Delete
@@ -2282,6 +2318,7 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-outline-danger"
+                            aria-label={`Delete expense ${e.description}`}
                             onClick={() => {
                               if (guardLocked(e.date) || guardLocked(today)) return;
                               update((d2) => {
@@ -2349,6 +2386,7 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-outline-danger"
+                            aria-label={`Delete account ${a.code} ${a.name}`}
                             onClick={() => update((d2) => { d2.accounts = d2.accounts.filter((x) => x.id !== a.id); })}
                           >
                             Delete
@@ -2541,6 +2579,7 @@ export default function Home() {
                         <button
                           type="button"
                           className="btn btn-sm btn-outline-danger"
+                          aria-label={`Delete transaction ${t.description}`}
                           onClick={() => {
                             if (guardLocked(t.date) || guardLocked(today)) return;
                             update((d2) => {
@@ -2619,6 +2658,7 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-outline-danger"
+                            aria-label={`Delete employee ${e.name}`}
                             onClick={() => update((d2) => { d2.employees = d2.employees.filter((x) => x.id !== e.id); })}
                           >
                             Delete
@@ -2790,6 +2830,7 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-outline-danger"
+                            aria-label={`Delete pay run ${run.period}`}
                             onClick={() => update((d2) => { d2.payRuns = d2.payRuns.filter((x) => x.id !== run.id); })}
                           >
                             Delete
@@ -2854,7 +2895,7 @@ export default function Home() {
                         </dd>
                         <dt className="col-7">Remittance due</dt>
                         <dd className="col-5 text-end">
-                          {run.remittanceDue ?? remittanceDueDate(run.date)} (15th of the month after the pay date)
+                          {dateLabel(run.remittanceDue ?? remittanceDueDate(run.date))} (15th of the month after the pay date)
                         </dd>
                       </dl>
                     )}
@@ -2907,7 +2948,7 @@ export default function Home() {
                               <td className="text-end">{fmt(round2(t.fedTax + t.provTax))}</td>
                               <td className="text-end">{fmt(round2(t.employerCpp + t.employerEi))}</td>
                               <td className="text-end fw-bold">{fmt(t.totalRemittance)}</td>
-                              <td className="text-end">{r.remittanceDue ?? remittanceDueDate(r.date)}</td>
+                              <td className="text-end">{dateLabel(r.remittanceDue ?? remittanceDueDate(r.date))}</td>
                             </tr>
                           );
                         })}
@@ -2991,6 +3032,7 @@ export default function Home() {
                                   <button
                                     type="button"
                                     className="btn btn-sm btn-outline-danger"
+                                    aria-label={`Delete budget ${b.accountCode} ${b.period} ${b.year}`}
                                     onClick={() =>
                                       update((d2) => {
                                         d2.details.budgets = (d2.details.budgets ?? []).filter((x) => x.id !== b.id);
@@ -3129,6 +3171,7 @@ export default function Home() {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-outline-danger"
+                                aria-label={`Delete scenario ${s.name}`}
                                 onClick={() =>
                                   update((d2) => {
                                     d2.details.scenarios = (d2.details.scenarios ?? []).filter((x) => x.id !== s.id);
@@ -3464,7 +3507,7 @@ export default function Home() {
                               <span className="small">
                                 <strong>{r.description}</strong> · {fmt(r.amount)} · {r.frequency} · {r.occurrences}×
                                 <span className="text-muted d-block">
-                                  Last {r.lastDate} · next expected {r.nextDate} → {r.account}
+                                  Last {dateLabel(r.lastDate)} · next expected {dateLabel(r.nextDate)} → {r.account}
                                 </span>
                               </span>
                               <button
@@ -3486,7 +3529,7 @@ export default function Home() {
                                         { date: r.nextDate, description: r.description, account: bankLabel(d2), debit: 0, credit: r.amount, ref: t.id },
                                       ]);
                                     }
-                                  }, `Posted recurring entry for ${r.nextDate} — ${fmt(r.amount)}.`);
+                                  }, `Posted recurring entry for ${dateLabel(r.nextDate)} — ${fmt(r.amount)}.`);
                                 }}
                               >
                                 Create next entry
@@ -3520,11 +3563,11 @@ export default function Home() {
                           return (
                             <li key={line.id} className="list-group-item px-0">
                               <div className="small">
-                                <strong>{line.description}</strong> · {line.date} · <span className={line.amount >= 0 ? "text-success" : "text-danger"}>{fmt(line.amount)}</span>
+                                <strong>{line.description}</strong> · {dateLabel(line.date)} · <span className={line.amount >= 0 ? "text-success" : "text-danger"}>{fmt(line.amount)}</span>
                                 <span className="text-muted d-block">{statementName}</span>
                                 {best && bestEntry ? (
                                   <span className="d-block">
-                                    Suggested: {bestEntry.description} ({bestEntry.date}, {fmt(round2(bestEntry.debit - bestEntry.credit))}) —{" "}
+                                    Suggested: {bestEntry.description} ({dateLabel(bestEntry.date)}, {fmt(round2(bestEntry.debit - bestEntry.credit))}) —{" "}
                                     <span className={`badge ${best.confidence === "high" ? "bg-success" : "bg-warning text-dark"}`}>{best.confidence}</span>{" "}
                                     <span className="text-muted">{best.reason}</span>
                                   </span>
@@ -3723,7 +3766,7 @@ export default function Home() {
               <>
                 <div className="alert alert-light border d-flex justify-content-between align-items-center flex-wrap gap-2">
                   <span>
-                    Period <strong>{recPeriod}</strong> — reconciliation status:{" "}
+                    Period <strong>{monthLabel(recPeriod + "-01")}</strong> — reconciliation status:{" "}
                     <span
                       className={`badge ${
                         reconStatusForPeriod(recPeriod) === "reconciled"
@@ -3767,7 +3810,7 @@ export default function Home() {
                               <option value="">Choose a statement…</option>
                               {bankStatements.map((s) => (
                                 <option key={s.id} value={s.id}>
-                                  {s.name} — {s.lines.length} lines, imported {s.importedAt || "—"}
+                                  {s.name} — {s.lines.length} lines, imported {s.importedAt ? dateLabel(s.importedAt) : "—"}
                                 </option>
                               ))}
                             </select>
@@ -3869,22 +3912,34 @@ export default function Home() {
                                         </td>
                                         <td>
                                           {line.status === "matched" ? (
-                                            <button
-                                              type="button"
-                                              className="btn btn-sm btn-outline-secondary"
-                                              onClick={() =>
-                                                update((d2) => {
-                                                  const st = (d2.details.bankStatements ?? []).find((s) => s.id === recStmt.id);
-                                                  const ln = st?.lines.find((x) => x.id === line.id);
-                                                  if (ln) {
-                                                    ln.status = "unmatched";
-                                                    ln.matchedLedgerId = undefined;
-                                                  }
-                                                }, "Match removed — line is unmatched again.")
-                                              }
-                                            >
-                                              Unmatch
-                                            </button>
+                                            <span className="d-flex gap-1">
+                                              <button
+                                                type="button"
+                                                className="btn btn-sm btn-outline-secondary"
+                                                onClick={() =>
+                                                  update((d2) => {
+                                                    const st = (d2.details.bankStatements ?? []).find((s) => s.id === recStmt.id);
+                                                    const ln = st?.lines.find((x) => x.id === line.id);
+                                                    if (ln) {
+                                                      ln.status = "unmatched";
+                                                      ln.matchedLedgerId = undefined;
+                                                    }
+                                                  }, "Match removed — line is unmatched again.")
+                                                }
+                                              >
+                                                Unmatch
+                                              </button>
+                                              {line.matchedLedgerId && (
+                                                <button
+                                                  type="button"
+                                                  className="btn btn-sm btn-outline-secondary"
+                                                  title="Learn a rule from this line, so the next time this payee appears it auto-categorises"
+                                                  onClick={() => createRuleFromMatch(line.description, line.matchedLedgerId as string)}
+                                                >
+                                                  Create rule
+                                                </button>
+                                              )}
+                                            </span>
                                           ) : (
                                             <span className="d-flex gap-1">
                                               <select
@@ -3919,6 +3974,15 @@ export default function Home() {
                                                 }}
                                               >
                                                 Match
+                                              </button>
+                                              <button
+                                                type="button"
+                                                className="btn btn-sm btn-outline-secondary"
+                                                disabled={!manualMatchSel[line.id]}
+                                                title={manualMatchSel[line.id] ? "Learn a rule from this line and the ledger entry you picked" : "Pick a ledger entry first"}
+                                                onClick={() => createRuleFromMatch(line.description, manualMatchSel[line.id])}
+                                              >
+                                                Create rule
                                               </button>
                                             </span>
                                           )}
@@ -3969,7 +4033,7 @@ export default function Home() {
                                     if (i >= 0) list[i] = { ...rec, id: list[i].id };
                                     else list.push(rec);
                                     d2.details.reconRecords = list;
-                                  }, `Bank reconciliation for ${recPeriod} recorded — difference $0.00.`)
+                                  }, `Bank reconciliation for ${monthLabel(recPeriod + "-01")} recorded — difference $0.00.`)
                                 }
                               >
                                 Mark bank reconciled
@@ -4033,7 +4097,7 @@ export default function Home() {
                               upsert("ar", recArDiff, openInvoices.length);
                               upsert("ap", recApDiff, openBills.length);
                               d2.details.reconRecords = list;
-                            }, `AR/AP tie-out for ${recPeriod} recorded.`)
+                            }, `AR/AP tie-out for ${monthLabel(recPeriod + "-01")} recorded.`)
                           }
                         >
                           Save AR / AP tie-out
@@ -4046,7 +4110,7 @@ export default function Home() {
                       <div className="card-body">
                         <h3 className="h6">Income &amp; expense tie-out</h3>
                         <p className="text-muted small">
-                          Every income and expense entry in {recPeriod} must trace to a source document — invoice,
+                          Every income and expense entry in {monthLabel(recPeriod + "-01")} must trace to a source document — invoice,
                           bill, receipt, journal entry or pay run. Nothing reaches a report without a traceable source.
                         </p>
                         <dl className="row mb-0">
@@ -4090,7 +4154,7 @@ export default function Home() {
                               if (i >= 0) list[i] = { ...rec, id: list[i].id };
                               else list.push(rec);
                               d2.details.reconRecords = list;
-                            }, `Income/expense tie-out for ${recPeriod} recorded.`)
+                            }, `Income/expense tie-out for ${monthLabel(recPeriod + "-01")} recorded.`)
                           }
                         >
                           Save income / expense tie-out
@@ -4109,7 +4173,7 @@ export default function Home() {
                     </p>
                     <div className="row g-3">
                       <div className="col-md-6">
-                        <h4 className="h6 small fw-bold">Sales tax return — {recPeriod}</h4>
+                        <h4 className="h6 small fw-bold">Sales tax return — {monthLabel(recPeriod + "-01")}</h4>
                         <dl className="row mb-0 small">
                           <dt className="col-7">Sales tax collected on sales ({provinceTaxMode.label})</dt>
                           <dd className="col-5 text-end">{fmt(hstCollected)}</dd>
@@ -4171,7 +4235,7 @@ export default function Home() {
                         </table>
                       </div>
                       <div className="col-md-6">
-                        <h4 className="h6 small fw-bold">Budget variance — {recPeriod}</h4>
+                        <h4 className="h6 small fw-bold">Budget variance — {monthLabel(recPeriod + "-01")}</h4>
                         {budgets.filter((b) => {
                           const [s, e] = budgetRange(b);
                           return s.slice(0, 7) === recPeriod || (b.period === "annual" && Number(s.slice(0, 4)) === Number(recPeriod.slice(0, 4)));
@@ -4251,7 +4315,7 @@ export default function Home() {
                                     lk.unlockedAt = today;
                                     lk.unlockLog.push({ at: today, reason: unlockReason.trim() });
                                     d2.details.periodLocks = locks;
-                                  }, `Period ${recPeriod} unlocked — reason logged.`);
+                                  }, `Period ${monthLabel(recPeriod + "-01")} unlocked — reason logged.`);
                                   setUnlockReason("");
                                 }}
                               >
@@ -4272,7 +4336,7 @@ export default function Home() {
                                 const locks = d2.details.periodLocks ?? [];
                                 locks.push({ period: recPeriod, lockedAt: today, unlockLog: [] });
                                 d2.details.periodLocks = locks;
-                              }, `Period ${recPeriod} locked.`)
+                              }, `Period ${monthLabel(recPeriod + "-01")} locked.`)
                             }
                           >
                             Lock {recPeriod || "period"}
@@ -5691,7 +5755,7 @@ function OcrReviewModal({
 
   return (
     <div className="modal-backdrop-custom no-print" role="presentation" style={{ zIndex: 1070 }}>
-      <div className="modal-card wide p-4" role="dialog" aria-modal="true" aria-label="Review what was read from the image" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card wide p-4" role="dialog" aria-modal="true" aria-label="Review what was read from the image" onClick={(e) => e.stopPropagation()} onChange={() => { if (err) setErr(""); }}>
         <div className="d-flex justify-content-between align-items-start mb-2">
           <h2 className="h5 mb-0">Review what was read — nothing is saved yet</h2>
           <button type="button" className="btn-close" aria-label="Close" onClick={onClose} />
@@ -5712,57 +5776,57 @@ function OcrReviewModal({
           <div className="col-md-8">
             <div className="row g-2">
               <div className="col-md-6">
-                <label className="form-label">{partyLabel} <ConfBadge c={parsed.vendor.confidence} /></label>
-                <select className="form-select mb-1" value={partySel} onChange={(e) => setPartySel(e.target.value)}>
+                <label className="form-label" htmlFor="ocr-party">{partyLabel} <ConfBadge c={parsed.vendor.confidence} /></label>
+                <select id="ocr-party" className="form-select mb-1" value={partySel} onChange={(e) => setPartySel(e.target.value)}>
                   {parties.map((p) => (
                     <option key={p.id} value={p.id}>{p.name}</option>
                   ))}
                   <option value="__new__">+ New {partyLabel.toLowerCase()}…</option>
                 </select>
                 {partySel === "__new__" && (
-                  <input className="form-control" value={partyName} onChange={(e) => setPartyName(e.target.value)} placeholder={`${partyLabel} name`} />
+                  <input id="ocr-party-name" aria-label={`${partyLabel} name`} className="form-control" value={partyName} onChange={(e) => setPartyName(e.target.value)} placeholder={`${partyLabel} name`} />
                 )}
                 {partySel !== "__new__" && <small className="text-muted">Will use the existing {partyLabel.toLowerCase()}.</small>}
               </div>
               <div className="col-md-6">
-                <label className="form-label">Document number <ConfBadge c={parsed.number.confidence} /></label>
-                <input className="form-control" value={number} onChange={(e) => setNumber(e.target.value)} placeholder="e.g. INV-1234" />
+                <label className="form-label" htmlFor="ocr-number">Document number <ConfBadge c={parsed.number.confidence} /></label>
+                <input id="ocr-number" className="form-control" value={number} onChange={(e) => setNumber(e.target.value)} placeholder="e.g. INV-1234" />
                 <small className="text-muted">{isBill ? "Saved at the start of the description." : "The app numbers invoices itself; the document number is kept with the image."}</small>
               </div>
               <div className="col-md-6">
-                <label className="form-label">Date <ConfBadge c={parsed.date.confidence} /></label>
-                <input type="date" className="form-control" value={date} onChange={(e) => setDate(e.target.value)} />
+                <label className="form-label" htmlFor="ocr-date">Date <ConfBadge c={parsed.date.confidence} /></label>
+                <input id="ocr-date" type="date" className="form-control" value={date} onChange={(e) => setDate(e.target.value)} />
                 {parsed.date.note && <small className="text-warning d-block">{parsed.date.note}</small>}
               </div>
               <div className="col-md-6">
-                <label className="form-label">Due date <ConfBadge c={parsed.dueDate.confidence} /></label>
-                <input type="date" className="form-control" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
+                <label className="form-label" htmlFor="ocr-due-date">Due date <ConfBadge c={parsed.dueDate.confidence} /></label>
+                <input id="ocr-due-date" type="date" className="form-control" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
               </div>
               <div className="col-12">
-                <label className="form-label">Description</label>
-                <input className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} />
+                <label className="form-label" htmlFor="ocr-description">Description</label>
+                <input id="ocr-description" className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} />
               </div>
               {isBill ? (
                 <div className="col-md-6">
-                  <label className="form-label">Subtotal (before HST) <ConfBadge c={parsed.subtotal.confidence} /></label>
-                  <input type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => setSubtotalStr(e.target.value)} />
+                  <label className="form-label" htmlFor="ocr-subtotal">Subtotal (before HST) <ConfBadge c={parsed.subtotal.confidence} /></label>
+                  <input id="ocr-subtotal" type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => setSubtotalStr(e.target.value)} />
                 </div>
               ) : (
                 <div className="col-12">
-                  <label className="form-label">Line items <ConfBadge c={parsed.lines.length > 0 ? "medium" : "low"} /></label>
+                  <label className="form-label" htmlFor="ocr-line-items">Line items <ConfBadge c={parsed.lines.length > 0 ? "medium" : "low"} /></label>
                   {lines.map((l, i) => (
                     <div className="row g-2 mb-2" key={i}>
                       <div className="col-6">
-                        <input className="form-control" placeholder="Description" value={l.desc} onChange={(e) => setLine(i, { desc: e.target.value })} />
+                        <input aria-label={`Line ${i + 1} description`} className="form-control" placeholder="Description" value={l.desc} onChange={(e) => setLine(i, { desc: e.target.value })} />
                       </div>
                       <div className="col-2">
-                        <input type="number" min="0" step="1" className="form-control" placeholder="Qty" value={l.qty} onChange={(e) => setLine(i, { qty: parseFloat(e.target.value) || 0 })} />
+                        <input aria-label={`Line ${i + 1} quantity`} type="number" min="0" step="1" className="form-control" placeholder="Qty" value={l.qty} onChange={(e) => setLine(i, { qty: parseFloat(e.target.value) || 0 })} />
                       </div>
                       <div className="col-3">
-                        <input type="number" min="0" step="0.01" className="form-control" placeholder="Rate" value={l.rate} onChange={(e) => setLine(i, { rate: parseFloat(e.target.value) || 0 })} />
+                        <input aria-label={`Line ${i + 1} rate`} type="number" min="0" step="0.01" className="form-control" placeholder="Rate" value={l.rate} onChange={(e) => setLine(i, { rate: parseFloat(e.target.value) || 0 })} />
                       </div>
                       <div className="col-1 d-flex align-items-center">
-                        <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))} disabled={lines.length <= 1} aria-label="Remove line">×</button>
+                        <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))} disabled={lines.length <= 1} aria-label={`Remove line ${i + 1}${l.desc ? `: ${l.desc}` : ""}`}>×</button>
                       </div>
                     </div>
                   ))}
@@ -5770,12 +5834,12 @@ function OcrReviewModal({
                 </div>
               )}
               <div className="col-md-6">
-                <label className="form-label">Amount already paid</label>
-                <input type="number" min="0" step="0.01" className="form-control" value={amountPaidStr} onChange={(e) => setAmountPaidStr(e.target.value)} placeholder="0.00" />
+                <label className="form-label" htmlFor="ocr-paid">Amount already paid</label>
+                <input id="ocr-paid" type="number" min="0" step="0.01" className="form-control" value={amountPaidStr} onChange={(e) => setAmountPaidStr(e.target.value)} placeholder="0.00" />
               </div>
               <div className="col-md-6">
-                <label className="form-label">Payment method</label>
-                <input className="form-control" value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} placeholder="e.g. Visa, Interac, cash" />
+                <label className="form-label" htmlFor="ocr-method">Payment method</label>
+                <input id="ocr-method" className="form-control" value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} placeholder="e.g. Visa, Interac, cash" />
                 <small className="text-muted">Kept as a note on the description — mark the record paid from the list when ready.</small>
               </div>
             </div>
@@ -6076,7 +6140,7 @@ function StatementImportModal({
                   {rows.map((r) => (
                     <tr key={r.id} className={r.selected ? "" : "opacity-50"}>
                       <td>
-                        <input type="checkbox" checked={r.selected} onChange={(e) => setRow(r.id, { selected: e.target.checked })} aria-label="Import this row" />
+                        <input type="checkbox" checked={r.selected} onChange={(e) => setRow(r.id, { selected: e.target.checked })} aria-label={`Import this row: ${r.description}`} />
                       </td>
                       <td><input type="date" className="form-control form-control-sm" value={r.date} onChange={(e) => setRow(r.id, { date: e.target.value })} /></td>
                       <td><input className="form-control form-control-sm" value={r.description} onChange={(e) => setRow(r.id, { description: e.target.value })} /></td>
@@ -6616,7 +6680,7 @@ function ImportRecordsModal({
                   return (
                     <tr key={i} className={c.selected ? "" : "opacity-50"}>
                       <td>
-                        <input type="checkbox" checked={c.selected} onChange={(e) => setCand(i, { selected: e.target.checked })} aria-label="Import this row" />
+                        <input type="checkbox" checked={c.selected} onChange={(e) => setCand(i, { selected: e.target.checked })} aria-label={`Import this record: ${c.description}`} />
                       </td>
                       <td>
                         <select className="form-select form-select-sm" value={c.kind} onChange={(e) => setCand(i, { kind: e.target.value as CandidateKind })}>
@@ -6748,7 +6812,7 @@ function CustomerForm({ initial, onSave, onClose }: { initial?: Customer; onSave
     onSave({ id: initial?.id ?? uid("c"), name: name.trim(), email: email.trim(), phone: phone.trim(), address: address.trim() });
   };
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <F label="Customer name *" error={err}>
         <input className={`form-control ${err ? "is-invalid" : ""}`} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
       </F>
@@ -6781,7 +6845,7 @@ function VendorForm({ initial, onSave, onClose }: { initial?: Vendor; onSave: (v
     onSave({ id: initial?.id ?? uid("v"), name: name.trim(), email: email.trim(), phone: phone.trim(), category: category.trim() });
   };
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <F label="Vendor name *" error={err}>
         <input className={`form-control ${err ? "is-invalid" : ""}`} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
       </F>
@@ -6819,7 +6883,7 @@ function ProductForm({ initial, province, onSave, onClose }: { initial?: Product
     onSave({ id: initial?.id ?? uid("p"), name: name.trim(), description: description.trim(), price: round2(p), taxable });
   };
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <F label="Product / service name *" error={err}>
         <input className={`form-control ${err ? "is-invalid" : ""}`} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
       </F>
@@ -6854,7 +6918,7 @@ function AccountForm({ initial, onSave, onClose }: { initial?: Account; onSave: 
     onSave({ id: initial?.id ?? uid("a"), code: code.trim(), name: name.trim(), type });
   };
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <F label="Account code *" error={err}>
         <input className={`form-control ${err ? "is-invalid" : ""}`} value={code} onChange={(e) => setCode(e.target.value)} placeholder="e.g. 5500" autoFocus />
       </F>
@@ -6915,7 +6979,7 @@ function BudgetForm({
     setErr("");
   };
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <div className="row g-2">
         <div className="col-md-6">
           <F label="Account">
@@ -7076,7 +7140,7 @@ function JournalForm({
     onSave({ date: date || today, description: description.trim(), lines: parsed });
   };
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <F label="Description *" error={err}>
         <input className={`form-control ${err ? "is-invalid" : ""}`} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="e.g. Year-end accrual" autoFocus />
       </F>
@@ -7232,12 +7296,12 @@ function RevScheduleForm({
     );
   }
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <F label="Invoice *" error={err}>
         <select className="form-select" value={invoiceId} onChange={(e) => setInvoiceId(e.target.value)}>
           {invoices.map((i) => (
             <option key={i.id} value={i.id}>
-              {i.number} — {fmt(i.subtotal)} revenue · {i.date}
+              {i.number} — {fmt(i.subtotal)} revenue · {dateLabel(i.date)}
             </option>
           ))}
         </select>
@@ -7352,6 +7416,7 @@ function CategoriesCard({
                   <button
                     type="button"
                     className="btn btn-sm btn-outline-danger"
+                    aria-label={`Delete revenue category ${c.name}`}
                     onClick={() => onChange(revenueCategories.filter((_, j) => j !== i), expenseCategories)}
                   >
                     Delete
@@ -7383,6 +7448,7 @@ function CategoriesCard({
                   <button
                     type="button"
                     className="btn btn-sm btn-outline-danger"
+                    aria-label={`Delete expense category ${c.name}`}
                     onClick={() => onChange(revenueCategories, expenseCategories.filter((_, j) => j !== i))}
                   >
                     Delete
@@ -7778,14 +7844,14 @@ function CustomReportBuilder({
                     <strong>{r.name}</strong>{" "}
                     <small className="text-muted">
                       {r.type === "pl" ? "Profit & loss" : r.type === "bs" ? "Balance sheet" : r.type === "cashflow" ? "Cash flow" : r.type === "trial" ? "Trial balance" : "Custom"}
-                      {r.startDate || r.endDate ? ` · ${r.startDate || "…"} → ${r.endDate || "…"}` : " · all dates"} · grouped by {r.groupBy}
+                      {r.startDate || r.endDate ? ` · ${r.startDate ? dateLabel(r.startDate) : "…"} → ${r.endDate ? dateLabel(r.endDate) : "…"}` : " · all dates"} · grouped by {r.groupBy}
                     </small>
                   </span>
                   <span className="text-nowrap">
                     <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => load(r)}>
                       Load
                     </button>
-                    <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => onDeleteReport(r.id)}>
+                    <button type="button" className="btn btn-sm btn-outline-danger" aria-label={`Delete report ${r.name}`} onClick={() => onDeleteReport(r.id)}>
                       Delete
                     </button>
                   </span>
@@ -7837,7 +7903,7 @@ function EmployeeForm({ initial, onSave, onClose }: { initial?: Employee; onSave
     });
   };
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <F label="Full name *" error={err}>
         <input className={`form-control ${err ? "is-invalid" : ""}`} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
       </F>
@@ -7980,7 +8046,7 @@ function InvoiceForm({
   };
   return (
     <>
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       {locked && (
         <div className="alert alert-warning">
           This invoice is already paid, so its amounts are locked. Delete it to reverse it, then create a new one.
@@ -8116,7 +8182,7 @@ function InvoiceForm({
                 className="btn btn-sm btn-outline-danger"
                 onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))}
                 disabled={locked || lines.length <= 1}
-                aria-label="Remove line"
+                aria-label={`Remove line ${i + 1}${l.desc ? `: ${l.desc}` : ""}`}
               >
                 ×
               </button>
@@ -8223,7 +8289,7 @@ function RecordPaymentForm({
     onSave(amount, date || today);
   };
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <p className="text-muted small">
         Invoice {invoice.number} — total {fmt(invoice.total)}
         {(invoice.amountPaid ?? 0) > 0 ? ` · already paid ${fmt(invoice.amountPaid ?? 0)}` : ""} ·{" "}
@@ -8334,7 +8400,7 @@ function BillForm({
   };
   return (
     <>
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       {locked && (
         <div className="alert alert-warning">
           This bill is already paid, so its amounts are locked. Delete it to reverse it, then create a new one.
@@ -8449,7 +8515,7 @@ function ExpenseForm({
     onSave({ date: d, description: description.trim(), category: category.trim(), amount: round2(amt), account });
   };
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <F label="Description *" error={err}>
         <input className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} autoFocus />
       </F>
@@ -8522,7 +8588,7 @@ function TxnForm({
     onSave({ date: d, description: description.trim(), amount: round2(amt), kind, category: category.trim(), account: account || accounts[0] || "" });
   };
   return (
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
       <F label="Description *" error={err}>
         <input className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="e.g. Client payment, Office rent" autoFocus />
       </F>
