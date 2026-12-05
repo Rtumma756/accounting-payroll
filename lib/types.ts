@@ -576,8 +576,10 @@ export function round2(n: number): number {
 export function fmt(n: number): string {
   // Round through round2 first: a value like -0.001 would otherwise
   // format as "$-0.00". After rounding, -0 is normalized to 0.
+  // Negatives read "-$1,229.00" (sign before the $), never "$-1,229.00".
   const v = round2(n);
-  return "$" + v.toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const sign = v < 0 ? "-" : "";
+  return sign + "$" + Math.abs(v).toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 export function uid(prefix: string): string {

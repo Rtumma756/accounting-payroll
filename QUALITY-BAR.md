@@ -7,13 +7,56 @@ navigation, mobile. Every item is covered by the regression suite in
 `tests/regression/`, and no fix or update ships unless the suite is
 green. Items that can only be proven on his phone are marked
 **phone test** — they are never claimed verified from a desktop check.
-Last updated: Dec 3, 2026.
+Last updated: Dec 5, 2026.
 
 Live: https://accounting-payroll.vercel.app
 Repo: `~/workspace/accounting-payroll/repo` (origin `Rtumma756/accounting-payroll`,
-HEAD `35992ae` at time of writing). Note: `~/workspace/accounting-payroll-vercel`
+HEAD `e9ad8c2` at time of writing). Note: `~/workspace/accounting-payroll-vercel`
 is a stale clone — its HEAD (`1941a9e`) predates the Dec 3 Phases 1–3 work
 and does not contain it. Do not work there.
+
+## Quality benchmark (user, Dec 5, 2026 — standing, applies to ALL builds)
+
+The ChatGPT "Matter financial intelligence" dashboard (see
+`~/workspace/docketca/DOCKETCA-MATTER-PAGE-REVIEW.md` and
+`~/workspace/docketca/DOCKETCA-FINANCIAL-INTELLIGENCE.md`) is the quality
+bar for every screen, dashboard, report and transition in this app:
+
+1. **Clean typography and hierarchy, generous spacing, restrained
+   colour** — one accent + muted neutrals; colour is never the only
+   signal (status pills, variance and forecast flags always carry text
+   or a sign as well).
+2. **A visible value on every bar and segment** — a progress bar or
+   chart bar with no readable number next to it fails the bar.
+3. **Axes with units** — every chart axis is labelled with its unit
+   ($, %, hours); bare gridlines are not an axis.
+4. **Every label fully legible at 390px** — no truncated labels, no
+   dropped chart labels, no clipped pills, no clipped date placeholders,
+   no document overflow (0px at 390px on every tab).
+5. **Every figure computed live from the underlying data** — never a
+   hard-coded showcase number. Opening balances are starting balances,
+   not receipts: they are excluded from the cash-flow chart and the
+   Planning forecast (demo: Nov 2026 operating in $31,301.00 / out
+   $26,518.10; the $75,217.10 opening balance is not counted as income).
+6. **Negative money reads "-$1,229.00"** (sign before the $), never
+   "$-1,229.00".
+7. **Smooth transitions between screens and states** — tab sections
+   fade in on switch; modals and toasts keep their slide-in.
+
+Dec 5, 2026 audit gaps, fixed + live (see the regression suite section
+below for the checks that hold them): the cash-flow chart rendered its
+labels ~8px tall at 390px with the In/Out values colliding on the bars
+and no y-axis units (rewritten as a container-measured SVG with pixel
+fonts, $ tick labels, compact "$31K" bar labels with a halo, exact
+values in tooltips); the Overview and Revenue progress bars carried no
+visible value (each now shows its %); the Recon aging table overflowed
+390px by 3px and the Reports T4 table by 11px (both now wrapped in
+`.table-responsive`); the cash-balance card promised a "monthly net
+cash trend" the sparkline could not draw with one month of data
+(caption now conditional); the Setup date inputs clipped "YYYY-MM-DD"
+in narrow half-width pairs (pairs now stack on phones); the forecast
+projected the one-off opening balance as recurring monthly inflow
+(excluded, see item 5 above).
 
 ## Accounting core (never drop)
 
@@ -217,9 +260,15 @@ asserts the money math, the tax rates, the remittance date, the Meals
 mapping, the deep-link resolver, the 14-account guest chart and the
 balanced demo ledger; it statically checks the app shell still wires
 the palette, guest IndexedDB persistence, backup download and modal
-reset; and it smoke-checks the live site (homepage 200, and the
-`?tab=sales&invoice=INV-1001` deep link 200). `tests/regression/CHECKLIST.md`
+reset; it asserts the Dec 5 benchmark wiring — `fmt` negative form,
+operating cash-flow derivation excluding opening balances, the
+container-measured chart with $ axis labels, visible % on every
+progress bar, the two `.table-responsive` wraps, stacked Setup pairs
+and the section fade-in; and it smoke-checks the live site (homepage
+200, and the `?tab=sales&invoice=INV-1001` deep link 200).
+`tests/regression/CHECKLIST.md`
 maps every item above to its automated check or its phone-test step.
+(79 checks as of Dec 5, 2026.)
 
 ## Still untested — do not claim verified
 

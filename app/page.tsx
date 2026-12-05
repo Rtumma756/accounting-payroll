@@ -343,42 +343,103 @@ function Sparkline({ data, color = "#14608a", width = 120, height = 32 }: { data
   );
 }
 
+/** Compact money for chart labels: "$107K" instead of "$106,518.10".
+    Full values stay in the <title> tooltips and in the tables below the
+    chart — the bar label only has to be readable at a glance. */
+function fmtCompact(n: number): string {
+  const v = round2(n);
+  if (v === 0) return "$0";
+  const abs = Math.abs(v);
+  if (abs >= 1000) return `${v < 0 ? "-" : ""}$${(abs / 1000).toLocaleString("en-CA", { maximumFractionDigits: 1 })}K`;
+  return fmt(v);
+}
+
+/** Cash-flow chart, money in vs money out by month.
+ *
+ * Benchmark (DocketCA "Matter financial intelligence", Dec 5, 2026):
+ * every bar needs a legible label at 390px and every axis needs units.
+ * The old chart used a fixed 640-wide viewBox scaled down by CSS, so at
+ * 390px its text rendered ~8px tall and the In/Out value labels collided
+ * on top of each other and the bars. This version measures its own
+ * container (ResizeObserver, same mount-then-measure pattern as the
+ * `today` placeholder) and draws in real pixels, so fonts stay 11px at
+ * any width; the y-axis carries $ tick labels, and value labels get a
+ * background-coloured halo (paint-order stroke) so red text never sits
+ * unreadably on the green bar. */
 function CashFlowChart({ data }: { data: { month: string; inn: number; out: number }[] }) {
-  const W = 640;
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [w, setW] = useState(640);
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const measure = () => setW(Math.max(280, Math.round(el.getBoundingClientRect().width)));
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const H = 220;
-  const PAD = 36;
+  const PAD_L = 48; // room for the $ axis labels
+  const PAD_R = 10;
+  const PAD_T = 18; // room for the value label above the tallest bar
+  const PAD_B = 26; // room for the month labels
+  const plotW = w - PAD_L - PAD_R;
+  const plotH = H - PAD_T - PAD_B;
   const max = Math.max(...data.flatMap((d) => [d.inn, d.out]), 1);
-  const bw = (W - PAD * 2) / data.length;
-  const barW = Math.min(34, bw / 2 - 6);
-  const y = (v: number) => H - PAD - (v / max) * (H - PAD * 2);
+  const y = (v: number) => PAD_T + plotH - (v / max) * plotH;
+  const slotW = plotW / data.length;
+  const barW = Math.max(4, Math.min(30, slotW / 2 - 6));
+  // With many months the month labels would collide — show every nth.
+  const labelEvery = Math.max(1, Math.ceil(data.length / 6));
+  const totalIn = round2(data.reduce((s, d) => s + d.inn, 0));
+  const totalOut = round2(data.reduce((s, d) => s + d.out, 0));
+  const halo = { paintOrder: "stroke" as const, stroke: "var(--bs-body-bg)", strokeWidth: 3, strokeLinejoin: "round" as const };
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="w-100" role="img" aria-label="Cash flow chart, money in versus money out by month">
-      {[0.25, 0.5, 0.75, 1].map((f) => (
-        <line key={f} x1={PAD} x2={W - PAD} y1={y(max * f)} y2={y(max * f)} stroke="var(--bs-border-color)" strokeWidth="1" />
-      ))}
-      {data.map((d, i) => {
-        const x = PAD + i * bw + bw / 2;
-        return (
-          <g key={d.month}>
-            <rect x={x - barW - 3} y={y(d.inn)} width={barW} height={H - PAD - y(d.inn)} fill="#198754" rx="3">
-              <title>{`In: ${fmt(d.inn)}`}</title>
-            </rect>
-            <rect x={x + 3} y={y(d.out)} width={barW} height={H - PAD - y(d.out)} fill="#dc3545" rx="3">
-              <title>{`Out: ${fmt(d.out)}`}</title>
-            </rect>
-            <text x={x} y={H - 12} textAnchor="middle" fontSize="11" fill="var(--app-muted)">
-              {monthLabel(d.month + "-01")}
-            </text>
-            <text x={x - barW / 2 - 3} y={y(d.inn) - 4} textAnchor="middle" fontSize="10" fill="#198754" fontWeight="700">
-              {fmt(d.inn)}
-            </text>
-            <text x={x + barW / 2 + 3} y={y(d.out) - 4} textAnchor="middle" fontSize="10" fill="#dc3545" fontWeight="700">
-              {fmt(d.out)}
+    <div ref={wrapRef}>
+      <svg
+        width={w}
+        height={H}
+        role="img"
+        aria-label={`Cash flow chart, money in versus money out by month. ${data.length} month${data.length === 1 ? "" : "s"}: in ${fmt(totalIn)}, out ${fmt(totalOut)}.`}
+      >
+        {[0, 0.25, 0.5, 0.75, 1].map((f) => (
+          <g key={f}>
+            <line x1={PAD_L} x2={w - PAD_R} y1={y(max * f)} y2={y(max * f)} stroke="var(--bs-border-color)" strokeWidth="1" />
+            <text x={PAD_L - 6} y={y(max * f) + 4} textAnchor="end" fontSize="11" fill="var(--app-muted)">
+              {fmtCompact(max * f)}
             </text>
           </g>
-        );
-      })}
-    </svg>
+        ))}
+        {data.map((d, i) => {
+          const x = PAD_L + i * slotW + slotW / 2;
+          return (
+            <g key={d.month}>
+              <rect x={x - barW - 3} y={y(d.inn)} width={barW} height={PAD_T + plotH - y(d.inn)} fill="#198754" rx="3">
+                <title>{`In: ${fmt(d.inn)}`}</title>
+              </rect>
+              <rect x={x + 3} y={y(d.out)} width={barW} height={PAD_T + plotH - y(d.out)} fill="#dc3545" rx="3">
+                <title>{`Out: ${fmt(d.out)}`}</title>
+              </rect>
+              {i % labelEvery === 0 && (
+                <text x={x} y={H - 8} textAnchor="middle" fontSize="11" fill="var(--app-muted)">
+                  {data.length > 4 ? monthLabel(d.month + "-01").split(" ")[0] : monthLabel(d.month + "-01")}
+                </text>
+              )}
+              {d.inn > 0 && (
+                <text x={x - barW / 2 - 3} y={y(d.inn) - 5} textAnchor="middle" fontSize="11" fill="#198754" fontWeight="700" style={halo}>
+                  {fmtCompact(d.inn)}
+                </text>
+              )}
+              {d.out > 0 && (
+                <text x={x + barW / 2 + 3} y={y(d.out) - 5} textAnchor="middle" fontSize="11" fill="#dc3545" fontWeight="700" style={halo}>
+                  {fmtCompact(d.out)}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </div>
   );
 }
 
@@ -1377,6 +1438,12 @@ export default function Home() {
     const byMonth = new Map<string, { inn: number; out: number }>();
     for (const l of ledger) {
       if (!isBankCode(l.account.split(" ")[0])) continue;
+      // Opening balances (ref OPEN) are the starting point of the books,
+      // not money received that month — counting them as "money in" made
+      // the demo's first month read $106,518.10 in (of which $75,217.10
+      // was the opening balance) and the forecast project that one-off
+      // $75k as recurring monthly inflow. Operating cash flow only.
+      if (l.ref === "OPEN") continue;
       const m = l.date.slice(0, 7);
       const cur = byMonth.get(m) ?? { inn: 0, out: 0 };
       cur.inn += l.debit;
@@ -1616,6 +1683,10 @@ export default function Home() {
     const months = new Map<string, { inn: number; out: number }>();
     for (const l of ledger) {
       if (!isBankCode(l.account.split(" ")[0])) continue;
+      // Same rule as the cash-flow chart: opening balances (ref OPEN)
+      // are not monthly receipts — including them made the forecast
+      // project a one-off $75k opening balance as recurring inflow.
+      if (l.ref === "OPEN") continue;
       const m = l.date.slice(0, 7);
       const cur = months.get(m) ?? { inn: 0, out: 0 };
       cur.inn += l.debit;
@@ -1907,7 +1978,9 @@ export default function Home() {
                     <div className="text-muted small">Cash balance</div>
                     <div className="h4 mb-0">{fmt(cash)}</div>
                     <Sparkline data={cashFlow.map((m) => round2(m.inn - m.out))} color="#198754" />
-                    <div className="text-muted small">Bank account (1000) · monthly net cash trend</div>
+                    <div className="text-muted small">
+                      {cashFlow.length >= 2 ? "Bank account (1000) · monthly net cash trend" : "Bank account (1000)"}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1920,9 +1993,12 @@ export default function Home() {
                       {nextRun ? `${nextRun.period} · gross ${fmt(nextRun.gross)} · ${nextRun.status}` : "No upcoming pay run"}
                     </div>
                     {nextRun && cash > 0 && (
-                      <div className="progress progress-thin mt-2" role="progressbar" aria-valuenow={Math.round((nextRun.net / cash) * 100)} aria-valuemin={0} aria-valuemax={100} aria-label="Next payroll as share of cash">
-                        <div className="progress-bar bg-warning" style={{ width: `${Math.min(100, (nextRun.net / cash) * 100)}%` }} />
-                      </div>
+                      <>
+                        <div className="progress progress-thin mt-2" role="progressbar" aria-valuenow={Math.round((nextRun.net / cash) * 100)} aria-valuemin={0} aria-valuemax={100} aria-label="Next payroll as share of cash">
+                          <div className="progress-bar bg-warning" style={{ width: `${Math.min(100, (nextRun.net / cash) * 100)}%` }} />
+                        </div>
+                        <div className="text-muted small mt-1">{Math.round((nextRun.net / cash) * 100)}% of cash</div>
+                      </>
                     )}
                   </div>
                 </div>
@@ -1934,9 +2010,12 @@ export default function Home() {
                     <div className="h4 mb-0">{fmt(cashBuffer)}</div>
                     <div className="text-muted small">Cash after open bills + next payroll</div>
                     {cash > 0 && (
-                      <div className="progress progress-thin mt-2" role="progressbar" aria-valuenow={Math.round(Math.max(0, Math.min(100, (cashBuffer / cash) * 100)))} aria-valuemin={0} aria-valuemax={100} aria-label="Cash buffer as share of cash">
-                        <div className="progress-bar bg-success" style={{ width: `${Math.max(0, Math.min(100, (cashBuffer / cash) * 100))}%` }} />
-                      </div>
+                      <>
+                        <div className="progress progress-thin mt-2" role="progressbar" aria-valuenow={Math.round(Math.max(0, Math.min(100, (cashBuffer / cash) * 100)))} aria-valuemin={0} aria-valuemax={100} aria-label="Cash buffer as share of cash">
+                          <div className="progress-bar bg-success" style={{ width: `${Math.max(0, Math.min(100, (cashBuffer / cash) * 100))}%` }} />
+                        </div>
+                        <div className="text-muted small mt-1">{Math.round(Math.max(0, Math.min(100, (cashBuffer / cash) * 100)))}% of cash left</div>
+                      </>
                     )}
                   </div>
                 </div>
@@ -1955,9 +2034,12 @@ export default function Home() {
                       const billed = round2(data.invoices.reduce((s, i) => s + i.total, 0));
                       const pct = billed > 0 ? Math.round(((billed - openInvTotal) / billed) * 100) : 0;
                       return (
-                        <div className="progress progress-thin mt-2" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Share of invoiced amounts collected">
-                          <div className="progress-bar" style={{ width: `${pct}%` }} />
-                        </div>
+                        <>
+                          <div className="progress progress-thin mt-2" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Share of invoiced amounts collected">
+                            <div className="progress-bar" style={{ width: `${pct}%` }} />
+                          </div>
+                          <div className="text-muted small mt-1">{pct}% collected</div>
+                        </>
                       );
                     })()}
                   </div>
@@ -3580,7 +3662,7 @@ export default function Home() {
                       </div>
                       <div className="text-end">
                         <div>
-                          Earned <strong>{fmt(earned)}</strong> · Unearned <strong>{fmt(unearned)}</strong>
+                          Earned <strong>{fmt(earned)}</strong> · Unearned <strong>{fmt(unearned)}</strong> · {pct}% recognised
                         </div>
                         <div className="progress progress-thin mt-1" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Revenue recognised">
                           <div className="progress-bar bg-success" style={{ width: `${pct}%` }} />
@@ -4583,36 +4665,38 @@ export default function Home() {
                       </div>
                       <div className="col-md-6">
                         <h4 className="h6 small fw-bold">AR / AP aging</h4>
-                        <table className="table table-sm mb-0">
-                          <thead>
-                            <tr>
-                              <th></th>
-                              <th className="text-end">Current</th>
-                              <th className="text-end">1–30d</th>
-                              <th className="text-end">31–60d</th>
-                              <th className="text-end">61–90d</th>
-                              <th className="text-end">90d+</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            <tr>
-                              <td>Receivable</td>
-                              <td className="text-end">{fmt(arAging.current)}</td>
-                              <td className="text-end">{fmt(arAging.d30)}</td>
-                              <td className="text-end">{fmt(arAging.d60)}</td>
-                              <td className="text-end">{fmt(arAging.d90)}</td>
-                              <td className="text-end">{fmt(arAging.over90)}</td>
-                            </tr>
-                            <tr>
-                              <td>Payable</td>
-                              <td className="text-end">{fmt(apAging.current)}</td>
-                              <td className="text-end">{fmt(apAging.d30)}</td>
-                              <td className="text-end">{fmt(apAging.d60)}</td>
-                              <td className="text-end">{fmt(apAging.d90)}</td>
-                              <td className="text-end">{fmt(apAging.over90)}</td>
-                            </tr>
-                          </tbody>
-                        </table>
+                        <div className="table-responsive">
+                          <table className="table table-sm mb-0">
+                            <thead>
+                              <tr>
+                                <th></th>
+                                <th className="text-end">Current</th>
+                                <th className="text-end">1–30d</th>
+                                <th className="text-end">31–60d</th>
+                                <th className="text-end">61–90d</th>
+                                <th className="text-end">90d+</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              <tr>
+                                <td>Receivable</td>
+                                <td className="text-end">{fmt(arAging.current)}</td>
+                                <td className="text-end">{fmt(arAging.d30)}</td>
+                                <td className="text-end">{fmt(arAging.d60)}</td>
+                                <td className="text-end">{fmt(arAging.d90)}</td>
+                                <td className="text-end">{fmt(arAging.over90)}</td>
+                              </tr>
+                              <tr>
+                                <td>Payable</td>
+                                <td className="text-end">{fmt(apAging.current)}</td>
+                                <td className="text-end">{fmt(apAging.d30)}</td>
+                                <td className="text-end">{fmt(apAging.d60)}</td>
+                                <td className="text-end">{fmt(apAging.d90)}</td>
+                                <td className="text-end">{fmt(apAging.over90)}</td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
                       </div>
                       <div className="col-md-6">
                         <h4 className="h6 small fw-bold">Budget variance — {monthLabel(recPeriod + "-01")}</h4>
@@ -4942,16 +5026,17 @@ export default function Home() {
                     <p className="text-muted small">
                       Totals from paid pay runs only. Add pay runs to build the year.
                     </p>
-                    <table className="table table-sm mb-0">
-                      <thead>
-                        <tr>
-                          <th>Employee</th>
-                          <th className="text-end">Gross</th>
-                          <th className="text-end">CPP</th>
-                          <th className="text-end">EI</th>
-                          <th className="text-end">Tax withheld</th>
-                        </tr>
-                      </thead>
+                    <div className="table-responsive">
+                      <table className="table table-sm mb-0">
+                        <thead>
+                          <tr>
+                            <th>Employee</th>
+                            <th className="text-end">Gross</th>
+                            <th className="text-end">CPP</th>
+                            <th className="text-end">EI</th>
+                            <th className="text-end">Tax withheld</th>
+                          </tr>
+                        </thead>
                       <tbody>
                         {data.employees.map((e) => {
                           const paid = data.payRuns.filter((r) => r.status === "Paid");
@@ -4982,7 +5067,8 @@ export default function Home() {
                           </tr>
                         )}
                       </tbody>
-                    </table>
+                      </table>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -9513,12 +9599,12 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
                 <input className="form-control" value={v.operatingName} onChange={(e) => set("operatingName", e.target.value)} />
               </F>
               <div className="row">
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Business number">
                     <input className="form-control" value={v.businessNumber} onChange={(e) => set("businessNumber", e.target.value)} />
                   </F>
                 </div>
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="HST / GST number">
                     <input className="form-control" value={v.hstNumber} onChange={(e) => set("hstNumber", e.target.value)} />
                   </F>
@@ -9528,24 +9614,24 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
                 <input className="form-control" value={v.companyAddress} onChange={(e) => set("companyAddress", e.target.value)} />
               </F>
               <div className="row">
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Company phone">
                     <input className="form-control" value={v.companyPhone} onChange={(e) => set("companyPhone", e.target.value)} />
                   </F>
                 </div>
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Company email">
                     <input type="email" className="form-control" value={v.companyEmail} onChange={(e) => set("companyEmail", e.target.value)} />
                   </F>
                 </div>
               </div>
               <div className="row">
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Fiscal year-end">
                     <input className="form-control" value={v.fiscalYearEnd} onChange={(e) => set("fiscalYearEnd", e.target.value)} />
                   </F>
                 </div>
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Payroll account (RP)">
                     <input className="form-control" value={v.payrollAccount} onChange={(e) => set("payrollAccount", e.target.value)} />
                   </F>
@@ -9592,12 +9678,12 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
                 </select>
               </F>
               <div className="row">
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Business start date">
                     <DateField label="Business start date" value={v.businessStartDate ?? ""} onChange={(d) => set("businessStartDate", d)} />
                   </F>
                 </div>
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Income start date">
                     <DateField label="Income start date" value={v.incomeStartDate ?? ""} onChange={(d) => set("incomeStartDate", d)} />
                   </F>
@@ -9605,12 +9691,12 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
               </div>
               <h4 className="h6 mt-2">Incorporation (corporations only)</h4>
               <div className="row">
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Incorporation date">
                     <DateField label="Incorporation date" value={v.incorporationDate ?? ""} onChange={(d) => set("incorporationDate", d)} />
                   </F>
                 </div>
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Jurisdiction">
                     <select
                       className="form-select"
@@ -9644,12 +9730,12 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
                 </div>
               </div>
               <div className="row">
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Corporation number">
                     <input className="form-control" value={v.corporationNumber ?? ""} onChange={(e) => set("corporationNumber", e.target.value)} />
                   </F>
                 </div>
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <F label="Directors">
                     <input className="form-control" value={v.directors ?? ""} onChange={(e) => set("directors", e.target.value)} />
                   </F>

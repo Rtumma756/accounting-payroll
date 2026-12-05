@@ -276,6 +276,13 @@ body {
   height: 6px;
 }
 
+/* Tab switches mount a fresh section — a short fade keeps the switch
+   from flashing (benchmark: smooth transitions between screens and
+   states). Modals and toasts keep their own slide-in. */
+.container-fluid > section {
+  animation: fade-in 0.18s ease-out;
+}
+
 /* ---- Print: only the document ---- */
 @media print {
   body * {

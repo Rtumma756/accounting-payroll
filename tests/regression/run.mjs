@@ -91,6 +91,7 @@ const tax = require(join(outDir, "tax.js"));
 const deeplink = require(join(outDir, "deeplink.js"));
 const seed = require(join(outDir, "seed.js"));
 const automation = require(join(outDir, "automation.js"));
+const types = require(join(outDir, "types.js"));
 
 // ---- 2a. Remittance dates (QUALITY-BAR: Accounting core #10) ---------
 console.log("\nRemittance dates — no 'Invalid Date', Dec rolls to Jan:");
@@ -207,7 +208,76 @@ if (stub) {
   check("pay stub present on November run", false, "no stubs");
 }
 
-// ---- 2g. Automation: OFX parse + duplicate flags ----------------------
+// ---- 2h. Money formatting (QUALITY-BAR: Benchmark #6) --------------
+console.log("\nMoney formatting (fmt — sign before the $):");
+check("fmt(-1229) is -$1,229.00, never $-1,229.00",
+  types.fmt(-1229) === "-$1,229.00", `got ${types.fmt(-1229)}`);
+check("fmt(1234.5) is $1,234.50", types.fmt(1234.5) === "$1,234.50", `got ${types.fmt(1234.5)}`);
+check("fmt(0) is $0.00", types.fmt(0) === "$0.00", `got ${types.fmt(0)}`);
+
+// ---- 2i. Cash-flow derivation excludes opening balances (Benchmark #5)
+// The Overview chart and the Planning forecast must show operating cash
+// flow only: the demo's Nov 2026 bank "in" was $106,518.10 only because
+// it counted the $75,217.10 opening balance as a receipt. Operating in
+// is the four paid invoices ($31,301.00); out is bills + expenses +
+// November payroll net ($26,518.10).
+console.log("\nCash-flow derivation (opening balances are not receipts):");
+{
+  const bankNov = demo.ledger.filter(
+    (l) => l.account.startsWith("1000") && l.date.slice(0, 7) === "2026-11");
+  const openIn = bankNov.filter((l) => l.ref === "OPEN").reduce((s, l) => s + l.debit, 0);
+  const opIn = bankNov.filter((l) => l.ref !== "OPEN").reduce((s, l) => s + l.debit, 0);
+  const opOut = bankNov.filter((l) => l.ref !== "OPEN").reduce((s, l) => s + l.credit, 0);
+  check("Nov 2026 opening-balance inflow is $75,217.10 (excluded from charts)",
+    eq(openIn, 75217.10), `got ${openIn.toFixed(2)}`);
+  check("Nov 2026 operating money in is $31,301.00 (4 paid invoices)",
+    eq(opIn, 31301.00), `got ${opIn.toFixed(2)}`);
+  check("Nov 2026 operating money out is $26,518.10",
+    eq(opOut, 26518.10), `got ${opOut.toFixed(2)}`);
+}
+
+// ---- 2j. Benchmark wiring (static — QUALITY-BAR: Benchmark) ---------
+console.log("\nBenchmark wiring (static — page.tsx / globals.css):");
+const pageSrc = readFileSync(join(repoRoot, "app/page.tsx"), "utf8");
+const cssSrc = readFileSync(join(repoRoot, "app/globals.css"), "utf8");
+const openSkips = (pageSrc.match(/l\.ref === "OPEN"/g) || []).length;
+check("cash-flow chart AND forecast both skip opening balances (ref OPEN)",
+  openSkips >= 2, `found ${openSkips} skip(s)`);
+check("cash-flow chart is container-measured (ResizeObserver, pixel fonts)",
+  pageSrc.includes("ResizeObserver") && pageSrc.includes("fmtCompact"),
+  "CashFlowChart must measure its container and use compact labels");
+check("cash-flow chart draws $ axis tick labels",
+  /textAnchor="end"[\s\S]{0,200}fmtCompact\(max/.test(pageSrc),
+  "y-axis needs visible $ tick labels, not bare gridlines");
+check("progress bars carry a visible value (Overview % of cash / % collected)",
+  pageSrc.includes("% of cash") && pageSrc.includes("% collected"),
+  "a bar with no visible value fails the benchmark");
+check("revenue schedule bar carries a visible % recognised",
+  pageSrc.includes("% recognised"));
+check("sparkline caption only promises a trend with 2+ months of data",
+  pageSrc.includes("monthly net cash trend") && /cashFlow\.length >= 2/.test(pageSrc));
+{
+  const agingAt = pageSrc.indexOf("AR / AP aging");
+  const agingSeg = pageSrc.slice(agingAt, pageSrc.indexOf("</table>", agingAt));
+  check("Recon AR/AP aging table sits in a .table-responsive wrapper",
+    agingSeg.includes("table-responsive"), "unwrapped table overflowed 390px by 3px");
+  const t4At = pageSrc.indexOf("T4 preparation — year to date");
+  const t4Seg = pageSrc.slice(t4At, pageSrc.indexOf("</table>", t4At));
+  check("Reports T4 table sits in a .table-responsive wrapper",
+    t4Seg.includes("table-responsive"), "unwrapped table overflowed 390px by 11px");
+}
+{
+  const formStart = pageSrc.indexOf("function DetailsForm");
+  const formEnd = pageSrc.indexOf("function DocHeader", formStart);
+  const formSrc = pageSrc.slice(formStart, formEnd);
+  const stacked = (formSrc.match(/col-12 col-sm-6/g) || []).length;
+  const narrow = (formSrc.match(/className="col-6"/g) || []).length;
+  check("Setup paired fields stack on phones (12× col-12 col-sm-6, 0× col-6 in DetailsForm)",
+    stacked === 12 && narrow === 0, `stacked ${stacked}, narrow ${narrow}`);
+}
+check("tab sections fade in on switch (smooth transitions)",
+  cssSrc.includes(".container-fluid > section") && cssSrc.includes("animation: fade-in"),
+  "globals.css must fade sections in on mount");
 console.log("\nBookkeeping automation (lib/automation.ts):");
 const ofxSample = [
   "OFXHEADER:100", "DATA:OFXSGML", "VERSION:102", "SECURITY:NONE",

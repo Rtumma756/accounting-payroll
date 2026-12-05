@@ -31,17 +31,25 @@ is **not** a green gate for shipping.
 | Accounting core #6 — invoice lifecycle | Static: "Mark sent" / "Duplicate" / "Record payment" present |
 | Payroll #4 — estimates labelled | Static: CRA/PDOC confirm note present |
 | Live smoke | Homepage HTTP 200 + non-empty; ?tab=sales&invoice=INV-1001 HTTP 200 + non-empty |
+| Benchmark #5 — opening balances are not receipts | Nov 2026 bank in excl. OPEN = $31,301.00, out = $26,518.10, OPEN in = $75,217.10; static: both cash-flow and forecast loops skip ref OPEN |
+| Benchmark #6 — negative money form | fmt(-1229) === "-$1,229.00"; fmt(1234.5) === "$1,234.50"; fmt(0) === "$0.00" |
+| Benchmark #1–4, #7 — chart, bars, tables, transitions | Static: CashFlowChart uses ResizeObserver + fmtCompact + $ axis tick labels; progress bars show "% of cash" / "% collected" / "% recognised"; Recon aging + Reports T4 tables in .table-responsive; 12× col-12 col-sm-6 in DetailsForm; section fade-in in globals.css |
 
 ## Phone tests — never claimed verified from desktop
 
 Run these on his phone after any change touching the area. Record the
 date + result in QUALITY-BAR.md when done.
 
-1. **390px overflow** — open the live site on his phone (390px), walk
-   all 7 views (Overview, Sales, Expenses, Books, Payroll, Reports,
-   Automation); every view must show 0px horizontal overflow.
+1. **390px overflow + chart legibility** — open the live site on his phone (390px), walk
+   all 12 tabs (Overview, Sales, Expenses, Books, Payroll, Planning, Revenue, Bank feeds,
+   Automation, Reconciliation, Reports, Setup); every tab must show 0px horizontal overflow,
+   the cash-flow chart's month/value labels must be readable, and the Setup date fields must
+   show their full "YYYY-MM-DD" placeholder.
    History: FAILED Dec 2 evening (shell ~1161px, ~770px overflow);
    fixed live Dec 2 evening, 7/7 views 0px in desktop live checks.
+   Dec 5, 2026: headless 390px audit found Recon +3px and Reports +11px overflow plus the
+   illegible chart — fixed; headless re-audit must confirm 0px on all 12 tabs before the
+   phone test is called done.
 2. **Guided pay run end-to-end** — run Period → Review & adjust →
    Preview & approve on his phone in guest mode with demo data;
    confirm register, stubs and remittance summary all render.
