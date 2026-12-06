@@ -7,7 +7,7 @@ navigation, mobile. Every item is covered by the regression suite in
 `tests/regression/`, and no fix or update ships unless the suite is
 green. Items that can only be proven on his phone are marked
 **phone test** — they are never claimed verified from a desktop check.
-Last updated: Dec 5, 2026.
+Last updated: Dec 6, 2026.
 
 Live: https://accounting-payroll.vercel.app
 Repo: `~/workspace/accounting-payroll/repo` (origin `Rtumma756/accounting-payroll`,
@@ -195,6 +195,11 @@ projected the one-off opening balance as recurring monthly inflow
    Dec 3, 01:17: `?tab=sales&invoice=INV-1001` opens the invoice
    dialog (Northwind Traders, $9,605.00, Paid); internal-id form also
    works. Asserted in the suite.
+   **Dec 6, 2026: the app moved to `/app` behind a landing page at `/`.**
+   Deep links now live at `/app?tab=…` — a root `?tab=` / `?invoice=`
+   URL redirects to `/app` with the same query string, so bookmarked
+   and shared invoice links keep working. The suite smoke-checks
+   both the `/app` deep link and the root redirect.
 3. **Fresh-open rule.** The app always opens on the first page on a
    fresh load and never resumes the last view (requested Dec 2,
    8:19 p.m.; done + live Dec 2; 5/5 live checks pass — reload from
@@ -221,6 +226,39 @@ projected the one-off opening balance as recurring monthly inflow
 2. **Mobile-first shell.** Sidebar + topbar, responsive tables,
    modal forms with inline validation and live totals, toast
    confirmations, print-friendly invoices and pay stubs.
+
+## Landing page (front door, live Dec 6, 2026)
+
+Pattern W6 in `~/workspace/design-templates/TEMPLATES.md` (Framer picks
+Saasbright for SaaS, Clario for finance dashboards). The root URL `/`
+is the hero; the app lives one click away at `/app` ("Launch app").
+
+1. **Hero answers all three questions above the fold** — what it does
+   ("Books and payroll, in one place."), who it is for (Canadian small
+   business), what to do next ("Launch app").
+2. **Proof is real seed data, labelled as sample** — the dashboard
+   preview shows Cash $80,000, HST owing $3,305.90, Nov payroll
+   $26,000 gross (the demo seed figures, asserted in the suite),
+   captioned "Demo Consulting Ltd. — fictional sample data". No
+   invented stats.
+3. **Three feature cards, visuals over paragraphs** — Invoice & get
+   paid / Run payroll / Reports & reconciliation, each with an icon.
+4. **How it works in 3 steps** — Set up in minutes → Invoice, pay,
+   run payroll → See it all, remit on time.
+5. **Free note, twice** — "Free. No paywall, no billing." in the
+   closing band and "No card. No sign-up to try" under the hero CTA.
+6. **Closing CTA + minimal footer** — "Open your books" → `/app`;
+   footer carries the demo-data + CRA/PDOC estimates note.
+7. **Mobile-fit, animated entrance** — single-column at 390px, no
+   fixed widths; hero blocks fade/slide in staggered, disabled under
+   `prefers-reduced-motion`.
+8. **Deep links survive the move** — root `?tab=` / `?invoice=`
+   redirects to `/app` with the same query string via the
+   `redirects()` rules in `next.config.ts` (server-side 307, so it
+   works for any client, not just JS browsers — see Navigation #2).
+   The Supabase `emailRedirectTo` still points at the root URL —
+   deliberately unchanged (auth untouched); a returning sign-in lands
+   on the hero and is one "Launch app" tap from the app.
 
 ## Accessibility & polish (never drop)
 
@@ -264,11 +302,15 @@ reset; it asserts the Dec 5 benchmark wiring — `fmt` negative form,
 operating cash-flow derivation excluding opening balances, the
 container-measured chart with $ axis labels, visible % on every
 progress bar, the two `.table-responsive` wraps, stacked Setup pairs
-and the section fade-in; and it smoke-checks the live site (homepage
-200, and the `?tab=sales&invoice=INV-1001` deep link 200).
+and the section fade-in; it statically checks the landing page fronts
+the app at `/app` (Launch-app CTA, free note, 3 steps, closing CTA,
+`?tab=`/`?invoice=` redirect, reduced-motion rule); and it
+smoke-checks the live site (hero homepage 200 with hero copy, `/app`
+200, the `/app?tab=sales&invoice=INV-1001` deep link 200, and the
+root deep link redirecting to `/app`).
 `tests/regression/CHECKLIST.md`
 maps every item above to its automated check or its phone-test step.
-(79 checks as of Dec 5, 2026.)
+(86 offline checks as of Dec 6, 2026, plus 8 live checks.)
 
 ## Still untested — do not claim verified
 

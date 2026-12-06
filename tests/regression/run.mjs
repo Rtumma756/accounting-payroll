@@ -19,10 +19,12 @@
  *     guest chart, and the balanced demo ledger.
  *  3. Statically checks the app shell still wires the command palette,
  *     guest IndexedDB persistence, backup download, fresh-open rule and
- *     modal reset (these live in app/page.tsx, which cannot be unit-run
- *     in Node).
- *  4. Smoke-checks the live site: homepage 200 and the
- *     ?tab=sales&invoice=INV-1001 deep link 200.
+ *     modal reset (these live in app/app/page.tsx, which cannot be unit-run
+ *     in Node), and that the landing page at / fronts the app at /app
+ *     with a Launch-app CTA and a ?tab=/?invoice= redirect to /app.
+ *  4. Smoke-checks the live site: hero homepage 200 with the hero
+ *     content, /app 200, and the /app?tab=sales&invoice=INV-1001
+ *     deep link 200 (plus the root deep link redirecting to /app).
  *     Set SKIP_LIVE=1 to run the offline checks only.
  *
  * What it does NOT cover (see tests/regression/CHECKLIST.md — phone
@@ -238,7 +240,7 @@ console.log("\nCash-flow derivation (opening balances are not receipts):");
 
 // ---- 2j. Benchmark wiring (static — QUALITY-BAR: Benchmark) ---------
 console.log("\nBenchmark wiring (static — page.tsx / globals.css):");
-const pageSrc = readFileSync(join(repoRoot, "app/page.tsx"), "utf8");
+const pageSrc = readFileSync(join(repoRoot, "app/app/page.tsx"), "utf8");
 const cssSrc = readFileSync(join(repoRoot, "app/globals.css"), "utf8");
 const openSkips = (pageSrc.match(/l\.ref === "OPEN"/g) || []).length;
 check("cash-flow chart AND forecast both skip opening balances (ref OPEN)",
@@ -304,26 +306,48 @@ const dupes = automation.findDuplicates(
 check("duplicate flag fires on an identical imported line",
   Array.isArray(dupes) && dupes.length >= 1, JSON.stringify(dupes).slice(0, 200));
 
-// ---- 3. Static shell checks (app/page.tsx wiring) ---------------------
+// ---- 3. Static shell checks (app/app/page.tsx wiring) ---------------------
 console.log("\nApp shell wiring (static — page.tsx cannot run in Node):");
 check("command palette wired (Cmd/Ctrl+K)",
-  has("app/page.tsx", "CommandPalette") && /Ctrl\+K|Cmd\/Ctrl\+K|⌘K/.test(readFileSync(join(repoRoot, "app/page.tsx"), "utf8")));
+  has("app/app/page.tsx", "CommandPalette") && /Ctrl\+K|Cmd\/Ctrl\+K|⌘K/.test(readFileSync(join(repoRoot, "app/app/page.tsx"), "utf8")));
 check("guest persistence wired (IndexedDB, lib/idb)",
-  has("app/page.tsx", "idbPutGuest") && has("app/page.tsx", "idbGetGuest")
+  has("app/app/page.tsx", "idbPutGuest") && has("app/app/page.tsx", "idbGetGuest")
   && existsSync(join(repoRoot, "lib/idb.ts")));
 check("backup download button present",
-  has("app/page.tsx", "Download a backup (.json)"));
+  has("app/app/page.tsx", "Download a backup (.json)"));
 check("autosave indicator present",
-  /Autosav|autosav/i.test(readFileSync(join(repoRoot, "app/page.tsx"), "utf8")));
+  /Autosav|autosav/i.test(readFileSync(join(repoRoot, "app/app/page.tsx"), "utf8")));
 check("fresh-open rule present (first page on fresh load)",
-  /fresh load ALWAYS opens the first page/i.test(readFileSync(join(repoRoot, "app/page.tsx"), "utf8")));
+  /fresh load ALWAYS opens the first page/i.test(readFileSync(join(repoRoot, "app/app/page.tsx"), "utf8")));
 check("invoice lifecycle actions present (Mark sent / Duplicate / Record payment)",
-  has("app/page.tsx", "Mark sent") && has("app/page.tsx", "Duplicate")
-  && has("app/page.tsx", "Record payment"));
+  has("app/app/page.tsx", "Mark sent") && has("app/app/page.tsx", "Duplicate")
+  && has("app/app/page.tsx", "Record payment"));
 check("payroll estimate / CRA-PDOC confirm note present",
-  /PDOC|confirm against CRA/i.test(readFileSync(join(repoRoot, "app/page.tsx"), "utf8"))
+  /PDOC|confirm against CRA/i.test(readFileSync(join(repoRoot, "app/app/page.tsx"), "utf8"))
   || /PDOC|confirm against CRA/i.test(readFileSync(join(repoRoot, "lib/seed.ts"), "utf8")));
 check("QUALITY-BAR.md exists at repo root", existsSync(join(repoRoot, "QUALITY-BAR.md")));
+
+// ---- 3b. Landing page (QUALITY-BAR: Landing) --------------------------
+console.log("\nLanding page (static — app/page.tsx fronts /app):");
+const heroSrc = readFileSync(join(repoRoot, "app/page.tsx"), "utf8");
+const heroCss = readFileSync(join(repoRoot, "app/landing.module.css"), "utf8");
+const nextConfig = readFileSync(join(repoRoot, "next.config.ts"), "utf8");
+check("app lives at /app (app/app/page.tsx exists)",
+  existsSync(join(repoRoot, "app/app/page.tsx")));
+check("hero links to the app (Launch app -> /app)",
+  heroSrc.includes('href="/app"') && heroSrc.includes("Launch app"));
+check("hero states the free note (no paywall, no billing)",
+  /Free/.test(heroSrc) && /No paywall, no billing/.test(heroSrc));
+check("hero has how-it-works in 3 steps",
+  heroSrc.includes("How it works") && (heroSrc.match(/stepNum/g) || []).length >= 3);
+check("hero has a closing CTA",
+  heroSrc.includes("Open your books"));
+check("hero redirects bookmarked deep links (?tab= / ?invoice=) to /app",
+  nextConfig.includes('destination: "/app?tab=:tab&invoice=:invoice"')
+  && nextConfig.includes('destination: "/app?tab=:tab"')
+  && nextConfig.includes('destination: "/app?invoice=:invoice"'));
+check("hero entrance animation is disabled for reduced motion",
+  heroCss.includes("prefers-reduced-motion") && heroCss.includes("animation: none"));
 
 // ---- 4. Live smoke check ----------------------------------------------
 console.log("\nLive smoke check (https://accounting-payroll.vercel.app):");
@@ -331,9 +355,10 @@ if (process.env.SKIP_LIVE === "1") {
   console.log("  SKIP  live checks (SKIP_LIVE=1)");
 } else {
   const urls = [
-    ["homepage", "https://accounting-payroll.vercel.app/"],
-    ["deep link ?tab=sales&invoice=INV-1001",
-      "https://accounting-payroll.vercel.app/?tab=sales&invoice=INV-1001"],
+    ["hero homepage", "https://accounting-payroll.vercel.app/"],
+    ["app at /app", "https://accounting-payroll.vercel.app/app"],
+    ["deep link /app?tab=sales&invoice=INV-1001",
+      "https://accounting-payroll.vercel.app/app?tab=sales&invoice=INV-1001"],
   ];
   for (const [name, url] of urls) {
     try {
@@ -344,6 +369,26 @@ if (process.env.SKIP_LIVE === "1") {
     } catch (e) {
       check(`live ${name} reachable`, false, String(e.message || e).slice(0, 200));
     }
+  }
+  try {
+    const res = await fetch(
+      "https://accounting-payroll.vercel.app/?tab=sales&invoice=INV-1001",
+      { signal: AbortSignal.timeout(20000) });
+    await res.text();
+    check("live root deep link redirects to /app", res.url.includes("/app"),
+      `landed at ${res.url}`);
+  } catch (e) {
+    check("live root deep link redirects to /app", false, String(e.message || e).slice(0, 200));
+  }
+  try {
+    const res = await fetch("https://accounting-payroll.vercel.app/",
+      { signal: AbortSignal.timeout(20000) });
+    const body = await res.text();
+    check("live hero renders (Launch app + How it works + Free on the page)",
+      body.includes("Launch app") && body.includes("How it works") && body.includes("Free"),
+      "hero copy missing from homepage HTML");
+  } catch (e) {
+    check("live hero renders", false, String(e.message || e).slice(0, 200));
   }
 }
 

@@ -46,4 +46,9 @@ npm install
 npm run dev
 ```
 
-Deploy: import this repo into Vercel (Next.js preset, no environment variables).
+Deploy: this repo is imported into Vercel (Next.js preset, no environment
+variables); every push to the default branch deploys
+https://accounting-payroll.vercel.app. The root URL `/` is a landing
+page; the app itself lives at `/app` ("Launch app"). A bookmarked deep
+link at the root (`?tab=` / `?invoice=`) redirects to `/app` with the
+same query string.

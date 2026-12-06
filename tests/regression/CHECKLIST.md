@@ -25,12 +25,13 @@ is **not** a green gate for shipping.
 | Automation #3 — OFX import + duplicates | OFX sample parses (Tim Hortons −$42.50); findDuplicates flags an identical line |
 | Guest #3 — 14-account guest chart | defaultAccounts() returns exactly 14, codes unique, incl. 1000 / 2200 / 5120 |
 | Navigation #2 — deep links | resolveInvoiceRef: visible number, case-insensitive, internal id, bill, unknown → null |
-| Navigation #1 — Cmd/Ctrl+K palette | Static: CommandPalette + ⌘K/Ctrl+K wiring in app/page.tsx |
+| Navigation #1 — Cmd/Ctrl+K palette | Static: CommandPalette + ⌘K/Ctrl+K wiring in app/app/page.tsx |
 | Guest #1–2 — IndexedDB persistence + backup | Static: idbPutGuest/idbGetGuest + lib/idb.ts exist; "Download a backup (.json)" + autosave indicator present |
-| Navigation #3 — fresh-open rule | Static: "fresh load ALWAYS opens the first page" in app/page.tsx |
+| Navigation #3 — fresh-open rule | Static: "fresh load ALWAYS opens the first page" in app/app/page.tsx |
 | Accounting core #6 — invoice lifecycle | Static: "Mark sent" / "Duplicate" / "Record payment" present |
 | Payroll #4 — estimates labelled | Static: CRA/PDOC confirm note present |
-| Live smoke | Homepage HTTP 200 + non-empty; ?tab=sales&invoice=INV-1001 HTTP 200 + non-empty |
+| Live smoke | Hero homepage HTTP 200 + hero copy; /app HTTP 200; /app?tab=sales&invoice=INV-1001 HTTP 200; root deep link redirects to /app |
+| Landing — hero fronts /app | Static: hero links to /app ("Launch app"), free note, 3 steps, closing CTA, ?tab=/?invoice= redirect to /app, reduced-motion rule; app/app/page.tsx exists |
 | Benchmark #5 — opening balances are not receipts | Nov 2026 bank in excl. OPEN = $31,301.00, out = $26,518.10, OPEN in = $75,217.10; static: both cash-flow and forecast loops skip ref OPEN |
 | Benchmark #6 — negative money form | fmt(-1229) === "-$1,229.00"; fmt(1234.5) === "$1,234.50"; fmt(0) === "$0.00" |
 | Benchmark #1–4, #7 — chart, bars, tables, transitions | Static: CashFlowChart uses ResizeObserver + fmtCompact + $ axis tick labels; progress bars show "% of cash" / "% collected" / "% recognised"; Recon aging + Reports T4 tables in .table-responsive; 12× col-12 col-sm-6 in DetailsForm; section fade-in in globals.css |
@@ -64,10 +65,14 @@ date + result in QUALITY-BAR.md when done.
    close, reopen; tap "Continue as <email>" and confirm it enters the
    books (fresh-open rule still lands on the first page first).
 6. **Deep-link paste in an active session** — paste
-   `?tab=sales&invoice=INV-1001` while already in guest mode; expect
+   `/app?tab=sales&invoice=INV-1001` while already in guest mode; expect
    the sign-in screen (fresh-open rule, by design), then re-enter
    guest on the same URL and confirm the invoice dialog opens
-   (Northwind Traders, $9,605.00, Paid).
+   (Northwind Traders, $9,605.00, Paid). A root `?tab=sales&invoice=…`
+   link must redirect to the same `/app` URL first.
+7. **Hero at 390px** — open the live root URL on his phone: hero,
+   preview card, proof strip, feature cards, 3 steps and closing CTA
+   all fit with 0px horizontal overflow; "Launch app" opens the app.
 7. **Cmd/Ctrl+K on phone** — palette is desktop-keyboard driven;
    confirm the "Quick jump ⌘K" entry point is reachable by touch or
    record it as desktop-only.
@@ -80,4 +85,4 @@ in the live browser (guest, Demo Consulting Ltd.): Sales opens,
 trial balance debits = credits with diff $0.00, ⌘K palette opens,
 a test expense survives reload, remittance shows "Jan 15, 2027"
 (not "Invalid Date"), typing "Meals" selects "5400 Travel & Meals",
-and `?tab=sales&invoice=INV-1001` opens the invoice dialog.
+and `/app?tab=sales&invoice=INV-1001` opens the invoice dialog.
