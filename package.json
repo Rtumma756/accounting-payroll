@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:regression": "node tests/regression/run.mjs"
+    "test:regression": "node tests/genie-model.test.mjs && node tests/regression/run.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

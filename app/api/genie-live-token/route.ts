@@ -2,7 +2,8 @@ import { NextResponse, connection } from "next/server";
 
 /**
  * POST /api/genie-live-token — mint a short-lived ephemeral token for
- * Gemini Live (Talk mode), locked to gemini-3.8-live, AUDIO only.
+ * Gemini Live (Talk mode), locked to the requested Live model (primary gemini-4-live,
+ * seamless fallback gemini-3.8-live — allowlist only), AUDIO only.
  *
  * The long-lived key lives ONLY in the server env var GEMINI_API_KEY —
  * it is never sent to the browser, never logged, never echoed in any
@@ -42,7 +43,12 @@ import { NextResponse, connection } from "next/server";
  * time, and a prerendered GET would bake in `configured: false` from
  * the build environment.
  */
-const LIVE_MODEL = "gemini-3.8-live";
+const LIVE_MODEL = "gemini-4-live";
+const LIVE_FALLBACK_MODEL = "gemini-3.8-live";
+/** Token lock (server side): only these two models can ever be
+ * minted, whatever the client asks for. No model in the body =
+ * primary (back-compatible); an unknown model is rejected. */
+const LIVE_MODELS: readonly string[] = [LIVE_MODEL, LIVE_FALLBACK_MODEL];
 const AUTH_TOKENS_URL =
   process.env.GEMINI_AUTH_TOKENS_URL ??
   "https://generativelanguage.googleapis.com/v1beta/auth_tokens";
@@ -55,13 +61,27 @@ function isoIn(minutes: number): string {
   return new Date(Date.now() + minutes * 60 * 1000).toISOString();
 }
 
-export async function POST(): Promise<NextResponse> {
+export async function POST(req: Request): Promise<NextResponse> {
   await connection();
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return NextResponse.json(
       { error: "not_configured", reason: "voice_key_missing" },
       { status: 503 },
+    );
+  }
+  let requestedModel: unknown;
+  try {
+    requestedModel = ((await req.json()) as { model?: unknown })?.model;
+  } catch {
+    requestedModel = undefined; // empty/non-JSON body = primary
+  }
+  const model =
+    requestedModel === undefined ? LIVE_MODEL : requestedModel;
+  if (typeof model !== "string" || !LIVE_MODELS.includes(model)) {
+    return NextResponse.json(
+      { error: "model_not_allowed", reason: "model_not_allowed" },
+      { status: 400 },
     );
   }
   let upstream: Response;
@@ -82,7 +102,7 @@ export async function POST(): Promise<NextResponse> {
         // tools and session resumption still apply.
         fieldMask: "model,generationConfig.responseModalities",
         bidiGenerateContentSetup: {
-          model: `models/${LIVE_MODEL}`,
+          model: `models/${model}`,
           generationConfig: {
             responseModalities: ["AUDIO"],
           },
@@ -131,7 +151,7 @@ export async function POST(): Promise<NextResponse> {
     );
   }
   const result: TokenResult = { ok: true, token: name };
-  return NextResponse.json({ token: result.token });
+  return NextResponse.json({ token: result.token, model });
 }
 
 /** Lightweight configured check — mints no token, calls no upstream. */
