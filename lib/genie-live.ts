@@ -38,7 +38,6 @@ import {
   GoogleGenAI,
   Modality,
   type LiveServerMessage,
-  type Session,
   type Tool,
 } from "@google/genai";
 import { BOOKS_SNAPSHOT_TOOL } from "./genie";
@@ -700,7 +699,8 @@ export class GenieLiveSession {
   }
 
   /** End everything: session, mic, audio, timers. One tap ends all voice. */
-  end(_reason: "user" | "idle" | "failed" = "user") {
+  end(reason: "user" | "idle" | "failed" = "user") {
+    void reason; // kept for call-site clarity / future telemetry
     if (this.ended) {
       this.setState("ended");
       return;

@@ -17,26 +17,45 @@ import type {
 import { HST_RATE, round2, uid } from "./types";
 
 /* ---------- Canadian payroll estimates (2026, CRA T4032-ON) ----------
-   Source: CRA Payroll Deductions Tables T4032-ON, effective Jan 1, 2026
-   (canada.ca — "Payroll Deductions Tables – CPP, EI, and income tax
-   deductions – Ontario"), verified Dec 2, 2026:
-   - CPP 5.95% on earnings above the $3,500/yr basic exemption, up to
-     the $74,600 YMPE — max $4,230.45/yr. CPP2 (second additional) 4%
-     on earnings $74,600–$85,000 (YAMPE) — max $416/yr. Employer
-     matches both, dollar for dollar.
+   Structure follows CRA T4032-ON / T4127 payroll formulas, effective
+   Jan 1, 2026 (canada.ca — "Payroll Deductions Tables – CPP, EI, and
+   income tax deductions – Ontario"), parameters cross-checked
+   Dec 20, 2026:
+   - CPP 5.95% (4.95% base + 1.00% first additional) on pensionable
+     earnings above the $3,500/yr basic exemption (prorated per pay
+     period), up to the $74,600 YMPE — max $4,230.45/yr. CPP2 4% on
+     earnings $74,600–$85,000 (YAMPE) — max $416/yr. Employer matches
+     both, dollar for dollar. Year-to-date pensionable earnings and
+     contributions cap each period: once the YTD maximum is reached,
+     CPP/CPP2 stop for the year.
    - EI 1.63% on insurable earnings up to $68,900 MIE — max
-     $1,123.07/yr. Employer pays 1.4x the employee premium.
+     $1,123.07/yr, likewise YTD-capped. Employer pays 1.4x.
+   - Taxable income (annualised by pay frequency) is gross minus the
+     DEDUCTIBLE enhanced CPP (1.00% first additional + all CPP2).
+     The base CPP and EI are not deductions; with the TD1 claim
+     amount and the Canada employment amount (max $1,501) they form
+     the non-refundable credits, taken at the lowest rate (federal
+     14%, Ontario 5.05%) — the basic personal amount is a credit,
+     never a subtraction from income.
    - Federal brackets: 14% to $58,523; 20.5% to $117,045; 26% to
      $181,440; 29% to $258,482; 33% above. Basic personal amount
      $16,452, phased down to $14,829 between $181,440 and $258,482.
-   - Ontario brackets: 5.05% to $53,891; 9.15% to $107,785; 11.16% to
-     $150,000; 12.16% to $220,000; 13.16% above. Basic personal amount
-     $12,989.
-   NOT included (so these stay estimates): Ontario surtax and the
-   Ontario Health Premium, and CRA's PDOC adjustments for high earners
-   or mid-year starts. The app labels every figure an estimate and
-   tells the user to confirm against CRA payroll tables before
-   remitting. */
+   - Ontario brackets: 5.05% to $53,891; 9.15% to $107,785; 11.16%
+     to $150,000; 12.16% to $220,000; 13.16% above. Basic personal
+     amount $12,989. Ontario surtax: 20% of basic Ontario tax over
+     $5,818 plus a further 36% over $7,446. Ontario tax reduction:
+     twice the $300 basic amount minus basic tax incl. surtax,
+     capped at that tax. Ontario Health Premium on taxable income:
+     $0 to $20,000, then 6% steps to $300/$450, then 25% steps to
+     $600/$750/$900 (caps at $36k/$48k/$72k/$200k bands).
+   - TD1 basics: per-employee federal/Ontario claim amounts (default
+     the basic personal amounts), extra tax per period, pay
+     frequency (12/24/26/52…), and opening YTD for mid-year hires.
+   Still estimates: no RRSP/union/other deductions or credits, no
+   taxable benefits, no CPP age/exemption rules, a one-off bonus is
+   annualised like regular pay. The app labels every figure an
+   estimate and tells the user to confirm against CRA payroll
+   tables (or PDOC) before remitting. */
 
 const FED_BRACKETS: [number, number][] = [
   [58523, 0.14],
@@ -53,16 +72,32 @@ const ON_BRACKETS: [number, number][] = [
   [Infinity, 0.1316],
 ];
 
+export const CPP_YMPE = 74600;
+export const CPP_YAMPE = 85000;
+export const CPP_BASIC_EXEMPTION = 3500;
+export const CPP_MAX = 4230.45;
+export const CPP2_MAX = 416;
+export const EI_MIE = 68900;
+export const EI_MAX = 1123.07;
+export const FED_BPA = 16452;
+export const ON_BPA = 12989;
+
+/** Finite, non-negative amount; NaN/Infinity/negative become $0. */
+function clean(n: number | undefined | null): number {
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 /** Federal basic personal amount for 2026: $16,452 up to $181,440 of
     net income, phased down to $14,829 at $258,482 and above. */
 export function federalBpa(annual: number): number {
-  if (annual <= 181440) return 16452;
-  if (annual >= 258482) return 14829;
-  return round2(16452 - ((annual - 181440) / (258482 - 181440)) * (16452 - 14829));
+  const a = clean(annual);
+  if (a <= 181440) return FED_BPA;
+  if (a >= 258482) return 14829;
+  return round2(FED_BPA - ((a - 181440) / (258482 - 181440)) * (FED_BPA - 14829));
 }
 
-function annualTax(annual: number, brackets: [number, number][], bpa: number): number {
-  const taxable = Math.max(0, annual - bpa);
+/** Bracket tax on taxable income (before credits). */
+function bracketTax(taxable: number, brackets: [number, number][]): number {
   let tax = 0;
   let prev = 0;
   for (const [limit, rate] of brackets) {
@@ -74,6 +109,39 @@ function annualTax(annual: number, brackets: [number, number][], bpa: number): n
   return tax;
 }
 
+/** Ontario surtax on basic Ontario tax (2026 thresholds). */
+export function ontarioSurtax(basicTax: number): number {
+  const t = clean(basicTax);
+  return round2(0.2 * Math.max(0, t - 5818) + 0.36 * Math.max(0, t - 7446));
+}
+
+/** Ontario Health Premium for a year, on taxable income (2026). */
+export function ontarioHealthPremium(taxableAnnual: number): number {
+  const a = clean(taxableAnnual);
+  if (a <= 20000) return 0;
+  if (a <= 36000) return round2(Math.min(300, 0.06 * (a - 20000)));
+  if (a <= 48000) return round2(Math.min(450, 300 + 0.06 * (a - 36000)));
+  if (a <= 72000) return round2(Math.min(600, 450 + 0.25 * (a - 48000)));
+  if (a <= 200000) return round2(Math.min(750, 600 + 0.25 * (a - 72000)));
+  return round2(Math.min(900, 750 + 0.25 * (a - 200000)));
+}
+
+export interface PayrollOptions {
+  /** Pay periods per year (12 monthly default, 24, 26, 52…). */
+  payPeriodsPerYear?: number;
+  /** TD1 federal claim; undefined = basic personal amount. */
+  td1FederalClaim?: number;
+  /** TD1ON claim; undefined = Ontario basic personal amount. */
+  td1OntarioClaim?: number;
+  /** Extra tax withheld per period at the employee's request (TD1). */
+  additionalTaxPerPeriod?: number;
+  /** Year-to-date BEFORE this period (opening + prior runs). */
+  ytdGross?: number;
+  ytdCpp?: number;
+  ytdCpp2?: number;
+  ytdEi?: number;
+}
+
 export interface Deductions {
   cpp: number;
   /** Second additional CPP contribution (4% on $74,600–$85,000/yr). */
@@ -81,30 +149,103 @@ export interface Deductions {
   ei: number;
   fedTax: number;
   provTax: number;
+  /** Ontario surtax included in provTax, this period. */
+  onSurtax: number;
+  /** Ontario Health Premium included in provTax, this period. */
+  onHealthPremium: number;
+  /** Annualised taxable income the tax estimate was based on. */
+  taxableAnnual: number;
 }
 
-/** Monthly deductions for one pay period, annualising the period's
-    gross (gross × 12) the way the simplified monthly method does.
-    Contractors have nothing withheld. */
-export function calcDeductions(gross: number, type: string): Deductions {
-  // Floor at zero: a negative gross (bad hours/bonus input) must never
-  // produce negative EI/tax "deductions" that inflate net pay.
-  if (type === "contractor" || !(gross > 0)) return { cpp: 0, cpp2: 0, ei: 0, fedTax: 0, provTax: 0 };
-  const annual = gross * 12;
-  const cpp = Math.min(Math.max(annual - 3500, 0) * 0.0595, 4230.45) / 12;
-  const cpp2 = Math.min(Math.max(annual - 74600, 0), 10400) * 0.04 / 12;
-  const ei = Math.min(annual * 0.0163, 1123.07) / 12;
-  const fedTax = annualTax(annual, FED_BRACKETS, federalBpa(annual)) / 12;
-  const provTax = annualTax(annual, ON_BRACKETS, 12989) / 12;
-  return { cpp: round2(cpp), cpp2: round2(cpp2), ei: round2(ei), fedTax: round2(fedTax), provTax: round2(provTax) };
+const ZERO_DEDUCTIONS: Deductions = {
+  cpp: 0, cpp2: 0, ei: 0, fedTax: 0, provTax: 0,
+  onSurtax: 0, onHealthPremium: 0, taxableAnnual: 0,
+};
+
+/** Deductions for ONE pay period. CPP/CPP2/EI are computed on this
+    period's earnings against the remaining YTD room; income tax is
+    annualised by pay frequency the T4032/T4127 way, then divided
+    back to the period. Contractors have nothing withheld, and any
+    non-finite or non-positive gross withholds $0 — a bad input can
+    never produce NaN/Infinity or negative deductions. */
+export function calcDeductions(gross: number, type: string, opts: PayrollOptions = {}): Deductions {
+  if (type === "contractor" || !Number.isFinite(gross) || gross <= 0) return { ...ZERO_DEDUCTIONS };
+  const periodsRaw = opts.payPeriodsPerYear;
+  const periods =
+    typeof periodsRaw === "number" && Number.isFinite(periodsRaw) && periodsRaw >= 1
+      ? Math.min(53, Math.round(periodsRaw))
+      : 12;
+  const ytdGross = clean(opts.ytdGross);
+  const ytdCpp = clean(opts.ytdCpp);
+  const ytdCpp2 = clean(opts.ytdCpp2);
+  const ytdEi = clean(opts.ytdEi);
+
+  // --- CPP / CPP2 / EI on this period, YTD-capped ---
+  const pensionable = Math.min(gross, Math.max(0, CPP_YMPE - ytdGross));
+  const cpp = round2(
+    Math.min(
+      Math.max(0, pensionable - CPP_BASIC_EXEMPTION / periods) * 0.0595,
+      Math.max(0, CPP_MAX - ytdCpp)
+    )
+  );
+  const band = (earnings: number) => Math.min(Math.max(earnings - CPP_YMPE, 0), CPP_YAMPE - CPP_YMPE);
+  const cpp2 = round2(
+    Math.min((band(ytdGross + gross) - band(ytdGross)) * 0.04, Math.max(0, CPP2_MAX - ytdCpp2))
+  );
+  const insurable = Math.min(gross, Math.max(0, EI_MIE - ytdGross));
+  const ei = round2(Math.min(insurable * 0.0163, Math.max(0, EI_MAX - ytdEi)));
+
+  // --- Annualised tax (T4127 structure) ---
+  const annualGross = gross * periods;
+  // Estimated annual CPP/CPP2/EI at this pay rate, for the enhanced
+  // deduction and the base-CPP/EI credits.
+  const annualCpp = Math.min(Math.max(annualGross - CPP_BASIC_EXEMPTION, 0) * 0.0595, CPP_MAX);
+  const annualCpp2 = Math.min(band(annualGross) * 0.04, CPP2_MAX);
+  const annualEi = Math.min(annualGross * 0.0163, EI_MAX);
+  const baseCppAnnual = annualCpp * (4.95 / 5.95); // credit portion
+  const enhancedCppAnnual = annualCpp * (1.0 / 5.95) + annualCpp2; // deduction
+  const taxableAnnual = Math.max(0, annualGross - enhancedCppAnnual);
+
+  const fedClaim =
+    opts.td1FederalClaim === undefined ? federalBpa(annualGross) : clean(opts.td1FederalClaim);
+  const canadaEmployment = Math.min(1501, annualGross);
+  const fedAnnual = Math.max(
+    0,
+    bracketTax(taxableAnnual, FED_BRACKETS) -
+      0.14 * (fedClaim + canadaEmployment + baseCppAnnual + annualEi)
+  );
+
+  const onClaim = opts.td1OntarioClaim === undefined ? ON_BPA : clean(opts.td1OntarioClaim);
+  const onBasic = Math.max(
+    0,
+    bracketTax(taxableAnnual, ON_BRACKETS) - 0.0505 * (onClaim + baseCppAnnual + annualEi)
+  );
+  const surtaxAnnual = ontarioSurtax(onBasic);
+  const onBeforeReduction = onBasic + surtaxAnnual;
+  // Ontario tax reduction (basic $300 amount only): the lesser of the
+  // tax itself and twice $300 minus the tax; gone once tax hits $600.
+  const onReduction = Math.min(onBeforeReduction, Math.max(0, 600 - onBeforeReduction));
+  const healthAnnual = ontarioHealthPremium(taxableAnnual);
+  const onAnnual = Math.max(0, onBeforeReduction - onReduction) + healthAnnual;
+
+  return {
+    cpp,
+    cpp2,
+    ei,
+    fedTax: round2(fedAnnual / periods + clean(opts.additionalTaxPerPeriod)),
+    provTax: round2(onAnnual / periods),
+    onSurtax: round2(surtaxAnnual / periods),
+    onHealthPremium: round2(healthAnnual / periods),
+    taxableAnnual: round2(taxableAnnual),
+  };
 }
 
 /** Employer share for one stub: CPP + CPP2 matched dollar for dollar,
     EI at 1.4x the employee premium (CRA T4032-ON 2026). */
 export function employerShare(stub: Pick<PayStub, "cpp" | "cpp2" | "ei">): { employerCpp: number; employerEi: number } {
   return {
-    employerCpp: round2(Math.max(0, stub.cpp ?? 0) + Math.max(0, stub.cpp2 ?? 0)),
-    employerEi: round2(Math.max(0, stub.ei) * 1.4),
+    employerCpp: round2(clean(stub.cpp) + clean(stub.cpp2)),
+    employerEi: round2(clean(stub.ei) * 1.4),
   };
 }
 
@@ -118,7 +259,7 @@ export function remittanceDueDate(payDate: string): string {
 }
 
 /** Totals for a set of stubs: employee deductions, employer share, and
-    the full amount to remit to CRA. */
+    the full amount to remit to CRA. Non-finite stub values count $0. */
 export function payRunTotals(stubs: PayStub[]): {
   gross: number;
   net: number;
@@ -130,7 +271,8 @@ export function payRunTotals(stubs: PayStub[]): {
   employerEi: number;
   totalRemittance: number;
 } {
-  const sum = (f: (s: PayStub) => number) => round2(stubs.reduce((t, s) => t + f(s), 0));
+  const sum = (f: (s: PayStub) => number) =>
+    round2(stubs.reduce((t, s) => t + (Number.isFinite(f(s)) ? f(s) : 0), 0));
   const gross = sum((s) => s.gross);
   const net = sum((s) => s.net);
   const cpp = sum((s) => s.cpp + (s.cpp2 ?? 0));
@@ -152,29 +294,87 @@ export function payRunTotals(stubs: PayStub[]): {
   };
 }
 
-export function grossFor(emp: Employee): number {
-  if (emp.type === "hourly") return round2(Math.max(0, emp.hourlyRate) * Math.max(0, emp.hours));
-  return round2(Math.max(0, emp.salary));
+/** Year-to-date for one employee from prior runs in the same calendar
+    year (Approved/Paid only — a Draft has withheld nothing), plus
+    the employee's opening YTD. Used to cap CPP/CPP2/EI. */
+export function ytdForEmployee(
+  emp: Employee,
+  payRuns: PayRun[],
+  payDate: string
+): { ytdGross: number; ytdCpp: number; ytdCpp2: number; ytdEi: number } {
+  const year = (payDate || "").slice(0, 4);
+  let gross = clean(emp.openingYtdGross);
+  let cpp = clean(emp.openingYtdCpp);
+  let cpp2 = clean(emp.openingYtdCpp2);
+  let ei = clean(emp.openingYtdEi);
+  for (const run of payRuns ?? []) {
+    if (run.status !== "Approved" && run.status !== "Paid") continue;
+    if (!run.date || run.date.slice(0, 4) !== year || run.date > payDate) continue;
+    for (const s of run.stubs ?? []) {
+      if (s.employeeId !== emp.id) continue;
+      gross += clean(s.gross);
+      cpp += clean(s.cpp);
+      cpp2 += clean(s.cpp2);
+      ei += clean(s.ei);
+    }
+  }
+  return { ytdGross: round2(gross), ytdCpp: round2(cpp), ytdCpp2: round2(cpp2), ytdEi: round2(ei) };
 }
 
-export function stubFor(emp: Employee): PayStub {
-  return stubForAdjusted(emp, {});
+export function grossFor(emp: Employee): number {
+  if (emp.type === "hourly") return round2(clean(emp.hourlyRate) * clean(emp.hours));
+  return round2(clean(emp.salary));
+}
+
+export function stubFor(emp: Employee, opts: PayrollOptions = {}): PayStub {
+  return stubForAdjusted(emp, {}, opts);
 }
 
 /** A pay stub for one employee in one run, with per-run adjustments:
     `hours` overrides the employee's usual hours (hourly staff),
-    `bonus` is added to gross for this run only. */
-export function stubForAdjusted(emp: Employee, adj: { hours?: number; bonus?: number }): PayStub {
+    `bonus` is added to gross for this run only. Employee payroll
+    settings (frequency, TD1 claims, extra tax) apply unless the
+    caller overrides them; YTD comes from the caller (see
+    ytdForEmployee) or falls back to the opening YTD. Every input is
+    sanitised: NaN/Infinity/negative pay inputs produce a $0 stub,
+    and deductions are capped at gross so net is never negative. */
+export function stubForAdjusted(
+  emp: Employee,
+  adj: { hours?: number; bonus?: number },
+  opts: PayrollOptions = {}
+): PayStub {
+  const hours = adj.hours === undefined ? clean(emp.hours) : clean(adj.hours);
   const base =
-    emp.type === "hourly"
-      ? round2(Math.max(0, emp.hourlyRate) * Math.max(0, adj.hours ?? emp.hours))
-      : round2(Math.max(0, emp.salary));
-  const bonus = round2(adj.bonus ?? 0);
+    emp.type === "hourly" ? round2(clean(emp.hourlyRate) * hours) : round2(clean(emp.salary));
+  const bonus = Number.isFinite(adj.bonus) ? round2(adj.bonus as number) : 0;
   // A deduction-style negative bonus can reduce gross to zero, never below.
   const gross = round2(Math.max(0, base + bonus));
-  const d = calcDeductions(gross, emp.type);
-  const net = round2(Math.max(0, gross - d.cpp - d.cpp2 - d.ei - d.fedTax - d.provTax));
+  const d = calcDeductions(gross, emp.type, {
+    payPeriodsPerYear: opts.payPeriodsPerYear ?? emp.payPeriodsPerYear,
+    td1FederalClaim: opts.td1FederalClaim ?? emp.td1FederalClaim,
+    td1OntarioClaim: opts.td1OntarioClaim ?? emp.td1OntarioClaim,
+    additionalTaxPerPeriod: opts.additionalTaxPerPeriod ?? emp.additionalTaxPerPeriod,
+    ytdGross: opts.ytdGross ?? emp.openingYtdGross,
+    ytdCpp: opts.ytdCpp ?? emp.openingYtdCpp,
+    ytdCpp2: opts.ytdCpp2 ?? emp.openingYtdCpp2,
+    ytdEi: opts.ytdEi ?? emp.openingYtdEi,
+  });
+  // Cap withholding at gross (e.g. a huge extra-tax request): trim
+  // federal tax first, then Ontario, so net floors at exactly $0.
+  let fedTax = d.fedTax;
+  let provTax = d.provTax;
+  const over = round2(d.cpp + d.cpp2 + d.ei + fedTax + provTax - gross);
+  if (over > 0) {
+    const cutFed = Math.min(fedTax, over);
+    fedTax = round2(fedTax - cutFed);
+    provTax = round2(Math.max(0, provTax - (over - cutFed)));
+  }
+  const net = round2(Math.max(0, gross - d.cpp - d.cpp2 - d.ei - fedTax - provTax));
   const share = employerShare({ cpp: d.cpp, cpp2: d.cpp2, ei: d.ei });
+  const ytdGrossBefore = clean(opts.ytdGross ?? emp.openingYtdGross);
+  const ytdCppBefore = clean(opts.ytdCpp ?? emp.openingYtdCpp);
+  const ytdCpp2Before = clean(opts.ytdCpp2 ?? emp.openingYtdCpp2);
+  const ytdEiBefore = clean(opts.ytdEi ?? emp.openingYtdEi);
   return {
     employeeId: emp.id,
     name: emp.name,
@@ -182,13 +382,19 @@ export function stubForAdjusted(emp: Employee, adj: { hours?: number; bonus?: nu
     cpp: d.cpp,
     cpp2: d.cpp2,
     ei: d.ei,
-    fedTax: d.fedTax,
-    provTax: d.provTax,
+    fedTax,
+    provTax,
     net,
     bonus: bonus || undefined,
-    hoursWorked: emp.type === "hourly" ? adj.hours ?? emp.hours : undefined,
+    hoursWorked: emp.type === "hourly" ? hours : undefined,
     employerCpp: share.employerCpp,
     employerEi: share.employerEi,
+    onSurtax: d.onSurtax || undefined,
+    onHealthPremium: d.onHealthPremium || undefined,
+    ytdGross: round2(ytdGrossBefore + gross),
+    ytdCpp: round2(ytdCppBefore + d.cpp),
+    ytdCpp2: round2(ytdCpp2Before + d.cpp2),
+    ytdEi: round2(ytdEiBefore + d.ei),
   };
 }
 
@@ -199,9 +405,12 @@ export function stubForAdjusted(emp: Employee, adj: { hours?: number; bonus?: nu
    it automatically; it only appears when the user explicitly chooses
    "Load demo data" in Setup. */
 
-export const TARGET_CASH = 80000;
-export const TARGET_PAYROLL_GROSS = 26000;
-export const TARGET_PAYROLL_NET = 19000;
+/** Fixed demo opening bank balance. Cash and payroll net are whatever
+    the demo activity derives to — no plug/top-up forces a round
+    target (the old seed added ~$2,048 of invented tax to land net
+    pay on $19,000; that is gone, stubs are the plain calcDeductions
+    output). */
+export const DEMO_OPENING_CASH = 65000;
 
 const companyDetails: ProfileDetails = {
   fullName: "Alex Morgan",
@@ -266,6 +475,7 @@ const products: Product[] = [
   { id: "p3", name: "Cloud Migration", description: "Cloud migration hours", price: 6400, taxable: true },
   { id: "p4", name: "Business Consulting", description: "Business consulting", price: 5600, taxable: true },
   { id: "p5", name: "Systems Review", description: "Systems and process review", price: 3800, taxable: true },
+  { id: "p6", name: "Export Consulting (zero-rated)", description: "Zero-rated export service — no HST", price: 4000, taxable: false },
 ];
 
 const employees: Employee[] = [
@@ -294,7 +504,7 @@ function inv(
     customerId,
     date,
     dueDate,
-    lines: [{ desc, qty: 1, rate: subtotal }],
+    lines: [{ desc, qty: 1, rate: subtotal, taxable: true }],
     subtotal,
     hst,
     total: round2(subtotal + hst),
@@ -331,24 +541,29 @@ function bill(
   };
 }
 
-/** Build the November pay run. Stubs use the simplified CRA-bracket
-    estimate, then a proportional top-up to tax so the demo totals land
-    exactly on gross $26,000 / net $19,000. */
-function buildPayRun(period: string, date: string, status: PayRun["status"], id: string): PayRun {
-  const stubs: PayStub[] = employees.map(stubFor);
+/** Build a demo pay run exactly as the live app would: plain
+    stubForAdjusted output with YTD from prior demo runs. No top-up,
+    no target net — the totals are whatever the deductions derive to. */
+function buildPayRun(
+  period: string,
+  date: string,
+  status: PayRun["status"],
+  id: string,
+  priorRuns: PayRun[] = []
+): PayRun {
+  const stubs: PayStub[] = employees.map((e) =>
+    stubForAdjusted(e, {}, ytdForEmployee(e, priorRuns, date))
+  );
   const gross = round2(stubs.reduce((s, x) => s + x.gross, 0));
-  const net0 = round2(stubs.reduce((s, x) => s + x.net, 0));
-  let diff = round2(TARGET_PAYROLL_NET - net0); // negative: need more tax withheld
-  const taxed = stubs.filter((s) => s.gross > 0 && s.fedTax + s.provTax > 0);
-  const taxedGross = taxed.reduce((s, x) => s + x.gross, 0);
-  taxed.forEach((s, i) => {
-    const share = i === taxed.length - 1 ? diff : round2(diff * (s.gross / taxedGross));
-    diff = round2(diff - share);
-    s.fedTax = round2(s.fedTax - share); // share is negative, so this ADDS tax
-    s.net = round2(s.gross - s.cpp - (s.cpp2 ?? 0) - s.ei - s.fedTax - s.provTax);
-  });
   const net = round2(stubs.reduce((s, x) => s + x.net, 0));
-  return { id, period, date, status, stubs, gross, net };
+  const totals = payRunTotals(stubs);
+  return {
+    id, period, date, status, stubs, gross, net,
+    employerCpp: totals.employerCpp,
+    employerEi: totals.employerEi,
+    totalRemittance: totals.totalRemittance,
+    remittanceDue: remittanceDueDate(date),
+  };
 }
 
 export function seedCompany(): AppData {
@@ -374,7 +589,7 @@ export function seedCompany(): AppData {
   ];
 
   const novRun = buildPayRun("November 2026", "2026-11-27", "Paid", "pr-nov");
-  const decRun = buildPayRun("December 2026", "2026-12-15", "Draft", "pr-dec");
+  const decRun = buildPayRun("December 2026", "2026-12-15", "Draft", "pr-dec", [novRun]);
   const payRuns: PayRun[] = [novRun, decRun];
 
   // ---- General ledger (double-entry, balanced) ----
@@ -383,12 +598,7 @@ export function seedCompany(): AppData {
     ledger.push({ id: uid("le"), date, description, account, debit: round2(debit), credit: round2(credit), ref });
   };
 
-  const paidInvoices = invoices.filter((i) => i.status === "Paid");
-  const paidBills = bills.filter((b) => b.status === "Paid");
-  const expTotal = expenses.reduce((s, e) => s + e.amount, 0);
-  const invCash = paidInvoices.reduce((s, i) => s + i.total, 0);
-  const billCash = paidBills.reduce((s, b) => s + b.total, 0);
-  const opening = round2(TARGET_CASH - (invCash - billCash - expTotal - novRun.net));
+  const opening = DEMO_OPENING_CASH;
 
   post("2026-11-01", "Opening balance", "1000 Cash — Bank", opening, 0, "OPEN");
   post("2026-11-01", "Opening balance", "3000 Owner's Equity", 0, opening, "OPEN");
@@ -460,6 +670,7 @@ export function seedCompany(): AppData {
     details in afterwards. `seedCompany()` / `seedPersonal()` above are
     only used by the explicit "Load demo data" button in Settings. */
 export function emptyData(profile: ProfileKey): AppData {
+  void profile; // both profiles start from the same empty books
   const details: ProfileDetails = {
     fullName: "",
     email: "",

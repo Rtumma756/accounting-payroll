@@ -8,12 +8,14 @@ lives in the browser (localStorage).
 
 - **Overview dashboard** — cash balance, next payroll, cash buffer, open
   invoices/bills, SVG cash-flow chart, tax & remittance summary.
-- **Sales** — invoices with line items + 13% HST, payments post to the ledger,
+- **Sales** — invoices with line items + 13% HST on taxable lines only (non-taxable products add $0), payments post to the ledger,
   customers, products/services. Add / edit / delete everything.
-- **Expenses** — bills/vendors, Pay action posts to the ledger, expense list.
+- **Expenses** — bills/vendors (HST-applies choice, ITC), expenses with optional HST-included ITC split, Pay action posts to the ledger, expense list.
 - **Books** — general ledger, full chart of accounts, quick "Add transaction".
-- **Payroll** — salary / hourly / contractor employees; pay runs calculate CPP,
-  EI, federal + Ontario tax; pay stubs; Draft → Review → Approve → Paid flow
+- **Payroll** — salary / hourly / contractor employees, pay frequency
+  (12/24/26/52), TD1/TD1ON claims, opening YTD; pay runs calculate CPP/CPP2,
+  EI (YTD-capped), federal + Ontario tax with credits, Ontario surtax and
+  Health Premium (2026 T4032-ON structure, estimates); pay stubs; Draft → Review → Approve → Paid flow
   that posts to the ledger; remittance totals; guided 3-step pay-run wizard
   (Period → Review & adjust → Preview & approve), preview-only in guest mode.
 - **Reports** — P&L, balance-sheet snapshot (with balance check), GST/HST net
@@ -32,7 +34,9 @@ lives in the browser (localStorage).
 
 Seeded once with demo company "Demo Consulting Ltd." — every name, company and figure in the demo is fictional sample data: 19 accounts, 6 invoices,
 5 bills, 6 employees, 1 paid November pay run (gross $26,000 / net
-$19,000), cash $80,000, HST collected $4,459 / owing $3,305.90, demo
+$21,093.57 — plain deduction calc, no plug to a round target), cash
+$67,689.33 from a fixed $65,000 opening balance, HST collected
+$4,459 / owing $3,305.90, demo
 remittance due Dec 15, 2026. Every seeded row is editable or deletable, and
 "Reset demo data" restores the seed. Payroll tax figures are estimates from
 2026 CRA tables (T4032-ON) — confirm against CRA tables / PDOC before remitting. Guest mode never loads the

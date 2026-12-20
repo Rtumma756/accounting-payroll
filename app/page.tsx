@@ -1,6 +1,6 @@
 "use client";
 
-import { cloneElement, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
+import { cloneElement, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactElement, type ReactNode } from "react";
 import type {
   Account,
   AppData,
@@ -29,7 +29,8 @@ import type {
   Txn,
   Vendor,
 } from "@/lib/types";
-import { fmt, HST_RATE, round2, uid } from "@/lib/types";
+import { fmt, round2, uid } from "@/lib/types";
+import { billTotals, expenseSplit, invoiceTotals, safeAmount, storedExpenseSplit } from "@/lib/tax";
 import { dataUrlBytes, formatBytes, makeAttachment, processImageFile } from "@/lib/attachments";
 import {
   parseBankCsv,
@@ -78,7 +79,6 @@ import { applyDraftDetails, applyOnboardingDraft, defaultDraft, isFreshBooks, lo
 import {
   accountBalance,
   accountBalanceAsOf,
-  accountLabelFromCode,
   balanceByName as balanceByNameLib,
   bankLabel,
   cashBalance,
@@ -96,7 +96,7 @@ import Genie from "../components/Genie";
 import type { GenieContext } from "@/lib/genie";
 import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
-import { grossFor, payRunTotals, remittanceDueDate, seedCompany, seedPersonal, stubFor, stubForAdjusted } from "@/lib/seed";
+import { grossFor, payRunTotals, remittanceDueDate, seedCompany, seedPersonal, stubForAdjusted, ytdForEmployee } from "@/lib/seed";
 import {
   detectRecurring,
   findDuplicates,
@@ -271,7 +271,7 @@ function useSortFilter<T>() {
   };
   const apply = (list: T[], search: (x: T) => string, get: (x: T, key: string) => string | number) => {
     const q = query.trim().toLowerCase();
-    let out = q ? list.filter((x) => search(x).toLowerCase().includes(q)) : [...list];
+    const out = q ? list.filter((x) => search(x).toLowerCase().includes(q)) : [...list];
     if (sortKey) {
       out.sort((a, b) => {
         const va = get(a, sortKey);
@@ -576,7 +576,29 @@ export default function Home() {
   /* Bank feeds tab: "copy checklist" feedback. */
   const [checklistCopied, setChecklistCopied] = useState(false);
   const [toasts, setToasts] = useState<{ id: string; text: string; kind: string }[]>([]);
-  const [theme, setTheme] = useState<"light" | "dark" | "auto">("auto");
+  // Client-only values (stored theme, local date) via
+  // useSyncExternalStore: server snapshot keeps the static prerender
+  // stable, the client snapshot reads the real value on hydration —
+  // no setState-in-effect sync needed.
+  const storedTheme = useSyncExternalStore(
+    () => () => {},
+    () => {
+      try {
+        const t = localStorage.getItem("ap-theme");
+        return t === "light" || t === "dark" || t === "auto" ? t : "auto";
+      } catch {
+        return "auto";
+      }
+    },
+    () => "auto" as const
+  );
+  const [themeOverride, setTheme] = useState<"light" | "dark" | "auto" | null>(null);
+  const theme = themeOverride ?? storedTheme;
+  const today = useSyncExternalStore(
+    () => () => {},
+    () => localToday(),
+    () => ""
+  );
 
   /* ---------- accounts (Supabase) ---------- */
   /* `user` is merely the STORED session user (Supabase keeps it in
@@ -587,7 +609,9 @@ export default function Home() {
      the sign-in card and loads nothing. See lib/entry.ts. */
   const [user, setUser] = useState<User | null>(null);
   const [enteredAs, setEnteredAs] = useState<EnteredAs | null>(null);
-  const [authState, setAuthState] = useState<"loading" | "auth" | "ready">("loading");
+  const [authState, setAuthState] = useState<"loading" | "auth" | "ready">(
+    supabaseConfigured && supabase ? "loading" : "auth"
+  );
   const [cloudStatus, setCloudStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [migration, setMigration] = useState<AppData | null>(null);
   const dataRef = useRef<AppData | null>(null);
@@ -718,10 +742,7 @@ export default function Home() {
      Without env vars the app stays in local mode and shows a "being
      set up" notice on the first page. */
   useEffect(() => {
-    if (!supabaseConfigured || !supabase) {
-      setAuthState("auth");
-      return;
-    }
+    if (!supabaseConfigured || !supabase) return;
     let cancelled = false;
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (cancelled) return;
@@ -1113,16 +1134,6 @@ export default function Home() {
   };
 
   useEffect(() => {
-    setToday(localToday());
-    try {
-      const t = localStorage.getItem("ap-theme");
-      if (t === "light" || t === "dark" || t === "auto") setTheme(t);
-    } catch {
-      /* ignore */
-    }
-  }, []);
-
-  useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const applyTheme = () => {
       const dark = theme === "dark" || (theme === "auto" && mq.matches);
@@ -1226,7 +1237,7 @@ export default function Home() {
      range, so every posting below resolves the account by name in the
      LIVE chart (creating it when missing) instead of using seed-era
      codes that pointed at the wrong accounts or none at all. */
-  const ledger = data?.ledger ?? [];
+  const ledger = useMemo(() => data?.ledger ?? [], [data]);
   const cash = useMemo(() => cashBalance(data?.accounts ?? [], ledger), [data, ledger]);
 
   const acctBalance = (code: string): number => accountBalance(data?.accounts ?? [], ledger, code);
@@ -1261,7 +1272,7 @@ export default function Home() {
   const budgets: Budget[] = data?.details.budgets ?? [];
   const scenarios: Scenario[] = data?.details.scenarios ?? [];
   const revSchedules: RevSchedule[] = data?.details.revSchedules ?? [];
-  const bankStatements: BankStatement[] = data?.details.bankStatements ?? [];
+  const bankStatements: BankStatement[] = useMemo(() => data?.details.bankStatements ?? [], [data]);
   const reconRecords: ReconRecord[] = data?.details.reconRecords ?? [];
   const periodLocks: PeriodLock[] = data?.details.periodLocks ?? [];
   const savedReports: SavedReport[] = data?.details.savedReports ?? [];
@@ -1417,10 +1428,6 @@ export default function Home() {
   const reverseRef = (d: AppData, ref: string, date: string, note: string) => {
     d.ledger.push(...reverseRefLines(d.ledger, ref, date, note, () => uid("le")));
   };
-
-  // Placeholder until the mount effect below sets the real local date —
-  // calling new Date() during render breaks the static prerender.
-  const [today, setToday] = useState("");
 
   if (authState === "loading") {
     return (
@@ -1671,7 +1678,9 @@ export default function Home() {
   /** AR/AP aging buckets for open invoices and bills. */
   const aging = (items: { dueDate: string; total: number }[]) => {
     const buckets = { current: 0, d30: 0, d60: 0, d90: 0, over90: 0 };
-    const now = today ? new Date(today + "T00:00:00").getTime() : Date.now();
+    // Before hydration `today` is "" — treat everything as current
+    // for that first paint rather than calling Date.now() in render.
+    const now = today ? new Date(today + "T00:00:00").getTime() : 0;
     for (const it of items) {
       const due = new Date(it.dueDate + "T00:00:00").getTime();
       const days = Math.floor((now - due) / 86400000);
@@ -2379,6 +2388,7 @@ export default function Home() {
                           <br />
                           <small className="text-muted">
                             {dateLabel(e.date)} · {e.category} · {e.account}
+                            {(e.hst ?? 0) > 0 ? ` · incl. ${fmt(e.hst ?? 0)} HST (ITC)` : ""}
                           </small>
                         </span>
                         <span className="text-nowrap">
@@ -2677,10 +2687,11 @@ export default function Home() {
                 </p>
                 <p className="text-muted small mb-0">
                   {nextRemittance ? `Next remittance due ${nextRemittance}. ` : "No pay runs yet — remittance dates appear once you have payroll. "}
-                  Deductions use the 2026 CRA payroll tables (T4032-ON): CPP 5.95% + CPP2 4% on earnings over
-                  $74,600, EI 1.63%, federal 14% lowest bracket, Ontario 5.05% lowest. Estimates only — Ontario
-                  surtax and the Health Premium are not included; confirm against CRA payroll tables (or the PDOC
-                  calculator) before remitting. Contractors have no CPP/EI/tax withheld. Employer CPP is matched
+                  Deductions use the 2026 CRA payroll tables (T4032-ON) structure: CPP 5.95% + CPP2 4% on
+                  earnings over $74,600, EI 1.63% (both year-to-date capped), federal/Ontario brackets with
+                  basic-personal, CPP-base and EI credits, Ontario surtax and Health Premium. Estimates only —
+                  confirm against CRA payroll tables (or the PDOC calculator) before remitting. Contractors
+                  have no CPP/EI/tax withheld. Employer CPP is matched
                   dollar for dollar; employer EI is 1.4× the employee premium.
                 </p>
               </div>
@@ -2703,7 +2714,7 @@ export default function Home() {
                       <th>Name</th>
                       <th>Role</th>
                       <th>Type</th>
-                      <th className="text-end">Pay (monthly)</th>
+                      <th className="text-end">Pay (per period)</th>
                       <th></th>
                     </tr>
                   </thead>
@@ -2716,7 +2727,7 @@ export default function Home() {
                           <small className="text-muted">{e.email}</small>
                         </td>
                         <td>{e.role}</td>
-                        <td>{e.type === "salary" ? "Salary" : e.type === "hourly" ? `Hourly (${e.hours}h × ${fmt(e.hourlyRate)})` : "Contractor"}</td>
+                        <td>{e.type === "salary" ? "Salary" : e.type === "hourly" ? `Hourly (${e.hours}h × ${fmt(e.hourlyRate)})` : "Contractor"}{e.type !== "contractor" && (e.payPeriodsPerYear ?? 12) !== 12 ? <small className="text-muted d-block">{e.payPeriodsPerYear} pays/yr</small> : null}</td>
                         <td className="text-end">{fmt(grossFor(e))}</td>
                         <td className="text-nowrap">
                           <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setModal({ kind: "employee", id: e.id })}>
@@ -2764,7 +2775,7 @@ export default function Home() {
                   onClick={() =>
                     update((d2) => {
                       const n = d2.payRuns.length + 1;
-                      const stubs = d2.employees.map(stubFor);
+                      const stubs = d2.employees.map((e) => stubForAdjusted(e, {}, ytdForEmployee(e, d2.payRuns, today)));
                       const gross = round2(stubs.reduce((s, x) => s + x.gross, 0));
                       const net = round2(stubs.reduce((s, x) => s + x.net, 0));
                       const totals = payRunTotals(stubs);
@@ -4279,7 +4290,7 @@ export default function Home() {
                       <div className="col-md-6">
                         <h4 className="h6 small fw-bold">Budget variance — {recPeriod}</h4>
                         {budgets.filter((b) => {
-                          const [s, e] = budgetRange(b);
+                          const [s] = budgetRange(b);
                           return s.slice(0, 7) === recPeriod || (b.period === "annual" && Number(s.slice(0, 4)) === Number(recPeriod.slice(0, 4)));
                         }).length === 0 ? (
                           <p className="text-muted small mb-0">No budgets cover this period — set one in Planning.</p>
@@ -4917,11 +4928,19 @@ export default function Home() {
               if (old && guardLocked(old.date)) return;
             }
             update((d2) => {
-              const post = (ex: Expense) =>
+              const post = (ex: Expense) => {
+                // ITC split: expense net of HST, HST to HST Receivable
+                // (ITC), full amount out of the bank. No split (hst
+                // unset) posts exactly as before.
+                const split = storedExpenseSplit(ex.amount, ex.hst);
                 postEntries(d2, [
-                  { date: ex.date, description: ex.description, account: ex.account, debit: ex.amount, credit: 0, ref: ex.id },
-                  { date: ex.date, description: ex.description, account: bankLabel(d2), debit: 0, credit: ex.amount, ref: ex.id },
+                  { date: ex.date, description: ex.description, account: ex.account, debit: split.net, credit: 0, ref: ex.id },
+                  ...(split.hst > 0
+                    ? [{ date: ex.date, description: `${ex.description} — HST (ITC)`, account: hstReceivableLabel(d2), debit: split.hst, credit: 0, ref: ex.id }]
+                    : []),
+                  { date: ex.date, description: ex.description, account: bankLabel(d2), debit: 0, credit: split.amount, ref: ex.id },
                 ]);
+              };
               if (modal.id) {
                 reverseRef(d2, modal.id, today, "edit expense");
                 const next: Expense = { id: modal.id, ...vals };
@@ -5013,7 +5032,7 @@ export default function Home() {
                 { date: vals.startDate, description: `Deferred revenue — ${inv.number} (${vals.description})`, account: vals.revenueAccount, debit: inv.subtotal, credit: 0, ref: baseRef },
                 { date: vals.startDate, description: `Deferred revenue — ${inv.number} (${vals.description})`, account: deferred, debit: 0, credit: inv.subtotal, ref: baseRef },
               ]);
-              let entries: RevSchedule["entries"] = [];
+              const entries: RevSchedule["entries"] = [];
               let milestones: RevSchedule["milestones"] = [];
               let endDate = vals.startDate;
               if (vals.method === "monthly") {
@@ -5131,6 +5150,7 @@ export default function Home() {
     {modal?.kind === "payroll-run" && (
       <PayrollRunModal
         employees={data.employees}
+        payRuns={data.payRuns}
         today={today}
         guestBlocked={payrollGuestBlocked}
         onClose={() => setModal(null)}
@@ -5186,10 +5206,12 @@ export default function Home() {
                 const nums = d2.invoices.map((i) => parseInt(i.number.replace(/\D/g, ""), 10) || 0);
                 const number = `INV-${Math.max(1000, ...nums) + 1}`;
                 const subtotal = round2(c.subtotal);
-                const hst = round2(subtotal * HST_RATE);
+                // Honour the HST on the file (reviewed/edited by the
+                // user) — a zero-rated import stays $0, never forced 13%.
+                const hst = safeAmount(c.hst);
                 const total = round2(subtotal + hst);
                 const desc = c.number ? `[#${c.number}] ${c.description}` : c.description;
-                const next: Invoice = { id: uid("inv"), number, customerId: cust?.id ?? "", date: c.date, dueDate: c.date, lines: [{ desc, qty: 1, rate: subtotal }], subtotal, hst, total, status: c.status, attachments: [], source };
+                const next: Invoice = { id: uid("inv"), number, customerId: cust?.id ?? "", date: c.date, dueDate: c.date, lines: [{ desc, qty: 1, rate: subtotal, taxable: hst > 0 }], subtotal, hst, total, status: c.status, attachments: [], source };
                 d2.invoices.push(next);
                 const custName = cust?.name ?? "";
                 postEntries(d2, [
@@ -5212,7 +5234,7 @@ export default function Home() {
                 const nums = d2.bills.map((b) => parseInt(b.number.replace(/\D/g, ""), 10) || 0);
                 const number = `BILL-${Math.max(2000, ...nums) + 1}`;
                 const subtotal = round2(c.subtotal);
-                const hst = round2(subtotal * HST_RATE);
+                const hst = safeAmount(c.hst);
                 const total = round2(subtotal + hst);
                 const desc = c.number ? `[#${c.number}] ${c.description}` : c.description;
                 const expAcct = d2.accounts.find((a) => a.type === "Expense") ? `${d2.accounts.find((a) => a.type === "Expense")!.code} ${d2.accounts.find((a) => a.type === "Expense")!.name}` : "";
@@ -5669,6 +5691,9 @@ interface OcrApply {
   number: string;
   lines: InvoiceLine[];
   subtotal: number;
+  /** HST that will be saved (bill: from the HST-applies choice;
+      invoice: derived from the lines' taxable flags). */
+  hst: number;
   ocrText: string;
 }
 
@@ -5702,9 +5727,11 @@ function OcrReviewModal({
   const [description, setDescription] = useState(parsed.description.value);
   const [lines, setLines] = useState<InvoiceLine[]>(
     parsed.lines.length > 0
-      ? parsed.lines.map((l) => ({ desc: l.desc, qty: l.qty, rate: l.rate }))
-      : [{ desc: parsed.description.value || "Item", qty: 1, rate: parsed.total.value || 0 }]
+      ? parsed.lines.map((l) => ({ desc: l.desc, qty: l.qty, rate: l.rate, taxable: true }))
+      : [{ desc: parsed.description.value || "Item", qty: 1, rate: parsed.total.value || 0, taxable: true }]
   );
+  // Bill: HST applies unless the document shows none / user unticks.
+  const [hstApplies, setHstApplies] = useState(true);
   const [subtotalStr, setSubtotalStr] = useState(String(parsed.subtotal.value || parsed.total.value || 0));
   const [amountPaidStr, setAmountPaidStr] = useState(parsed.amountPaid.value > 0 ? String(parsed.amountPaid.value) : "");
   const [paymentMethod, setPaymentMethod] = useState(parsed.paymentMethod.value);
@@ -5712,9 +5739,9 @@ function OcrReviewModal({
   const [err, setErr] = useState("");
 
   const isBill = kind === "bill";
-  const lineSubtotal = round2(lines.reduce((s, l) => s + l.qty * l.rate, 0));
-  const effSubtotal = isBill ? parseFloat(subtotalStr) || 0 : lineSubtotal;
-  const hstCalc = round2(effSubtotal * HST_RATE);
+  const lineTotals = invoiceTotals(lines);
+  const effSubtotal = isBill ? parseFloat(subtotalStr) || 0 : lineTotals.subtotal;
+  const hstCalc = isBill ? billTotals(effSubtotal, hstApplies).hst : lineTotals.hst;
   const totalCalc = round2(effSubtotal + hstCalc);
   const amountPaid = parseFloat(amountPaidStr) || 0;
   const paymentNote = amountPaid > 0 ? ` — Paid ${fmt(amountPaid)}${paymentMethod ? ` via ${paymentMethod}` : ""}` : "";
@@ -5749,6 +5776,7 @@ function OcrReviewModal({
       number,
       lines,
       subtotal: round2(effSubtotal),
+      hst: hstCalc,
       ocrText: parsed.rawText,
     });
   };
@@ -5807,10 +5835,18 @@ function OcrReviewModal({
                 <input className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} />
               </div>
               {isBill ? (
+                <>
                 <div className="col-md-6">
                   <label className="form-label">Subtotal (before HST) <ConfBadge c={parsed.subtotal.confidence} /></label>
                   <input type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => setSubtotalStr(e.target.value)} />
                 </div>
+                <div className="col-md-6 d-flex align-items-end">
+                  <div className="form-check mb-2">
+                    <input type="checkbox" className="form-check-input" id="ocr-bill-hst" checked={hstApplies} onChange={(e) => setHstApplies(e.target.checked)} />
+                    <label className="form-check-label" htmlFor="ocr-bill-hst">HST applies (13%) — untick if none was charged</label>
+                  </div>
+                </div>
+                </>
               ) : (
                 <div className="col-12">
                   <label className="form-label">Line items <ConfBadge c={parsed.lines.length > 0 ? "medium" : "low"} /></label>
@@ -5818,6 +5854,10 @@ function OcrReviewModal({
                     <div className="row g-2 mb-2" key={i}>
                       <div className="col-6">
                         <input className="form-control" placeholder="Description" value={l.desc} onChange={(e) => setLine(i, { desc: e.target.value })} />
+                        <div className="form-check mt-1">
+                          <input type="checkbox" className="form-check-input" id={`ocr-line-hst-${i}`} checked={l.taxable !== false} onChange={(e) => setLine(i, { taxable: e.target.checked })} />
+                          <label className="form-check-label small" htmlFor={`ocr-line-hst-${i}`}>HST applies</label>
+                        </div>
                       </div>
                       <div className="col-2">
                         <input type="number" min="0" step="1" className="form-control" placeholder="Qty" value={l.qty} onChange={(e) => setLine(i, { qty: parseFloat(e.target.value) || 0 })} />
@@ -5847,7 +5887,7 @@ function OcrReviewModal({
               <div className="card-body py-2">
                 <div className="d-flex justify-content-between"><span>Subtotal</span><strong>{fmt(effSubtotal)}</strong></div>
                 <div className="d-flex justify-content-between">
-                  <span>HST (13%, calculated by the app)</span>
+                  <span>HST (13% on taxable lines only)</span>
                   <strong>{fmt(hstCalc)}</strong>
                 </div>
                 <div className="d-flex justify-content-between border-top pt-1"><span>Total — this is what will be saved</span><strong>{fmt(totalCalc)}</strong></div>
@@ -6242,12 +6282,14 @@ function StatementImportModal({
 
 function PayrollRunModal({
   employees,
+  payRuns,
   today,
   guestBlocked,
   onClose,
   onApprove,
 }: {
   employees: Employee[];
+  payRuns: PayRun[];
   today: string;
   guestBlocked: boolean;
   onClose: () => void;
@@ -6265,8 +6307,16 @@ function PayrollRunModal({
 
   const chosen = employees.filter((e) => included.includes(e.id));
   const stubs = useMemo(
-    () => chosen.map((e) => stubForAdjusted(e, { hours: adj[e.id]?.hours ?? e.hours, bonus: adj[e.id]?.bonus ?? 0 })),
-    [chosen, adj]
+    () =>
+      chosen.map((e) =>
+        stubForAdjusted(
+          e,
+          { hours: adj[e.id]?.hours ?? e.hours, bonus: adj[e.id]?.bonus ?? 0 },
+          // YTD caps: opening YTD + Approved/Paid runs this year.
+          ytdForEmployee(e, payRuns, payDate || today)
+        )
+      ),
+    [chosen, adj, payRuns, payDate, today]
   );
   const totals = useMemo(() => payRunTotals(stubs), [stubs]);
   const due = remittanceDueDate(payDate || today);
@@ -6307,7 +6357,7 @@ function PayrollRunModal({
                         setIncluded((ids) => (ev.target.checked ? [...ids, e.id] : ids.filter((x) => x !== e.id)))
                       }
                     />
-                    {e.name} <span className="text-muted small">· {e.role} · {e.type === "salary" ? `Salary ${fmt(e.salary)}/mo` : e.type === "hourly" ? `Hourly ${fmt(e.hourlyRate)} × ${e.hours}h` : `Contractor ${fmt(e.salary)}`}</span>
+                    {e.name} <span className="text-muted small">· {e.role} · {e.type === "salary" ? `Salary ${fmt(e.salary)}/period (${e.payPeriodsPerYear ?? 12}/yr)` : e.type === "hourly" ? `Hourly ${fmt(e.hourlyRate)} × ${e.hours}h` : `Contractor ${fmt(e.salary)}`}</span>
                   </span>
                   <span className="text-muted small">{fmt(grossFor(e))}</span>
                 </label>
@@ -6462,9 +6512,10 @@ function PayrollRunModal({
               </div>
             </div>
             <p className="text-muted small">
-              Rates: 2026 CRA payroll tables (T4032-ON) — CPP 5.95% + CPP2 4%, EI 1.63%, federal 14% lowest,
-              Ontario 5.05% lowest. Estimates only: Ontario surtax and the Health Premium are not included, and
-              the PDOC calculator is more accurate for high earners. Confirm against CRA tables before remitting.
+              Rates: 2026 CRA payroll tables (T4032-ON) structure — CPP 5.95% + CPP2 4%, EI 1.63% (year-to-date
+              capped), basic-personal/CPP-base/EI credits, Ontario surtax and Health Premium included. Estimates
+              only: the PDOC calculator is more accurate for high earners and one-off bonuses. Confirm against
+              CRA tables before remitting.
               Approving saves the run as Approved; mark it Paid to post it to the ledger and generate pay stubs.
             </p>
             <div className="d-flex justify-content-between">
@@ -6663,7 +6714,7 @@ function ImportRecordsModal({
                   <th>Number</th>
                   <th>Description</th>
                   <th className="text-end">Subtotal</th>
-                  <th className="text-end">HST (on file)</th>
+                  <th className="text-end">HST (will save)</th>
                   <th className="text-end">Total — will save</th>
                   <th>Flags</th>
                 </tr>
@@ -6671,7 +6722,9 @@ function ImportRecordsModal({
               <tbody>
                 {cands.map((c, i) => {
                   const sub = c.kind === "payment" ? 0 : c.subtotal;
-                  const hstCalc = round2(sub * HST_RATE);
+                  // The HST column is what saves (editable): a
+                  // zero-rated row keeps $0 instead of forced 13%.
+                  const hstCalc = safeAmount(c.hst);
                   const totalCalc = c.kind === "payment" ? c.total : round2(sub + hstCalc);
                   return (
                     <tr key={i} className={c.selected ? "" : "opacity-50"}>
@@ -6715,8 +6768,8 @@ function ImportRecordsModal({
                           {c.flags.map((f, j) => (
                             <span key={j} className={`badge ${/duplicate/i.test(f) ? "text-bg-danger" : "text-bg-warning text-dark"}`}>{f}</span>
                           ))}
-                          {c.kind !== "payment" && Math.abs(c.hst - hstCalc) > 0.02 && c.hst > 0 && (
-                            <span className="badge text-bg-warning text-dark" title="The app always calculates HST at 13% from the subtotal — the saved total uses that figure.">HST on file {fmt(c.hst)} ≠ 13% ({fmt(hstCalc)})</span>
+                          {c.kind !== "payment" && c.hst === 0 && sub > 0 && (
+                            <span className="badge text-bg-warning text-dark" title="No HST will be saved for this row. Type the HST amount if tax was charged.">No HST — zero-rated?</span>
                           )}
                           {c.kind !== "payment" && Math.abs(c.total - totalCalc) > 0.02 && (
                             <span className="badge text-bg-warning text-dark">File total {fmt(c.total)} ≠ will save {fmt(totalCalc)}</span>
@@ -6744,7 +6797,7 @@ function ImportRecordsModal({
           </div>
           <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-3">
             <span className="small text-muted">
-              {selected.length} selected · HST is always calculated at 13% from the subtotal when saving — the “Total — will save” column is what lands in the books.
+              {selected.length} selected · HST saves exactly as shown in the HST column (edit it if the file was wrong; $0 stays zero-rated) — the “Total — will save” column is what lands in the books.
             </span>
             <span className="d-flex gap-2">
               {headers.length > 0 && <button type="button" className="btn btn-outline-secondary" onClick={() => setStep("map")}>← Back to mapping</button>}
@@ -7252,14 +7305,16 @@ function RevScheduleForm({
   const [revenueAccount, setRevenueAccount] = useState("");
   const [err, setErr] = useState("");
   /* Keep the description and revenue account in step with the chosen
-     invoice — the effect only runs when the invoice changes, so the
-     user's own edits are never clobbered. */
-  useEffect(() => {
-    if (!inv) return;
-    setDescription(inv.lines[0]?.desc ?? "");
-    setRevenueAccount(revenueAccountFor(inv));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [invoiceId]);
+     invoice — render-time adjustment only when the invoice changes,
+     so the user's own edits are never clobbered. */
+  const [prevInvoiceId, setPrevInvoiceId] = useState<string | null>(null);
+  if (invoiceId !== prevInvoiceId) {
+    setPrevInvoiceId(invoiceId);
+    if (inv) {
+      setDescription(inv.lines[0]?.desc ?? "");
+      setRevenueAccount(revenueAccountFor(inv));
+    }
+  }
   const milestoneTotal = round2(milestones.reduce((s, m) => s + (parseFloat(m.amount) || 0), 0));
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -7879,6 +7934,14 @@ function EmployeeForm({ initial, onSave, onClose }: { initial?: Employee; onSave
   const [salary, setSalary] = useState(initial ? String(initial.salary) : "");
   const [hourlyRate, setHourlyRate] = useState(initial ? String(initial.hourlyRate) : "");
   const [hours, setHours] = useState(initial ? String(initial.hours) : "160");
+  const [periods, setPeriods] = useState(String(initial?.payPeriodsPerYear ?? 12));
+  const [td1Fed, setTd1Fed] = useState(initial?.td1FederalClaim === undefined ? "" : String(initial.td1FederalClaim));
+  const [td1On, setTd1On] = useState(initial?.td1OntarioClaim === undefined ? "" : String(initial.td1OntarioClaim));
+  const [extraTax, setExtraTax] = useState(initial?.additionalTaxPerPeriod ? String(initial.additionalTaxPerPeriod) : "");
+  const [ytdGross, setYtdGross] = useState(initial?.openingYtdGross ? String(initial.openingYtdGross) : "");
+  const [ytdCpp, setYtdCpp] = useState(initial?.openingYtdCpp ? String(initial.openingYtdCpp) : "");
+  const [ytdCpp2, setYtdCpp2] = useState(initial?.openingYtdCpp2 ? String(initial.openingYtdCpp2) : "");
+  const [ytdEi, setYtdEi] = useState(initial?.openingYtdEi ? String(initial.openingYtdEi) : "");
   const [err, setErr] = useState("");
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -7894,9 +7957,13 @@ function EmployeeForm({ initial, onSave, onClose }: { initial?: Employee; onSave
       return;
     }
     if (type !== "hourly" && sal <= 0) {
-      setErr(type === "contractor" ? "Enter the flat amount per pay period." : "Enter the monthly salary.");
+      setErr(type === "contractor" ? "Enter the flat amount per pay period." : "Enter the salary per pay period.");
       return;
     }
+    const optAmount = (v: string) => {
+      const n = parseFloat(v);
+      return v.trim() === "" || !Number.isFinite(n) || n < 0 ? undefined : round2(n);
+    };
     onSave({
       id: initial?.id ?? uid("e"),
       name: name.trim(),
@@ -7906,6 +7973,14 @@ function EmployeeForm({ initial, onSave, onClose }: { initial?: Employee; onSave
       salary: round2(sal),
       hourlyRate: round2(rate),
       hours: hrs,
+      payPeriodsPerYear: type === "contractor" ? undefined : parseInt(periods, 10) || 12,
+      td1FederalClaim: type === "contractor" ? undefined : optAmount(td1Fed),
+      td1OntarioClaim: type === "contractor" ? undefined : optAmount(td1On),
+      additionalTaxPerPeriod: type === "contractor" ? undefined : optAmount(extraTax),
+      openingYtdGross: type === "contractor" ? undefined : optAmount(ytdGross),
+      openingYtdCpp: type === "contractor" ? undefined : optAmount(ytdCpp),
+      openingYtdCpp2: type === "contractor" ? undefined : optAmount(ytdCpp2),
+      openingYtdEi: type === "contractor" ? undefined : optAmount(ytdEi),
     });
   };
   return (
@@ -7921,11 +7996,21 @@ function EmployeeForm({ initial, onSave, onClose }: { initial?: Employee; onSave
       </F>
       <F label="Pay type">
         <select className="form-select" value={type} onChange={(e) => setType(e.target.value as Employee["type"])}>
-          <option value="salary">Salary (monthly)</option>
+          <option value="salary">Salary (per pay period)</option>
           <option value="hourly">Hourly</option>
           <option value="contractor">Contractor (flat amount, no deductions)</option>
         </select>
       </F>
+      {type !== "contractor" && (
+        <F label="Pay frequency">
+          <select className="form-select" value={periods} onChange={(e) => setPeriods(e.target.value)}>
+            <option value="12">Monthly (12 pays/yr)</option>
+            <option value="24">Semi-monthly (24 pays/yr)</option>
+            <option value="26">Bi-weekly (26 pays/yr)</option>
+            <option value="52">Weekly (52 pays/yr)</option>
+          </select>
+        </F>
+      )}
       {type === "hourly" ? (
         <div className="row">
           <div className="col-6">
@@ -7940,9 +8025,55 @@ function EmployeeForm({ initial, onSave, onClose }: { initial?: Employee; onSave
           </div>
         </div>
       ) : (
-        <F label={type === "contractor" ? "Flat amount per pay period (CAD)" : "Monthly salary (CAD)"}>
+        <F label={type === "contractor" ? "Flat amount per pay period (CAD)" : "Salary per pay period (CAD)"}>
           <input type="number" min="0" step="0.01" className="form-control" value={salary} onChange={(e) => setSalary(e.target.value)} />
         </F>
+      )}
+      {type !== "contractor" && (
+        <>
+          <p className="text-muted small mb-2">
+            Tax forms (optional): leave TD1 claims blank for the basic personal amounts
+            (federal $16,452 / Ontario $12,989 for 2026). Opening YTD is only for a mid-year
+            hire whose earlier pay is not in these books — it caps CPP/EI correctly.
+          </p>
+          <div className="row">
+            <div className="col-6">
+              <F label="TD1 federal claim (CAD/yr)">
+                <input type="number" min="0" step="0.01" className="form-control" value={td1Fed} onChange={(e) => setTd1Fed(e.target.value)} placeholder="16452" />
+              </F>
+            </div>
+            <div className="col-6">
+              <F label="TD1ON claim (CAD/yr)">
+                <input type="number" min="0" step="0.01" className="form-control" value={td1On} onChange={(e) => setTd1On(e.target.value)} placeholder="12989" />
+              </F>
+            </div>
+            <div className="col-6">
+              <F label="Extra tax per period (CAD)">
+                <input type="number" min="0" step="0.01" className="form-control" value={extraTax} onChange={(e) => setExtraTax(e.target.value)} placeholder="0" />
+              </F>
+            </div>
+            <div className="col-6">
+              <F label="Opening YTD gross (CAD)">
+                <input type="number" min="0" step="0.01" className="form-control" value={ytdGross} onChange={(e) => setYtdGross(e.target.value)} placeholder="0" />
+              </F>
+            </div>
+            <div className="col-4">
+              <F label="Opening YTD CPP">
+                <input type="number" min="0" step="0.01" className="form-control" value={ytdCpp} onChange={(e) => setYtdCpp(e.target.value)} placeholder="0" />
+              </F>
+            </div>
+            <div className="col-4">
+              <F label="Opening YTD CPP2">
+                <input type="number" min="0" step="0.01" className="form-control" value={ytdCpp2} onChange={(e) => setYtdCpp2(e.target.value)} placeholder="0" />
+              </F>
+            </div>
+            <div className="col-4">
+              <F label="Opening YTD EI">
+                <input type="number" min="0" step="0.01" className="form-control" value={ytdEi} onChange={(e) => setYtdEi(e.target.value)} placeholder="0" />
+              </F>
+            </div>
+          </div>
+        </>
       )}
       <FormActions onClose={onClose} saveLabel={initial ? "Save changes" : "Add employee"} />
     </form>
@@ -8006,9 +8137,7 @@ function InvoiceForm({
     setOcrResult(null);
   };
   const locked = initial?.status === "Paid";
-  const subtotal = round2(lines.reduce((s, l) => s + l.qty * l.rate, 0));
-  const hst = round2(subtotal * HST_RATE);
-  const total = round2(subtotal + hst);
+  const { subtotal, taxableSubtotal, hst, total } = invoiceTotals(lines);
   const setLine = (i: number, patch: Partial<InvoiceLine>) =>
     setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
   const submit = (e: FormEvent) => {
@@ -8065,7 +8194,9 @@ function InvoiceForm({
               value=""
               onChange={(e) => {
                 const p = products.find((x) => x.id === e.target.value);
-                if (p) setLine(i, { desc: p.name, rate: p.price });
+                // The product's taxable flag travels with the line:
+                // a non-taxable product adds $0 HST.
+                if (p) setLine(i, { desc: p.name, rate: p.price, taxable: p.taxable, productId: p.id });
               }}
               disabled={locked}
               aria-label="Fill from product"
@@ -8073,7 +8204,7 @@ function InvoiceForm({
               <option value="">Fill from product…</option>
               {products.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name} — {fmt(p.price)}
+                  {p.name} — {fmt(p.price)}{p.taxable ? "" : " (no HST)"}
                 </option>
               ))}
             </select>
@@ -8084,6 +8215,17 @@ function InvoiceForm({
               onChange={(e) => setLine(i, { desc: e.target.value })}
               disabled={locked}
             />
+            <div className="form-check mt-1">
+              <input
+                type="checkbox"
+                className="form-check-input"
+                id={`inv-line-hst-${i}`}
+                checked={l.taxable !== false}
+                onChange={(e) => setLine(i, { taxable: e.target.checked })}
+                disabled={locked}
+              />
+              <label className="form-check-label small" htmlFor={`inv-line-hst-${i}`}>HST applies (13%)</label>
+            </div>
           </div>
           <div className="col-2">
             <input
@@ -8126,7 +8268,7 @@ function InvoiceForm({
       <button
         type="button"
         className="btn btn-sm btn-outline-secondary mb-3"
-        onClick={() => setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0 }])}
+        onClick={() => setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0, taxable: true }])}
         disabled={locked}
       >
         + Add line
@@ -8138,14 +8280,14 @@ function InvoiceForm({
             <strong>{fmt(subtotal)}</strong>
           </div>
           <div className="d-flex justify-content-between">
-            <span>HST (13%)</span>
+            <span>HST (13% on {fmt(taxableSubtotal)} taxable)</span>
             <strong>{fmt(hst)}</strong>
           </div>
           <div className="d-flex justify-content-between border-top pt-1">
             <span>Total</span>
             <strong>{fmt(total)}</strong>
           </div>
-          <small className="text-muted">Totals update live as you edit the lines.</small>
+          <small className="text-muted">Totals update live. Untick “HST applies” on a zero-rated/exempt line — it adds no HST.</small>
         </div>
       </div>
       {ocrBusy && <div className="alert alert-info py-2">{ocrBusy}</div>}
@@ -8189,6 +8331,9 @@ function BillForm({
   const [dueDate, setDueDate] = useState(initial?.dueDate ?? "");
   const [description, setDescription] = useState(initial?.description ?? "");
   const [subtotal, setSubtotal] = useState(initial ? String(initial.subtotal) : "");
+  const [hstApplies, setHstApplies] = useState(initial ? initial.hst > 0 : true);
+  // Exact HST read from a document (OCR) — wins over 13% until edited.
+  const [hstOverride, setHstOverride] = useState<number | null>(null);
   const [expenseAccount, setExpenseAccount] = useState(initial?.expenseAccount ?? expenseAccounts[0] ?? "");
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
@@ -8225,12 +8370,14 @@ function BillForm({
     setDueDate(apply.dueDate);
     setDescription(apply.description);
     setSubtotal(String(apply.subtotal));
+    setHstApplies(apply.hst > 0);
+    setHstOverride(apply.hst);
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
   };
   const locked = initial?.status === "Paid";
   const sub = parseFloat(subtotal) || 0;
-  const hst = round2(sub * HST_RATE);
+  const hst = hstOverride !== null ? safeAmount(hstOverride) : billTotals(sub, hstApplies).hst;
   const total = round2(sub + hst);
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -8298,12 +8445,25 @@ function BillForm({
         <input className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} disabled={locked} />
       </F>
       <F label="Amount before HST (CAD)">
-        <input type="number" min="0" step="0.01" className="form-control" value={subtotal} onChange={(e) => setSubtotal(e.target.value)} disabled={locked} />
+        <input type="number" min="0" step="0.01" className="form-control" value={subtotal} onChange={(e) => { setSubtotal(e.target.value); setHstOverride(null); }} disabled={locked} />
       </F>
+      <div className="form-check mb-3">
+        <input
+          type="checkbox"
+          className="form-check-input"
+          id="bill-hst-applies"
+          checked={hstApplies}
+          onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); }}
+          disabled={locked}
+        />
+        <label className="form-check-label" htmlFor="bill-hst-applies">
+          HST was charged (13%) — untick for a zero-rated/exempt purchase (no ITC)
+        </label>
+      </div>
       <div className="card mb-3">
         <div className="card-body py-2">
           <div className="d-flex justify-content-between">
-            <span>HST (13%)</span>
+            <span>HST {hstApplies ? "(13%, input tax credit)" : "(none charged)"}</span>
             <strong>{fmt(hst)}</strong>
           </div>
           <div className="d-flex justify-content-between border-top pt-1">
@@ -8348,6 +8508,7 @@ function ExpenseForm({
   const [description, setDescription] = useState(initial?.description ?? "");
   const [category, setCategory] = useState(initial?.category ?? "");
   const [amount, setAmount] = useState(initial ? String(initial.amount) : "");
+  const [hstIncluded, setHstIncluded] = useState((initial?.hst ?? 0) > 0);
   const [account, setAccount] = useState(initial?.account ?? expenseAccounts[0] ?? "");
   const [err, setErr] = useState("");
   const submit = (e: FormEvent) => {
@@ -8362,8 +8523,13 @@ function ExpenseForm({
       return;
     }
     const d = date || localToday();
-    onSave({ date: d, description: description.trim(), category: category.trim(), amount: round2(amt), account });
+    const split = expenseSplit(amt, hstIncluded);
+    onSave({
+      date: d, description: description.trim(), category: category.trim(),
+      amount: split.amount, account, hst: split.hst > 0 ? split.hst : undefined,
+    });
   };
+  const splitPreview = expenseSplit(parseFloat(amount) || 0, hstIncluded);
   return (
     <form onSubmit={submit}>
       <F label="Description *" error={err}>
@@ -8376,7 +8542,7 @@ function ExpenseForm({
           </F>
         </div>
         <div className="col-md-6">
-          <F label="Amount (CAD)">
+          <F label="Amount paid (CAD, total)">
             <input type="number" min="0" step="0.01" className="form-control" value={amount} onChange={(e) => setAmount(e.target.value)} />
           </F>
         </div>
@@ -8399,6 +8565,18 @@ function ExpenseForm({
           </F>
         </div>
       </div>
+      <div className="form-check mb-2">
+        <input type="checkbox" className="form-check-input" id="exp-hst-included" checked={hstIncluded} onChange={(e) => setHstIncluded(e.target.checked)} />
+        <label className="form-check-label" htmlFor="exp-hst-included">
+          Amount includes HST (13%) — split out the input tax credit
+        </label>
+      </div>
+      {hstIncluded && splitPreview.amount > 0 && (
+        <p className="text-muted small">
+          {fmt(splitPreview.amount)} paid = {fmt(splitPreview.net)} expense + {fmt(splitPreview.hst)} HST
+          receivable (ITC). Only tick this when the receipt shows HST you can claim.
+        </p>
+      )}
       <FormActions onClose={onClose} saveLabel={initial ? "Save changes" : "Add expense"} />
     </form>
   );
@@ -8595,7 +8773,7 @@ function DetailsForm({ initial, onSave }: { initial: ProfileDetails; onSave: (d:
     const jurIn = PROVINCES.includes(jur);
     setJurOther(jurIn || !jur ? "" : jur);
     setJurSelect(jurIn ? jur : jur ? "Other" : "");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+
   }, [initial]);
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -8858,7 +9036,7 @@ function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; custome
           <tbody>
             {inv.lines.map((l, i) => (
               <tr key={i}>
-                <td>{l.desc}</td>
+                <td>{l.desc}{l.taxable === false ? <small className="text-muted"> (no HST)</small> : null}</td>
                 <td className="text-end">{l.qty}</td>
                 <td className="text-end">{fmt(l.rate)}</td>
                 <td className="text-end">{fmt(round2(l.qty * l.rate))}</td>
@@ -9009,8 +9187,8 @@ function StubDoc({ run, stub, details, onClose }: { run: PayRun; stub: { name: s
           </tbody>
         </table>
         <p className="text-muted small">
-          Deductions are estimates from the 2026 CRA payroll tables (T4032-ON): CPP 5.95% + CPP2 4%, EI 1.63%.
-          Ontario surtax and the Health Premium are not included. Verify against official payroll tables.
+          Deductions are estimates from the 2026 CRA payroll tables (T4032-ON): CPP 5.95% + CPP2 4%, EI 1.63%,
+          Ontario tax including surtax and the Health Premium. Verify against official payroll tables.
         </p>
         <div className="d-flex gap-2 justify-content-end no-print">
           <button type="button" className="btn btn-outline-secondary" onClick={() => window.print()}>

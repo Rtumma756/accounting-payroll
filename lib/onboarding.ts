@@ -20,7 +20,6 @@ import type {
   BankAccountItem,
   CategoryItem,
   ChartPick,
-  IncorporationDoc,
   IncomeSource,
   LiabilityItem,
   OnboardingDraft,

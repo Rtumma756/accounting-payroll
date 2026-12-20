@@ -276,14 +276,14 @@ export default function Genie({ ctx }: { ctx: GenieContext }) {
       lastSnapshotRef.current = snapshot;
       live.pushSnapshot(snapshot);
     }
-  }, [ctx]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ctx]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }, [talkMessages, thinking, liveTranscript]);
 
   // Stop everything on unmount.
-  useEffect(() => () => stopAll(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => stopAll(), []);
 
   /** Talk turns go here — memory only, never persisted (see header). */
   function pushTalkMsg(role: Msg["role"], text: string) {

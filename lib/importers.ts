@@ -154,7 +154,7 @@ export function gridToCandidates(
     if (!party) flags.push("Missing vendor/customer");
     if (!date) flags.push("Missing date");
     if (total <= 0) flags.push("Missing amount");
-    if (subtotal > 0 && hst === 0) flags.push("No HST/GST shown — app calculates 13% HST");
+    if (subtotal > 0 && hst === 0) flags.push("No HST/GST shown — saves as $0 HST unless you type it");
     if (subtotal > 0 && hst > 0 && Math.abs(round2(subtotal + hst) - total) > 0.02) {
       flags.push(`Subtotal + HST ($${(subtotal + hst).toFixed(2)}) doesn't match total ($${total.toFixed(2)})`);
     }

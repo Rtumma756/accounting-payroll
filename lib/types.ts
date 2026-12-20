@@ -185,6 +185,31 @@ export interface ProfileDetails {
       migration and no new tables — see lib/cloud.ts) ---- */
   /** Rules learned from the user's own past categorisations. */
   learnedRules?: LearnedRule[];
+  /** Payroll settings per employee id (pay frequency, TD1 claim
+      amounts, opening YTD). Stored here, in profiles.details JSONB,
+      because the employees table has no columns for them and no live
+      schema change is authorised; lib/cloud.ts packs/unpacks them. */
+  employeePayroll?: Record<string, EmployeePayrollSettings>;
+  /** HST (ITC) portion per expense id, same details-JSONB reason. */
+  expenseTax?: Record<string, { hst: number }>;
+}
+
+/** Per-employee payroll settings beyond the employees-table columns. */
+export interface EmployeePayrollSettings {
+  /** Pay periods per year: 12 monthly, 24 semi-monthly, 26 bi-weekly, 52 weekly. */
+  payPeriodsPerYear?: number;
+  /** TD1 federal total claim amount. Undefined = basic personal amount. */
+  td1FederalClaim?: number;
+  /** TD1ON total claim amount. Undefined = Ontario basic personal amount. */
+  td1OntarioClaim?: number;
+  /** Extra tax the employee asked to have withheld each pay period (TD1). */
+  additionalTaxPerPeriod?: number;
+  /** Opening year-to-date figures before the runs in these books
+      (mid-year hire / prior payroll elsewhere), for CPP/EI caps. */
+  openingYtdGross?: number;
+  openingYtdCpp?: number;
+  openingYtdCpp2?: number;
+  openingYtdEi?: number;
 }
 
 /* ---------- Bookkeeping automation ---------- */
@@ -239,21 +264,30 @@ export interface Account {
 
 export type EmployeeType = "salary" | "hourly" | "contractor";
 
-export interface Employee {
+export interface Employee extends EmployeePayrollSettings {
   id: string;
   name: string;
   email: string;
   role: string;
   type: EmployeeType;
-  salary: number; // monthly salary, or flat amount for contractors
+  /** Salary (or contractor flat amount) PER PAY PERIOD. Monthly (12)
+      is the default frequency, matching older records. */
+  salary: number;
   hourlyRate: number;
-  hours: number;
+  hours: number; // hours per pay period (hourly)
 }
 
 export interface InvoiceLine {
   desc: string;
   qty: number;
   rate: number;
+  /** Whether HST applies to this line. Undefined on older records
+      means taxable (the old behaviour); a non-taxable product sets
+      this to false and the line contributes $0 HST. Stored inside
+      the lines JSONB, so no schema change is needed. */
+  taxable?: boolean;
+  /** Product this line was filled from, when picked from the list. */
+  productId?: string;
 }
 
 /** A photo attached to a bill or invoice (receipt, supplier invoice, etc.).
@@ -310,8 +344,14 @@ export interface Expense {
   date: string;
   description: string;
   category: string;
+  /** Total paid, HST included when hst > 0. */
   amount: number;
   account: string;
+  /** HST portion of `amount` claimed as an input tax credit. The
+      expense account is debited amount - hst, HST Receivable (ITC)
+      is debited hst, Cash is credited the full amount. Undefined/0
+      on older records = no ITC split. */
+  hst?: number;
 }
 
 export interface Txn {
@@ -345,6 +385,14 @@ export interface PayStub {
   /** Employer share: CPP + CPP2 matched, EI at 1.4x. */
   employerCpp?: number;
   employerEi?: number;
+  /** Ontario surtax / Health Premium included in provTax (per period). */
+  onSurtax?: number;
+  onHealthPremium?: number;
+  /** Year-to-date after this stub (opening + prior runs + this run). */
+  ytdGross?: number;
+  ytdCpp?: number;
+  ytdCpp2?: number;
+  ytdEi?: number;
 }
 
 export interface PayRun {
@@ -523,6 +571,9 @@ export interface AppData {
 export const HST_RATE = 0.13;
 
 export function round2(n: number): number {
+  // Money guard: NaN/Infinity from a bad input must never reach the
+  // ledger, a pay stub, or a formatted total — they round to $0.
+  if (!Number.isFinite(n)) return 0;
   const r = Math.round(n * 100) / 100;
   // Normalize -0 (e.g. round2(-0.001)) so money never shows "$-0.00".
   return r === 0 ? 0 : r;

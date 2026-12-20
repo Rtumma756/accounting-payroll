@@ -362,7 +362,7 @@ export function parseInvoiceText(text: string, meanConfidence = 0): ParsedInvoic
     description: empty(description, items.length > 0 ? "medium" : "low"),
     lines: items,
     subtotal: empty(subtotal, subtotalConf, subtotal === 0 ? "No subtotal found — check the amounts." : undefined),
-    hst: empty(tax?.v ?? 0, tax ? tax.conf : "low", tax ? undefined : "No HST/GST line found — the app calculates 13% HST from the subtotal."),
+    hst: empty(tax?.v ?? 0, tax ? tax.conf : "low", tax ? undefined : "No HST/GST line found — check the HST-applies choice before saving."),
     total: empty(total, totalConf, total === 0 ? "No total found — check the amounts." : undefined),
     amountPaid: empty(amountPaid, paidConf),
     paymentMethod: empty(method, methodConf),
@@ -374,6 +374,7 @@ export function parseInvoiceText(text: string, meanConfidence = 0): ParsedInvoic
 /* ---------------- bank statement OCR ---------------- */
 
 export function parseStatementText(text: string, meanConfidence = 0): ParsedStatementRow[] {
+  void meanConfidence; // accepted for symmetry with parseInvoiceText
   const rows: ParsedStatementRow[] = [];
   for (const raw of nonEmptyLines(text)) {
     const line = raw.trim();

@@ -18,6 +18,7 @@ import type {
   AppData,
   Attachment,
   Bill,
+  EmployeePayrollSettings,
   IncorporationDoc,
   Invoice,
   ProfileDetails,
@@ -157,6 +158,34 @@ export class BooksVersionConflictError extends Error {
   }
 }
 
+const PAYROLL_SETTING_KEYS = [
+  "payPeriodsPerYear", "td1FederalClaim", "td1OntarioClaim",
+  "additionalTaxPerPeriod", "openingYtdGross", "openingYtdCpp",
+  "openingYtdCpp2", "openingYtdEi",
+] as const;
+
+/** Details as stored in profiles.details JSONB: employee payroll
+    settings and expense ITC splits have no table columns (no live
+    schema change authorised), so they ride in details keyed by id —
+    the same pattern as budgets/learnedRules. The in-memory objects
+    are the source of truth; stale map entries for deleted records
+    are dropped here. */
+export function packedDetails(d: AppData): ProfileDetails {
+  const employeePayroll: Record<string, EmployeePayrollSettings> = {};
+  for (const e of d.employees ?? []) {
+    const settings: EmployeePayrollSettings = {};
+    for (const k of PAYROLL_SETTING_KEYS) {
+      if (e[k] !== undefined) settings[k] = e[k];
+    }
+    if (Object.keys(settings).length > 0) employeePayroll[e.id] = settings;
+  }
+  const expenseTax: Record<string, { hst: number }> = {};
+  for (const e of d.expenses ?? []) {
+    if (e.hst !== undefined && e.hst > 0) expenseTax[e.id] = { hst: e.hst };
+  }
+  return { ...d.details, employeePayroll, expenseTax };
+}
+
 /**
  * The save_books payload: profiles.details plus one array per child
  * table, rows in DB column shape WITHOUT user_id/profile_key (the
@@ -167,7 +196,7 @@ export class BooksVersionConflictError extends Error {
 export function buildBooksPayload(data: AppData): Record<string, unknown> {
   const d = normalizeAppData(data);
   return {
-    details: d.details,
+    details: packedDetails(d),
     customers: d.customers.map((c) => ({ ...c })),
     vendors: d.vendors.map((v) => ({ ...v })),
     products: d.products.map((p) => ({ ...p })),
@@ -186,7 +215,12 @@ export function buildBooksPayload(data: AppData): Record<string, unknown> {
       description: b.description, subtotal: b.subtotal, hst: b.hst, total: b.total, status: b.status,
       expense_account: b.expenseAccount, source: b.source ?? null,
     })),
-    expenses: d.expenses.map((e) => ({ ...e })),
+    // Explicit columns only: expense.hst has no column (it rides in
+    // details.expenseTax) and must not reach the table insert.
+    expenses: d.expenses.map((e) => ({
+      id: e.id, date: e.date, description: e.description,
+      category: e.category, amount: e.amount, account: e.account,
+    })),
     transactions: d.transactions.map((t) => ({ ...t, source: t.source ?? null })),
     pay_runs: d.payRuns.map((r) => ({
       id: r.id, period: r.period, date: r.date, status: r.status, stubs: r.stubs,
@@ -236,6 +270,10 @@ export function normalizeAppData(d: AppData): AppData {
     savedReports: arr(d.details.savedReports),
     learnedRules: arr(d.details.learnedRules),
   };
+  // Unpack details-JSONB sidecars (cloud load / older local copies):
+  // object fields already present win over the packed copy.
+  const employeePayroll = d.details.employeePayroll ?? {};
+  const expenseTax = d.details.expenseTax ?? {};
   return {
     ...d,
     details,
@@ -243,14 +281,16 @@ export function normalizeAppData(d: AppData): AppData {
     vendors: arr(d.vendors),
     products: arr(d.products),
     accounts: arr(d.accounts),
-    employees: arr(d.employees),
+    employees: arr(d.employees).map((e) => ({ ...(employeePayroll[e.id] ?? {}), ...e })),
     invoices: arr(d.invoices).map((i) => ({
       ...i,
       lines: arr(i.lines),
       attachments: arr(i.attachments),
     })),
     bills: arr(d.bills).map((b) => ({ ...b, attachments: arr(b.attachments) })),
-    expenses: arr(d.expenses),
+    expenses: arr(d.expenses).map((e) =>
+      e.hst === undefined && expenseTax[e.id] ? { ...e, hst: expenseTax[e.id].hst } : e
+    ),
     transactions: arr(d.transactions),
     payRuns: arr(d.payRuns).map((r) => ({ ...r, stubs: arr(r.stubs) })),
     ledger: arr(d.ledger),
@@ -417,7 +457,8 @@ export async function loadCloudData(db: Db, userId: string, profile: ProfileKey)
     payRuns: payRuns.map((r) => ({ id: r.id, period: r.period, date: r.date, status: r.status, stubs: (r.stubs as never) ?? [], gross: r.gross, net: r.net })),
     ledger: ledger.map((l) => ({ id: l.id, date: l.date, description: l.description, account: l.account, debit: l.debit, credit: l.credit, ref: l.ref ?? "" })),
   };
-  return data;
+  // Unpack details sidecars (employee payroll settings, expense ITC).
+  return normalizeAppData(data);
 }
 
 /**
@@ -508,7 +549,7 @@ async function saveCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey
  */
 async function saveLegacyTables(db: Db, userId: string, profile: ProfileKey, next: AppData): Promise<void> {
   // 2. Upsert the profile row (details).
-  const prof = await db.from("profiles").upsert({ ...rowBase(userId, profile), details: next.details, updated_at: new Date().toISOString() });
+  const prof = await db.from("profiles").upsert({ ...rowBase(userId, profile), details: packedDetails(next), updated_at: new Date().toISOString() });
   if (prof.error) throw new Error(`Could not save profile: ${prof.error.message}`);
 
   // 3. Replace each child table.
@@ -530,7 +571,10 @@ async function saveLegacyTables(db: Db, userId: string, profile: ProfileKey, nex
     description: b.description, subtotal: b.subtotal, hst: b.hst, total: b.total, status: b.status,
     expense_account: b.expenseAccount, source: b.source ?? null,
   })));
-  await replaceTable(db, "expenses", userId, profile, next.expenses.map((e) => ({ ...base, ...e })));
+  await replaceTable(db, "expenses", userId, profile, next.expenses.map((e) => ({
+    ...base, id: e.id, date: e.date, description: e.description,
+    category: e.category, amount: e.amount, account: e.account,
+  })));
   await replaceTable(db, "transactions", userId, profile, next.transactions.map((t) => ({ ...base, ...t })));
   await replaceTable(db, "pay_runs", userId, profile, next.payRuns.map((r) => ({
     ...base, id: r.id, period: r.period, date: r.date, status: r.status, stubs: r.stubs, gross: r.gross, net: r.net,

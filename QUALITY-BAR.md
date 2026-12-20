@@ -20,19 +20,40 @@ never claimed verified from a desktop check.
 
 ## Proven-good (regression-covered)
 Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
-+ `tests/guest-rpc.test.mjs`:
++ `tests/guest-rpc.test.mjs` + `tests/tax-payroll.test.mjs`:
 - Ledger edit-twice: invoice 100 → 120 → 130 nets AR 130 (no
   double-reversal); delete-after-edit zeroes; re-reverse is a no-op.
 - Cloud pagination: loads past PostgREST's 1,000-row cap; refuses an
   incomplete copy (exact-count mismatch) so a save can't delete rows.
 - Seed HST identity: ledger HST Payable = Σ invoice HST, ITC = Σ bill
-  HST; ledger balanced; cash $80,000 / payroll gross $26,000 / net
-  $19,000 targets intact.
+  HST; ledger balanced; honest seed — fixed $65,000 opening cash,
+  payroll gross $26,000 / net $21,093.57 derived from plain
+  calcDeductions (the ~$2,048.42 invented-tax top-up to $19,000 and
+  the $80,000 cash plug are removed; stubs asserted equal to live
+  stubForAdjusted output).
 - Seed employer share: CPP/CPP2 matched + EI 1.4× posted to payables
   and expensed (5150 Employer Payroll Costs), same as live pay runs.
 - Payroll constants: CPP cap $4,230.45/yr, CPP2 $416/yr, EI
   $1,123.07/yr; contractors withheld $0.
-- Payroll floors: negative gross/hours/bonus → $0 deductions, $0 net.
+- Payroll floors: negative gross/hours/bonus → $0 deductions, $0 net;
+  Infinity/NaN pay inputs → $0 stub, deductions capped at gross.
+- HST taxable flag: per-line/product flag honoured (mixed invoice,
+  fully zero-rated = $0 HST, legacy line = taxable); bill HST-applies
+  choice; import/OCR honour reviewed HST instead of forced 13%.
+- Expense ITC split: opt-in HST-included split (net + ITC = paid,
+  $113 = $100 + $13), posting debits expense net + HST Receivable
+  (ITC); stored ITC clamped so net never negative.
+- Payroll T4032 structure: taxable = gross − enhanced CPP deduction;
+  BPA/TD1 + Canada employment + base-CPP + EI credits at 14%/5.05%;
+  Ontario surtax ($5,818/$7,446), tax reduction, Health Premium
+  bands; pay frequency annualisation; TD1 claims + extra tax;
+  YTD caps from opening YTD + Approved/Paid same-year runs (CPP2
+  band crossing). CRA-style examples: $100k/yr and $75k bi-weekly
+  (sources cited in tests/tax-payroll.test.mjs).
+- No-schema-change packing: employee TD1/frequency/YTD and expense
+  ITC ride in profiles.details JSONB (packedDetails/normalize),
+  table rows carry only real columns.
+- Lint: `npm run lint` green, 0 errors / 0 warnings.
 - Guest isolation: explicit `enteredAs` guest|account entry; guest
   ignores a stored session user for data/save/sync/payroll/Genie/docs
   (sessionStorage only), nothing loads behind the sign-in card,
@@ -77,9 +98,13 @@ Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
    embedded-Postgres (PGlite) execution run; it has NOT been
    executed against the live Supabase project. Apply only together
    with/after the client sending `p_expected_user_id`.
-2. Product `taxable` flag not honoured in invoice HST calc.
-3. Payroll tax structure simplifications (no ON surtax/health premium,
-   monthly annualisation) — estimates only.
+2. Payroll remains an estimate: no RRSP/union/other credits or
+   deductions, no taxable benefits, no CPP age/exemption rules,
+   one-off bonuses annualised like regular pay, Ontario only.
+   Confirm against CRA tables/PDOC before remitting.
+3. Expense ITC is a flat 13% split when ticked — no partial-ITC
+   (e.g. meals 50%) or other-province rates; user must only tick
+   when the receipt supports the claim.
 4. Premium hero/design pass.
 5. Storage owner-read policy in `supabase/schema.sql` must be applied
    to the live Supabase project (owner approval) — repo fix alone does

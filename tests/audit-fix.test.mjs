@@ -8,9 +8,7 @@ import {
   grossFor,
   seedCompany,
   stubForAdjusted,
-  TARGET_CASH,
-  TARGET_PAYROLL_GROSS,
-  TARGET_PAYROLL_NET,
+  DEMO_OPENING_CASH,
 } from "../lib/seed.ts";
 import { HST_RATE, round2 } from "../lib/types.ts";
 
@@ -92,12 +90,24 @@ test("seed: HST identity — ledger HST payable/ITC equal invoice/bill HST", () 
     assert.equal(i.hst, round2(i.subtotal * HST_RATE));
     assert.equal(i.total, round2(i.subtotal + i.hst));
   }
-  // Ledger balanced, cash/payroll targets intact.
+  // Ledger balanced. Honest seed: fixed opening cash, payroll net is
+  // whatever plain calcDeductions derives to (no $2,048.42 tax top-up
+  // forcing net to $19,000, no cash plug forcing $80,000).
   assert.equal(round2(d.ledger.reduce((s, l) => s + l.debit - l.credit, 0)), 0);
-  assert.equal(net(d.ledger, "1000 Cash — Bank"), TARGET_CASH);
   const nov = d.payRuns.find((r) => r.id === "pr-nov");
-  assert.equal(nov.gross, TARGET_PAYROLL_GROSS);
-  assert.equal(nov.net, TARGET_PAYROLL_NET);
+  assert.equal(nov.gross, 26000); // sum of the demo salaries/hours
+  assert.equal(nov.net, 21093.57);
+  assert.notEqual(nov.net, 19000);
+  for (const stub of nov.stubs) {
+    const emp = d.employees.find((e) => e.id === stub.employeeId);
+    assert.deepEqual(
+      { cpp: stub.cpp, cpp2: stub.cpp2, ei: stub.ei, fedTax: stub.fedTax, provTax: stub.provTax, net: stub.net },
+      (() => { const x = stubForAdjusted(emp, {}); return { cpp: x.cpp, cpp2: x.cpp2, ei: x.ei, fedTax: x.fedTax, provTax: x.provTax, net: x.net }; })()
+    );
+  }
+  const opening = d.ledger.find((l) => l.ref === "OPEN" && l.debit > 0);
+  assert.equal(opening.debit, DEMO_OPENING_CASH);
+  assert.equal(net(d.ledger, "1000 Cash — Bank"), 67689.33);
 });
 
 test("seed: employer CPP/EI share is posted to payables and expensed", () => {
@@ -113,19 +123,30 @@ test("seed: employer CPP/EI share is posted to payables and expensed", () => {
   assert.equal(net(d.ledger, "5150 Employer Payroll Costs"), round2(erCpp + erEi));
 });
 
-test("payroll constants: CPP/EI caps and employer share (2026 T4032-ON)", () => {
-  const high = calcDeductions(20000, "salary"); // $240k/yr — above every cap
-  assert.equal(high.cpp, round2(4230.45 / 12));
-  assert.equal(high.cpp2, round2(416 / 12));
-  assert.equal(high.ei, round2(1123.07 / 12));
+test("payroll constants: CPP/EI per-period + YTD caps and employer share (2026 T4032-ON)", () => {
+  // First monthly period at $20,000: CPP on the period's pensionable
+  // earnings less the prorated $3,500 exemption — the annual maximum
+  // is reached through YTD capping over later periods, not cap/12.
+  const high = calcDeductions(20000, "salary");
+  assert.equal(high.cpp, round2((20000 - 3500 / 12) * 0.0595));
+  assert.equal(high.cpp2, 0); // YTD earnings have not crossed $74,600 yet
+  assert.equal(high.ei, round2(20000 * 0.0163));
+  const capped = calcDeductions(20000, "salary", {
+    ytdGross: 90000, ytdCpp: 4230.45, ytdCpp2: 416, ytdEi: 1123.07,
+  });
+  assert.equal(capped.cpp, 0);
+  assert.equal(capped.cpp2, 0);
+  assert.equal(capped.ei, 0);
   const share = employerShare({ cpp: 100, cpp2: 10, ei: 50 });
   assert.deepEqual(share, { employerCpp: 110, employerEi: 70 });
-  assert.deepEqual(calcDeductions(5000, "contractor"), { cpp: 0, cpp2: 0, ei: 0, fedTax: 0, provTax: 0 });
+  const zero = { cpp: 0, cpp2: 0, ei: 0, fedTax: 0, provTax: 0, onSurtax: 0, onHealthPremium: 0, taxableAnnual: 0 };
+  assert.deepEqual(calcDeductions(5000, "contractor"), zero);
 });
 
 test("payroll floors: negative gross/hours/bonus never create negative deductions or net", () => {
-  assert.deepEqual(calcDeductions(-1000, "salary"), { cpp: 0, cpp2: 0, ei: 0, fedTax: 0, provTax: 0 });
-  assert.deepEqual(calcDeductions(0, "salary"), { cpp: 0, cpp2: 0, ei: 0, fedTax: 0, provTax: 0 });
+  const zero = { cpp: 0, cpp2: 0, ei: 0, fedTax: 0, provTax: 0, onSurtax: 0, onHealthPremium: 0, taxableAnnual: 0 };
+  assert.deepEqual(calcDeductions(-1000, "salary"), zero);
+  assert.deepEqual(calcDeductions(0, "salary"), zero);
   const emp = { id: "e", name: "E", email: "", role: "", type: "hourly", salary: 0, hourlyRate: 25, hours: 160 };
   assert.equal(grossFor({ ...emp, hours: -10 }), 0);
   const stub = stubForAdjusted(emp, { hours: -5, bonus: -99999 });

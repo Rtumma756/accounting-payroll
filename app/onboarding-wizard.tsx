@@ -15,7 +15,6 @@ import { uid } from "@/lib/types";
 import {
   ASSET_TYPES,
   BUSINESS_TYPES,
-  EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
   LIABILITY_TYPES,
   PROVINCES,
@@ -270,7 +269,13 @@ function FaqList({ stepId }: { stepId: string }) {
 export function DateField({ value, onChange, label }: { value: string; onChange: (v: string) => void; label: string }) {
   const [text, setText] = useState(value);
   const [showPicker, setShowPicker] = useState(false);
-  useEffect(() => setText(value), [value]);
+  // Adjust state during render when the parent value changes (React's
+  // recommended alternative to a setState-in-effect sync).
+  const [prevValue, setPrevValue] = useState(value);
+  if (value !== prevValue) {
+    setPrevValue(value);
+    setText(value);
+  }
   const commit = (raw: string) => {
     const parsed = parseDateInput(raw);
     if (parsed) {
@@ -804,13 +809,13 @@ export function OnboardingWizard({
     }
     const t = window.setTimeout(() => saveDraftRef.current(draftRef.current, stepRef.current), 500);
     return () => window.clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+
   }, [draft, step]);
   useEffect(() => {
     return () => {
       if (!finishedRef.current) saveDraftRef.current(draftRef.current, stepRef.current);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+
   }, []);
   const exit = () => {
     saveDraftRef.current(draftRef.current, stepRef.current);
@@ -824,9 +829,12 @@ export function OnboardingWizard({
   /* When the Chart of Accounts step opens, rebuild its picks from
      everything collected so far (bank accounts, income sources,
      categories, assets, liabilities) — keeping the user's earlier
-     ticks and renames. */
-  useEffect(() => {
-    if (steps[step].id !== "chart") return;
+     ticks and renames. Render-time adjustment keyed by step entry
+     (React's alternative to a setState-in-effect sync): runs once
+     each time the step is entered, never while editing it. */
+  const [chartEnteredAt, setChartEnteredAt] = useState(-1);
+  if (steps[step].id === "chart" && chartEnteredAt !== step) {
+    setChartEnteredAt(step);
     setDraft((d) => {
       const fresh = buildChartPicks({
         businessType: resolvedBusinessType(d),
@@ -851,8 +859,7 @@ export function OnboardingWizard({
       }
       return { ...d, chart: merged };
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step]);
+  }
 
   const goTo = (i: number) => {
     onSaveDraft(draft, Math.max(0, Math.min(steps.length - 1, i)));
@@ -926,7 +933,7 @@ export function OnboardingWizard({
           </div>
           <WhyAsk>
             The Business Number and HST number are how the tax office identifies your business. We only ask so they can
-            print correctly on your invoices — if you don't have them yet, skip them and add them later.
+            print correctly on your invoices — if you don&apos;t have them yet, skip them and add them later.
           </WhyAsk>
           <WF
             label="Fiscal year-end"
@@ -1355,7 +1362,7 @@ export function OnboardingWizard({
       </button>
       <WhyAsk>
         Splitting the two dates matters when the business existed before it earned anything. If you&apos;re not sure,
-        use the same date for both — that's right for most businesses.
+        use the same date for both — that&apos;s right for most businesses.
       </WhyAsk>
     </div>
   );
