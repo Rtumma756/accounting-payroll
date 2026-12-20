@@ -38,16 +38,20 @@ before remitting.
   HST number, addresses, fiscal year-end, payroll account) appear on invoice,
   pay stub and report headers. Switch between Company and Personal
   bookkeeping profiles; the two sets of books stay separate.
-- **UI/UX** — sidebar + topbar app shell, dark mode (auto / light / dark),
-  sortable + searchable tables, modal forms with inline validation and live
-  totals, toast confirmations, SVG charts and sparklines, payroll step wizard,
-  print-friendly invoices and pay stubs, keyboard-friendly (Enter to save,
-  Esc to close), responsive mobile-first.
+- **UI/UX** — premium hero (real Overview UI preview, fictional demo
+  figures labelled) + sidebar/topbar app shell, phone bottom navigation
+  (all 12 sections), sticky table action column at phone width,
+  phone-legible cash-flow chart (last 6 months with activity), dark mode
+  (auto / light / dark), sortable + searchable tables, modal forms with
+  inline validation and live totals, toast confirmations, SVG charts and
+  sparklines, payroll step wizard, print-friendly invoices and pay stubs,
+  keyboard-friendly (Enter to save, Esc to close), motion disabled under
+  prefers-reduced-motion, responsive phone / tablet / desktop.
 
 ## Demo data
 
-Seeded once with demo company "Demo Consulting Ltd." — every name, company and figure in the demo is fictional sample data: 19 accounts, 6 invoices,
-5 bills, 6 employees, 1 paid November pay run (gross $26,000 / net
+Seeded once with demo company "Demo Consulting Ltd." — every name, company and figure in the demo is fictional sample data: 20 accounts, 6 invoices,
+5 bills, 6 employees, 1 paid November pay run and 1 December Draft pay run (gross $26,000 / net
 $21,093.57 — plain deduction calc, no plug to a round target), cash
 $67,689.33 from a fixed $65,000 opening balance, HST collected
 $4,459 / owing $3,305.90, demo

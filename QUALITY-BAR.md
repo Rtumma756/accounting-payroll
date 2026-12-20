@@ -14,7 +14,13 @@ never claimed verified from a desktop check.
   owner's separate approval. Schema/SQL changes are never applied to the
   live Supabase project without explicit approval.
 - **Phone + web**: 390px phone (no overflow/clipping, KPI cards 2×2,
-  all views reachable) + full desktop + intermediate widths.
+  all 12 views reachable from the phone bottom nav, table
+  decision/action column sticky-visible at phone width, cash-flow
+  chart labels ≥ ~11px effective at 390px) + tablet + full desktop.
+  Premium pass Dec 20: cinematic hero with the real Overview UI
+  (fictional demo figures, labelled), calm cards/soft depth,
+  consistent section icons, motion off under prefers-reduced-motion,
+  Beta/Demo pills persistent in topbar and hero.
 - **Labels**: every form label associated with its control (F/WF
   wrappers inject id/htmlFor for single input/select/textarea).
 
@@ -103,7 +109,8 @@ Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
 
 ## Phone tests (not desktop-verifiable)
 - 390px: KPI 2×2, topbar Beta/Demo pills wrap without overflow,
-  mobile nav strip scrolls, forms usable, tap label focuses field.
+  bottom nav scrolls with all 12 sections, sticky table action
+  column, forms usable, tap label focuses field.
 - Real-device sign-in + cloud sync round-trip.
 
 ## Known residuals (ranked, not yet fixed)
@@ -122,7 +129,6 @@ Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
 3. Expense ITC is a flat 13% split when ticked — no partial-ITC
    (e.g. meals 50%) or other-province rates; user must only tick
    when the receipt supports the claim.
-4. Premium hero/design pass.
-5. Storage owner-read policy in `supabase/schema.sql` must be applied
+4. Storage owner-read policy in `supabase/schema.sql` must be applied
    to the live Supabase project (owner approval) — repo fix alone does
    not change live policies.

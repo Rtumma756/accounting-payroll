@@ -342,36 +342,45 @@ function Sparkline({ data, color = "#14608a", width = 120, height = 32 }: { data
 }
 
 function CashFlowChart({ data }: { data: { month: string; inn: number; out: number }[] }) {
-  const W = 640;
-  const H = 220;
-  const PAD = 36;
-  const max = Math.max(...data.flatMap((d) => [d.inn, d.out]), 1);
-  const bw = (W - PAD * 2) / data.length;
-  const barW = Math.min(34, bw / 2 - 6);
+  // Phone-legible by construction: a 360-wide viewBox renders ~1:1 at
+  // 390px, so 12-13px labels stay ~12px on screen (the old 640-wide
+  // viewBox shrank 11px labels to ~5.5px). Only the last 6 months with
+  // activity are plotted; full amounts stay in each bar's <title>.
+  const rows = data.slice(-6);
+  const W = 360;
+  const H = 236;
+  const PAD = 28;
+  const max = Math.max(...rows.flatMap((d) => [d.inn, d.out]), 1);
+  const bw = (W - PAD * 2) / rows.length;
+  const barW = Math.min(20, bw / 2 - 4);
   const y = (v: number) => H - PAD - (v / max) * (H - PAD * 2);
+  const compact = (v: number) =>
+    v >= 1000 ? `$${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}k` : fmt(v);
+  const shortMonth = (m: string) =>
+    new Date(m + "-01T00:00:00").toLocaleDateString("en-CA", { month: "short" });
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="w-100" role="img" aria-label="Cash flow chart, money in versus money out by month">
+    <svg viewBox={`0 0 ${W} ${H}`} className="w-100 cashflow-chart" role="img" aria-label="Cash flow chart, money in versus money out by month, last six months with activity">
       {[0.25, 0.5, 0.75, 1].map((f) => (
         <line key={f} x1={PAD} x2={W - PAD} y1={y(max * f)} y2={y(max * f)} stroke="var(--bs-border-color)" strokeWidth="1" />
       ))}
-      {data.map((d, i) => {
+      {rows.map((d, i) => {
         const x = PAD + i * bw + bw / 2;
         return (
           <g key={d.month}>
-            <rect x={x - barW - 3} y={y(d.inn)} width={barW} height={H - PAD - y(d.inn)} fill="#198754" rx="3">
-              <title>{`In: ${fmt(d.inn)}`}</title>
+            <rect x={x - barW - 2} y={y(d.inn)} width={barW} height={H - PAD - y(d.inn)} fill="#198754" rx="4">
+              <title>{`${monthLabel(d.month + "-01")} in: ${fmt(d.inn)}`}</title>
             </rect>
-            <rect x={x + 3} y={y(d.out)} width={barW} height={H - PAD - y(d.out)} fill="#dc3545" rx="3">
-              <title>{`Out: ${fmt(d.out)}`}</title>
+            <rect x={x + 2} y={y(d.out)} width={barW} height={H - PAD - y(d.out)} fill="#dc3545" rx="4">
+              <title>{`${monthLabel(d.month + "-01")} out: ${fmt(d.out)}`}</title>
             </rect>
-            <text x={x} y={H - 12} textAnchor="middle" fontSize="11" fill="var(--app-muted)">
-              {monthLabel(d.month + "-01")}
+            <text x={x} y={H - 8} textAnchor="middle" fontSize="13" fill="var(--app-muted)">
+              {shortMonth(d.month)}
             </text>
-            <text x={x - barW / 2 - 3} y={y(d.inn) - 4} textAnchor="middle" fontSize="10" fill="#198754" fontWeight="700">
-              {fmt(d.inn)}
+            <text x={x - barW / 2 - 2} y={y(d.inn) - 5} textAnchor="middle" fontSize="13" fill="#198754" fontWeight="700">
+              {compact(d.inn)}
             </text>
-            <text x={x + barW / 2 + 3} y={y(d.out) - 4} textAnchor="middle" fontSize="10" fill="#dc3545" fontWeight="700">
-              {fmt(d.out)}
+            <text x={x + barW / 2 + 2} y={y(d.out) - 5} textAnchor="middle" fontSize="13" fill="#dc3545" fontWeight="700">
+              {compact(d.out)}
             </text>
           </g>
         );
@@ -399,6 +408,29 @@ function Stepper({ steps, current }: { steps: string[]; current: number }) {
   );
 }
 
+/* Consistent stroke icons for every section (sidebar + phone bottom nav). */
+function NavIcon({ name }: { name: string }) {
+  const paths: Record<string, ReactNode> = {
+    overview: (<><path d="M3 11.5 12 4l9 7.5" /><path d="M5.5 10v9h13v-9" /></>),
+    sales: (<><path d="M6 3h12v18l-2-1.5L14 21l-2-1.5L10 21l-2-1.5L6 21z" /><path d="M9 8h6M9 12h6" /></>),
+    expenses: (<><path d="M3 7a2 2 0 0 1 2-2h13a1 1 0 0 1 1 1v2" /><path d="M3 7v10a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1H5a2 2 0 0 1-2-2z" /><circle cx="16.5" cy="14" r="1" fill="currentColor" /></>),
+    books: (<><path d="M4 4a2 2 0 0 1 2-2h14v18H6a2 2 0 0 0-2 2z" /><path d="M4 20a2 2 0 0 1 2-2h14" /></>),
+    payroll: (<><circle cx="9" cy="8" r="3.2" /><path d="M3.5 20c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5" /><path d="M16 5.4a3.2 3.2 0 0 1 0 5.9M17.8 15.4c1.5.7 2.4 2.2 2.7 4.6" /></>),
+    planning: (<><path d="M4 20V10M10 20V4M16 20v-8M22 20H2" /></>),
+    revenue: (<><path d="M3 17l6-6 4 4 7-8" /><path d="M14 7h6v6" /></>),
+    "bank-feeds": (<><path d="M3 9.5 12 4l9 5.5" /><path d="M5 10v8M9.7 10v8M14.3 10v8M19 10v8M3 20h18" /></>),
+    automation: (<path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5z" />),
+    recon: (<><circle cx="11" cy="11" r="6.5" /><path d="m20 20-4.3-4.3M8.5 11l2 2 3.5-3.5" /></>),
+    reports: (<><path d="M6 2h9l4 4v16H6z" /><path d="M14 2v5h5M9 13v4M12.5 10v7M16 15v2" /></>),
+    setup: (<><circle cx="12" cy="12" r="3.2" /><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" /></>),
+  };
+  return (
+    <svg className="nav-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {paths[name] ?? paths.overview}
+    </svg>
+  );
+}
+
 /* ---------- account sign-in (Supabase Auth) ---------- */
 
 /** Supabase's raw errors ("email rate limit exceeded", "User already
@@ -422,6 +454,28 @@ function friendlyAuthError(msg: string): string {
     return "There's a problem with the password — it needs at least 6 characters.";
   }
   return msg || "Sign-in failed — please try again.";
+}
+
+
+type DemoPreview = { cash: number; next?: PayRun; openInv: number; openBills: number; hstOwing: number };
+let demoPreviewCache: DemoPreview | null = null;
+/** Overview metrics from the fictional demo seed, for the labelled
+    hero preview only. Display-only: never stored, never loaded into
+    guest or account books. Cached so the snapshot stays stable. */
+function demoPreview(): DemoPreview {
+  if (demoPreviewCache) return demoPreviewCache;
+  const demo = seedCompany();
+  demoPreviewCache = {
+    cash: cashBalance(demo.accounts, demo.ledger),
+    next: demo.payRuns.find((r) => r.status === "Draft"),
+    openInv: round2(demo.invoices.filter((i) => i.status !== "Paid").reduce((a, i) => a + i.total, 0)),
+    openBills: round2(demo.bills.filter((b) => b.status !== "Paid").reduce((a, b) => a + b.total, 0)),
+    hstOwing: round2(
+      balanceByNameLib(demo.accounts, demo.ledger, "HST Payable") -
+        balanceByNameLib(demo.accounts, demo.ledger, "HST Receivable (ITC)")
+    ),
+  };
+  return demoPreviewCache;
 }
 
 function AuthCard({
@@ -487,10 +541,69 @@ function AuthCard({
     }
   };
 
+  // Real product UI preview: the actual Overview metrics, computed from
+  // the fictional demo seed and labelled as such. It is display-only —
+  // nothing here loads into guest or account books.
+  // Client-only via useSyncExternalStore (same pattern as theme/today):
+  // the server snapshot is null so prerender never mints seed ids, the
+  // client snapshot computes the fictional demo figures once.
+  const preview = useSyncExternalStore(
+    () => () => {},
+    () => demoPreview(),
+    () => null
+  );
+
   return (
-    <main className="container py-5" style={{ maxWidth: 480 }}>
-      <div className="card p-4 shadow-sm">
-        <h1 className="h4">Accounting &amp; Payroll</h1>
+    <main className="hero-shell">
+      <div className="hero-glow" aria-hidden="true" />
+      <div className="container hero-grid">
+        <section className="hero-copy">
+          <div className="d-flex flex-wrap gap-2 mb-3">
+            <span className="pill pill-beta">Beta</span>
+            <span className="pill pill-demo">Demo preview — fictional</span>
+          </div>
+          <h1 className="hero-title">Your books and payroll, calmly in order.</h1>
+          <p className="hero-sub">
+            Canadian small-business bookkeeping: HST invoices and bills, a real
+            double-entry ledger, and Ontario payroll estimates (2026 CRA
+            T4032-ON) — verify figures before remitting.
+          </p>
+          <div className="hero-preview card" aria-label="Demo preview of the Overview dashboard — fictional figures">
+            <div className="hero-preview-head">
+              <span className="fw-bold">Overview</span>
+              <span className="pill pill-demo">Demo data — fictional</span>
+            </div>
+            <div className="hero-kpis">
+              <div className="hero-kpi">
+                <span>Cash balance</span>
+                <strong>{preview ? fmt(preview.cash) : "—"}</strong>
+              </div>
+              <div className="hero-kpi">
+                <span>Next payroll{preview?.next ? ` · ${preview.next.period} (${preview.next.status})` : ""}</span>
+                <strong>{preview?.next ? fmt(preview.next.net) : "—"}</strong>
+              </div>
+              <div className="hero-kpi">
+                <span>Open invoices / bills</span>
+                <strong>{preview ? fmt(preview.openInv) : "—"} <small>/ {preview ? fmt(preview.openBills) : "—"}</small></strong>
+              </div>
+              <div className="hero-kpi">
+                <span>HST net owing (estimate)</span>
+                <strong>{preview ? fmt(preview.hstOwing) : "—"}</strong>
+              </div>
+            </div>
+            <p className="hero-preview-note mb-0">
+              The actual Overview screen, filled with the fictional demo
+              company. Your own books start empty.
+            </p>
+          </div>
+          <ul className="hero-strip" aria-label="What is built">
+            <li>HST on taxable lines only</li>
+            <li>CPP / EI / Ontario tax estimates</li>
+            <li>Ledger, reports &amp; pay stubs</li>
+          </ul>
+        </section>
+        <section className="card auth-card p-4">
+        <h2 className="h4">Accounting &amp; Payroll</h2>
         <p className="text-muted">
           Sign in to keep your books in your account — synced across devices, safe if you clear the
           browser or change phones.
@@ -548,9 +661,11 @@ function AuthCard({
           Continue without an account — your books start empty and stay in this tab only
         </button>
         <p className="text-muted small mt-2 mb-0">
-          Guest mode never shows anyone else&apos;s books or sample data — every page starts empty until you add
-          your own records. Sign in later to save your books to an account.
+          Guest books never show anyone else&apos;s records and start empty — the labelled demo
+          preview is display-only and is never loaded into your books. Sign in later to save
+          your books to an account.
         </p>
+        </section>
       </div>
     </main>
   );
@@ -1714,7 +1829,7 @@ export default function Home() {
     <main className="app-shell d-flex">
       <aside className="sidebar d-none d-lg-flex flex-column p-3">
         <div className="mb-4">
-          <div className="h5 mb-0">Accounting &amp; Payroll</div>
+          <div className="brand-mark" aria-hidden="true">§</div><div className="h5 mb-0">Accounting &amp; Payroll</div>
           <small className="opacity-75">{displayName}</small>
         </div>
         <nav className="nav flex-column gap-1" aria-label="Sections">
@@ -1722,11 +1837,11 @@ export default function Home() {
             <button
               key={key}
               type="button"
-              className={`nav-link text-start ${tab === key ? "active" : ""}`}
+              className={`nav-link text-start d-flex align-items-center gap-2 ${tab === key ? "active" : ""}`}
               onClick={() => setTab(key)}
               aria-current={tab === key ? "page" : undefined}
             >
-              {label}
+              <NavIcon name={key} /> {label}
             </button>
           ))}
         </nav>
@@ -1761,11 +1876,11 @@ export default function Home() {
               <span className="badge text-bg-secondary d-none d-lg-inline">
                 {NAV.find(([k]) => k === tab)?.[1] ?? ""}
               </span>
-              <span className="badge text-bg-info" title="Beta — figures are estimates; verify payroll/HST before remitting">
+              <span className="pill pill-beta" title="Beta — figures are estimates; verify payroll/HST before remitting">
                 Beta
               </span>
               {isDemoBooks && (
-                <span className="badge text-bg-warning text-dark" title="Demo data is loaded — every name, company and figure is fictional sample data">
+                <span className="pill pill-demo" title="Demo data is loaded — every name, company and figure is fictional sample data">
                   Demo data — fictional
                 </span>
               )}
@@ -1813,8 +1928,8 @@ export default function Home() {
               )}
               {enteredAs === "guest" && (
                 <>
-                  <span className="badge text-bg-warning text-dark" title="Guest mode — your books start empty and live only in this tab">
-                    Guest — books start empty
+                  <span className="badge text-bg-warning text-dark" title="Guest mode — your books started empty and live only in this tab">
+                    Guest — this tab only
                   </span>
                   {supabaseConfigured && (
                     <button type="button" className="btn btn-sm btn-outline-primary" onClick={leaveToAuth}>
@@ -1823,23 +1938,14 @@ export default function Home() {
                   )}
                 </>
               )}
-              <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setTab("setup")}>
+              <button type="button" className="btn btn-sm btn-outline-secondary d-none d-md-inline-block" onClick={() => setTab("setup")}>
                 Company &amp; Personal details
               </button>
             </div>
           </div>
-          <div className="container-fluid d-lg-none mt-2">
-            <nav className="mobile-nav d-flex gap-1" aria-label="Sections">
-              {NAV.map(([key, label]) => (
-                <button key={key} type="button" className={`nav-link ${tab === key ? "active" : ""}`} onClick={() => setTab(key)}>
-                  {label}
-                </button>
-              ))}
-            </nav>
-          </div>
         </div>
 
-        <div className="container-fluid container-lg py-3">
+        <div className="container-fluid container-lg py-3 app-content">
           <p className="text-muted small mb-3">
             {profile === "company"
               ? "Company bookkeeping for " + displayName + ". "
@@ -1885,7 +1991,27 @@ export default function Home() {
           )}
 
         {tab === "overview" && (
-          <section>
+          <section className="view-enter">
+            <div className="overview-hero mb-4">
+              <div>
+                <div className="d-flex flex-wrap gap-2 mb-2">
+                  <span className="pill pill-beta">Beta</span>
+                  {isDemoBooks && <span className="pill pill-demo">Demo data — fictional</span>}
+                </div>
+                <h2 className="overview-hero-title">{displayName}</h2>
+                <p className="overview-hero-sub mb-0">
+                  {nextRun
+                    ? `Next: ${nextRun.period} payroll (${nextRun.status}) — net ${fmt(nextRun.net)}${nextRemittance ? `, remittance due ${nextRemittance}` : ""}. Ontario payroll figures are estimates; verify before remitting.`
+                    : openInvoices.length > 0
+                      ? `${openInvoices.length} open invoice${openInvoices.length === 1 ? "" : "s"} totalling ${fmt(openInvTotal)} to collect.`
+                      : "No upcoming payroll or open invoices — add a record to get started."}
+                </p>
+              </div>
+              <div className="overview-hero-actions">
+                <button type="button" className="btn btn-light" onClick={() => setTab("payroll")}>Review payroll</button>
+                <button type="button" className="btn btn-outline-light" onClick={() => setTab("sales")}>View invoices</button>
+              </div>
+            </div>
             <div className="row g-3 mb-4">
               <div className="col-6 col-md-3">
                 <div className="card kpi-card h-100">
@@ -1964,7 +2090,7 @@ export default function Home() {
               <div className="col-md-7">
                 <div className="card h-100">
                   <div className="card-body">
-                    <h2 className="h6">Cash flow — money in vs money out</h2>
+                    <h2 className="h6">Cash flow — money in vs money out <span className="text-muted fw-normal">(last 6 months with activity)</span></h2>
                     {cashFlow.length === 0 ? (
                       <p className="text-muted">No cash movements yet.</p>
                     ) : (
@@ -5425,6 +5551,21 @@ export default function Home() {
         onDismissHint={() => setWizardHintDismissed(true)}
       />
     )}
+
+    <nav className="bottom-nav d-lg-none" aria-label="Sections">
+      {NAV.map(([key, label]) => (
+        <button
+          key={key}
+          type="button"
+          className={`bottom-nav-item ${tab === key ? "active" : ""}`}
+          onClick={() => setTab(key)}
+          aria-current={tab === key ? "page" : undefined}
+        >
+          <NavIcon name={key} />
+          <span>{label}</span>
+        </button>
+      ))}
+    </nav>
 
     <div className="toast-stack" aria-live="polite">
       {toasts.map((t) => (
