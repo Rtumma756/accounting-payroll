@@ -2,12 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   calcDeductions,
+  CPP_MAX,
+  CPP2_MAX,
+  EI_MAX,
+  refreshPayRun,
   ontarioHealthPremium,
   ontarioSurtax,
   stubForAdjusted,
   ytdForEmployee,
 } from "../lib/seed.ts";
-import { billTotals, expenseSplit, invoiceTotals, storedExpenseSplit } from "../lib/tax.ts";
+import { billTotals, expenseSplit, invoiceTotals, ocrHstDefaults, storedExpenseSplit, storedHstOverride } from "../lib/tax.ts";
 import { buildBooksPayload, normalizeAppData, packedDetails } from "../lib/cloud.ts";
 import { emptyData, seedCompany } from "../lib/seed.ts";
 import { round2 } from "../lib/types.ts";
@@ -183,4 +187,105 @@ test("cloud packing: TD1/frequency/expense-ITC ride in details, not table rows",
   });
   assert.equal(loaded.employees[0].payPeriodsPerYear, 26);
   assert.equal(loaded.expenses[0].hst, 13);
+});
+
+/* ---- QA fix round: exact HST preservation, OCR defaults, stale runs ---- */
+
+test("exact HST override: stored partial/$0 preserved, 13% needs none", () => {
+  // Imported invoice: $1,000 taxable lines but only $50 HST charged.
+  const lines = [{ desc: "Mixed supply", qty: 1, rate: 1000, taxable: true }];
+  assert.equal(invoiceTotals(lines).hst, 130);
+  assert.equal(storedHstOverride(50, 130), 50);
+  assert.deepEqual(invoiceTotals(lines, 50), {
+    subtotal: 1000, taxableSubtotal: 1000, hst: 50, total: 1050,
+  });
+  // $0 HST on taxable-looking lines is an override too (zero-rated import).
+  assert.equal(storedHstOverride(0, 130), 0);
+  assert.equal(invoiceTotals(lines, 0).total, 1000);
+  // Stored == computed: no override, normal 13% rule governs edits.
+  assert.equal(storedHstOverride(130, 130), null);
+  assert.equal(storedHstOverride(0, 0), null);
+  assert.equal(storedHstOverride(NaN, 130), null);
+  assert.equal(storedHstOverride(-5, 130), null);
+  // Bill: partial ITC preserved the same way.
+  assert.equal(storedHstOverride(26, billTotals(1000, true).hst), 26);
+  assert.deepEqual(billTotals(1000, true, 26), { subtotal: 1000, hst: 26, total: 1026 });
+  assert.deepEqual(billTotals(1000, false, null), { subtotal: 1000, hst: 0, total: 1000 });
+});
+
+test("OCR defaults from parsed HST: 0 unticked, partial exact, full 13% normal", () => {
+  assert.deepEqual(ocrHstDefaults(0, 1000), { applies: false, override: null, linesTaxable: false });
+  assert.deepEqual(ocrHstDefaults(50, 1000), { applies: true, override: 50, linesTaxable: true });
+  assert.deepEqual(ocrHstDefaults(130, 1000), { applies: true, override: null, linesTaxable: true });
+  // No subtotal read yet: a positive parsed HST is kept exact.
+  assert.deepEqual(ocrHstDefaults(13, 0), { applies: true, override: 13, linesTaxable: true });
+  assert.deepEqual(ocrHstDefaults(NaN, 1000), { applies: false, override: null, linesTaxable: false });
+});
+
+const staleEmp = {
+  id: "e1", name: "Stale Sue", email: "", role: "", type: "salary",
+  salary: 6000, hourlyRate: 0, hours: 0,
+};
+const runOf = (id, date, status, stub) => ({
+  id, period: id, date, status, stubs: [stub], gross: stub.gross, net: stub.net,
+});
+
+test("stale Draft recomputes vs Approved/Paid YTD and cannot breach CPP/EI caps", () => {
+  // Drafted when YTD was empty: full CPP/EI withheld.
+  const drafted = stubForAdjusted(staleEmp, {}, { ytdGross: 0, ytdCpp: 0, ytdCpp2: 0, ytdEi: 0 });
+  assert.ok(drafted.cpp > 300 && drafted.ei > 90);
+  const draft = runOf("draft", "2026-12-15", "Draft", drafted);
+  // Another run was Approved afterwards (later date, same year),
+  // consuming nearly all CPP/EI room: $30 CPP / $20 EI left.
+  const approved = runOf("approved", "2026-12-20", "Approved", {
+    employeeId: "e1", name: "Stale Sue", gross: 70000,
+    cpp: CPP_MAX - 30, cpp2: CPP2_MAX, ei: EI_MAX - 20,
+    fedTax: 0, provTax: 0, net: 0,
+  });
+  const r = refreshPayRun(draft, [staleEmp], [draft, approved]);
+  assert.equal(r.breaches.length, 0);
+  assert.equal(r.changed.length, 1);
+  assert.equal(r.stubs[0].gross, drafted.gross); // drafted gross never moves
+  assert.ok(r.stubs[0].cpp <= 30, `cpp ${r.stubs[0].cpp}`);
+  assert.equal(r.stubs[0].cpp2, 0);
+  assert.ok(r.stubs[0].ei <= 20, `ei ${r.stubs[0].ei}`);
+  assert.ok(r.stubs[0].net > drafted.net); // over-withholding returned in net
+  assert.ok(r.stubs[0].ytdCpp <= CPP_MAX + 0.005);
+  assert.ok(r.stubs[0].ytdEi <= EI_MAX + 0.005);
+  // Idempotent: the refreshed run rechecks clean (second click proceeds).
+  const again = refreshPayRun({ ...draft, stubs: r.stubs }, [staleEmp], [draft, approved]);
+  assert.equal(again.changed.length, 0);
+  assert.equal(again.breaches.length, 0);
+  // A Draft/Review neighbour consumes nothing.
+  const neighbour = runOf("n", "2026-12-10", "Review", approved.stubs[0]);
+  assert.equal(refreshPayRun(draft, [staleEmp], [draft, neighbour]).changed.length, 0);
+  // Prior year consumes nothing.
+  const lastYear = runOf("ly", "2025-12-20", "Paid", approved.stubs[0]);
+  assert.equal(refreshPayRun(draft, [staleEmp], [draft, lastYear]).changed.length, 0);
+});
+
+test("stale run with deleted employee is cap-trimmed, net made whole", () => {
+  const drafted = stubForAdjusted(staleEmp, {}, {});
+  const draft = runOf("draft", "2026-12-15", "Approved", drafted);
+  const paid = runOf("paid", "2026-11-15", "Paid", {
+    employeeId: "e1", name: "Stale Sue", gross: 70000,
+    cpp: CPP_MAX - 10, cpp2: 0, ei: EI_MAX - 5, fedTax: 0, provTax: 0, net: 0,
+  });
+  const r = refreshPayRun(draft, [], [draft, paid]); // employee deleted
+  assert.equal(r.stubs[0].cpp, 10);
+  assert.equal(r.stubs[0].ei, 5);
+  assert.equal(
+    r.stubs[0].net,
+    round2(drafted.net + (drafted.cpp - 10) + (drafted.cpp2 ?? 0) + (drafted.ei - 5))
+  );
+  assert.equal(r.breaches.length, 0);
+});
+
+test("seed December Draft is not stale against the November Paid run", () => {
+  const d = seedCompany();
+  const dec = d.payRuns.find((r) => r.status === "Draft");
+  assert.ok(dec);
+  const r = refreshPayRun(dec, d.employees, d.payRuns);
+  assert.equal(r.changed.length, 0);
+  assert.equal(r.breaches.length, 0);
 });

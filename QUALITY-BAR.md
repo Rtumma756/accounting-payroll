@@ -40,6 +40,23 @@ Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
 - HST taxable flag: per-line/product flag honoured (mixed invoice,
   fully zero-rated = $0 HST, legacy line = taxable); bill HST-applies
   choice; import/OCR honour reviewed HST instead of forced 13%.
+- Exact-HST preservation: an imported/OCR HST that differs from the
+  13% computation (partial charge, or $0 on taxable-looking lines)
+  survives opening/editing an invoice or bill unchanged
+  (`storedHstOverride`/`invoiceTotals`/`billTotals` override); it
+  clears the moment an amount, line quantity/rate, or taxable flag
+  changes. OCR defaults (`ocrHstDefaults`): parsed HST $0/none →
+  unticked + lines non-taxable; non-13% parsed HST → exact override;
+  exactly 13% → normal ticked behaviour, no override.
+- Stale pay-run cap recheck: `refreshPayRun` recomputes a
+  Draft/Review/Approved run at its drafted gross against opening YTD
+  + all same-year Approved/Paid runs except itself (any date order —
+  caps are annual) before Approve/Paid; changed stubs are saved and
+  held at current status for review with a plain-language notice,
+  an uncured breach blocks outright, a deleted employee's stub is
+  cap-trimmed with net made whole, Draft/Review neighbours and
+  prior-year runs consume nothing, and the recheck is idempotent.
+  Seed December Draft rechecks clean against the November Paid run.
 - Expense ITC split: opt-in HST-included split (net + ITC = paid,
   $113 = $100 + $13), posting debits expense net + HST Receivable
   (ITC); stored ITC clamped so net never negative.

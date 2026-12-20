@@ -24,10 +24,24 @@ export interface InvoiceTotals {
   total: number;
 }
 
+/** Exact HST stored on a record (imported / OCR-read) that differs
+    from the 13%-on-taxable computation — e.g. a partial charge, or
+    $0 on a document whose lines look taxable. Returns that exact
+    amount so an edit preserves it, or null when the stored amount
+    already equals the computed one (nothing to preserve; the normal
+    13% rule governs). Callers clear the override the moment an
+    amount, line quantity/rate, or taxable flag changes. */
+export function storedHstOverride(stored: number, computed: number): number | null {
+  if (!Number.isFinite(stored) || stored < 0) return null;
+  return Math.abs(round2(stored) - round2(computed)) > 0.005 ? round2(stored) : null;
+}
+
 /** Invoice totals from its lines. Each line's own taxable flag
     decides; a legacy line with no flag is taxable (the behaviour
-    those records were created under). */
-export function invoiceTotals(lines: InvoiceLine[]): InvoiceTotals {
+    those records were created under). An exact HST override (from
+    the source document) wins over the 13% computation until the
+    caller clears it on an amount/line/taxable change. */
+export function invoiceTotals(lines: InvoiceLine[], hstOverride?: number | null): InvoiceTotals {
   let subtotal = 0;
   let taxableSubtotal = 0;
   for (const l of lines ?? []) {
@@ -37,18 +51,44 @@ export function invoiceTotals(lines: InvoiceLine[]): InvoiceTotals {
     subtotal = round2(subtotal + amount);
     if (l?.taxable !== false) taxableSubtotal = round2(taxableSubtotal + amount);
   }
-  const hst = round2(Math.max(0, taxableSubtotal) * HST_RATE);
+  const hst =
+    hstOverride !== null && hstOverride !== undefined
+      ? safeAmount(hstOverride)
+      : round2(Math.max(0, taxableSubtotal) * HST_RATE);
   return { subtotal, taxableSubtotal, hst, total: round2(subtotal + hst) };
 }
 
-/** Bill totals honouring whether HST applies to the purchase. */
+/** Bill totals honouring whether HST applies to the purchase, with
+    the same exact-override rule as invoices. */
 export function billTotals(
   subtotal: number,
-  taxable: boolean
+  taxable: boolean,
+  hstOverride?: number | null
 ): { subtotal: number; hst: number; total: number } {
   const sub = safeAmount(subtotal);
-  const hst = hstOn(sub, taxable);
+  const hst =
+    hstOverride !== null && hstOverride !== undefined ? safeAmount(hstOverride) : hstOn(sub, taxable);
   return { subtotal: sub, hst, total: round2(sub + hst) };
+}
+
+/** OCR review defaults from the HST actually read on the document:
+    - parsed HST $0 (or none found): HST starts UNTICKED — a document
+      showing no HST must never gain a forced 13% in review;
+    - parsed HST that is not exactly 13% of the subtotal (partial
+      charge, mixed supply): kept as an exact override;
+    - parsed HST equal to 13%: normal ticked behaviour, no override.
+    Invoice lines start taxable only when the document shows HST. */
+export function ocrHstDefaults(
+  parsedHst: number,
+  subtotal: number
+): { applies: boolean; override: number | null; linesTaxable: boolean } {
+  const parsed = safeAmount(parsedHst);
+  if (parsed <= 0) return { applies: false, override: null, linesTaxable: false };
+  return {
+    applies: true,
+    override: storedHstOverride(parsed, hstOn(subtotal, true)),
+    linesTaxable: true,
+  };
 }
 
 export interface ExpenseSplit {

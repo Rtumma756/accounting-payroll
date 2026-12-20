@@ -30,7 +30,7 @@ import type {
   Vendor,
 } from "@/lib/types";
 import { fmt, round2, uid } from "@/lib/types";
-import { billTotals, expenseSplit, invoiceTotals, safeAmount, storedExpenseSplit } from "@/lib/tax";
+import { billTotals, expenseSplit, invoiceTotals, ocrHstDefaults, safeAmount, storedExpenseSplit, storedHstOverride } from "@/lib/tax";
 import { dataUrlBytes, formatBytes, makeAttachment, processImageFile } from "@/lib/attachments";
 import {
   parseBankCsv,
@@ -96,7 +96,7 @@ import Genie from "../components/Genie";
 import type { GenieContext } from "@/lib/genie";
 import type { OnboardingDraft } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
-import { grossFor, payRunTotals, remittanceDueDate, seedCompany, seedPersonal, stubForAdjusted, ytdForEmployee } from "@/lib/seed";
+import { grossFor, payRunTotals, refreshPayRun, remittanceDueDate, seedCompany, seedPersonal, stubForAdjusted, ytdForEmployee } from "@/lib/seed";
 import {
   detectRecurring,
   findDuplicates,
@@ -2805,6 +2805,12 @@ export default function Home() {
             {data.payRuns.map((run) => {
               const nextStatus: Record<string, string> = { Draft: "Review", Review: "Approved", Approved: "Paid" };
               const expanded = expandedRun === run.id;
+              // Stale-run recheck: deductions drafted before another
+              // run was Approved/Paid may now breach CPP/EI caps.
+              const refresh = run.status !== "Paid" ? refreshPayRun(run, data.employees, data.payRuns) : null;
+              const staleDetail = (refresh?.changed ?? [])
+                .map((c) => `${c.name}: CPP ${fmt(c.before.cpp + (c.before.cpp2 ?? 0))} → ${fmt(c.after.cpp + (c.after.cpp2 ?? 0))}, EI ${fmt(c.before.ei)} → ${fmt(c.after.ei)}, net ${fmt(c.before.net)} → ${fmt(c.after.net)}`)
+                .join("; ");
               return (
                 <div className="card mb-3" key={run.id}>
                   <div className="card-body">
@@ -2832,11 +2838,54 @@ export default function Home() {
                               // pay run dated in a locked period — the
                               // payroll calculation itself is untouched.
                               if (run.status === "Approved" && guardLocked(run.date)) return;
+                              // Approve/Paid gate: a stale run is first
+                              // recalculated against current Approved/
+                              // Paid YTD and held at its current status
+                              // for review — never approved/paid with
+                              // cap-breaching CPP/EI. A breach recompute
+                              // cannot cure blocks outright.
+                              const ns0 = nextStatus[run.status];
+                              if (refresh && refresh.breaches.length > 0) {
+                                showToast(`Blocked — CPP/EI cap breach: ${refresh.breaches.join("; ")}. Fix the earlier run or opening YTD first.`, "danger");
+                                return;
+                              }
+                              if (refresh && refresh.changed.length > 0 && (ns0 === "Approved" || ns0 === "Paid")) {
+                                update((d2) => {
+                                  const r = d2.payRuns.find((x) => x.id === run.id);
+                                  if (!r) return;
+                                  const totals = payRunTotals(refresh.stubs);
+                                  r.stubs = refresh.stubs;
+                                  r.gross = totals.gross;
+                                  r.net = totals.net;
+                                  r.employerCpp = totals.employerCpp;
+                                  r.employerEi = totals.employerEi;
+                                  r.totalRemittance = totals.totalRemittance;
+                                });
+                                setExpandedRun(run.id);
+                                showToast(
+                                  `This run was stale — recalculated against current Approved/Paid year-to-date before ${ns0 === "Paid" ? "paying" : "approving"} (${staleDetail}). Review the updated stubs, then click again to ${ns0 === "Paid" ? "mark paid" : "approve"}.`,
+                                  "info"
+                                );
+                                return;
+                              }
+                              if (refresh && refresh.changed.length > 0 && ns0 === "Review") {
+                                showToast(`Recalculated against current Approved/Paid year-to-date (${staleDetail}).`, "info");
+                              }
                               update((d2) => {
                                 const r = d2.payRuns.find((x) => x.id === run.id);
                                 if (!r) return;
                                 const ns = nextStatus[r.status];
                                 if (!ns) return;
+                                // Draft → Review refreshes in place.
+                                if (refresh && refresh.changed.length > 0) {
+                                  const totals = payRunTotals(refresh.stubs);
+                                  r.stubs = refresh.stubs;
+                                  r.gross = totals.gross;
+                                  r.net = totals.net;
+                                  r.employerCpp = totals.employerCpp;
+                                  r.employerEi = totals.employerEi;
+                                  r.totalRemittance = totals.totalRemittance;
+                                }
                                 r.status = ns as PayRun["status"];
                                 if (ns === "Paid") {
                                   const postDate = r.date || today;
@@ -2914,6 +2963,19 @@ export default function Home() {
                         )}
                       </div>
                     </div>
+                    {refresh && refresh.changed.length > 0 && (
+                      <div className="alert alert-warning py-2 mt-3 mb-0" role="alert">
+                        <strong>Stale deductions:</strong> another Approved/Paid run changed the year-to-date since this run was calculated, so its CPP/EI no longer fits the annual caps ({staleDetail}).
+                        {run.status === "Draft"
+                          ? " Moving to Review recalculates it."
+                          : ` ${run.status === "Approved" ? "Marking paid" : "Approving"} first recalculates it and holds for your review — it will not ${run.status === "Approved" ? "post" : "approve"} with the old amounts.`}
+                      </div>
+                    )}
+                    {refresh && refresh.breaches.length > 0 && (
+                      <div className="alert alert-danger py-2 mt-3 mb-0" role="alert">
+                        <strong>CPP/EI cap breach:</strong> {refresh.breaches.join("; ")}. This run is blocked until the earlier run or opening YTD is fixed.
+                      </div>
+                    )}
                     {expanded && (
                       <div className="table-responsive mt-3">
                         <table className="table table-sm mb-0">
@@ -5154,7 +5216,25 @@ export default function Home() {
         today={today}
         guestBlocked={payrollGuestBlocked}
         onClose={() => setModal(null)}
-        onApprove={(stubs, period, date) => {
+        onApprove={(stubsIn, period, date) => {
+          // Same stale gate as list runs: recompute against the
+          // current Approved/Paid YTD before saving as Approved.
+          const refresh = refreshPayRun(
+            { id: "__guided__", period, date, status: "Draft", stubs: stubsIn, gross: 0, net: 0 },
+            data.employees,
+            data.payRuns
+          );
+          if (refresh.breaches.length > 0) {
+            showToast(`Blocked — CPP/EI cap breach: ${refresh.breaches.join("; ")}.`, "danger");
+            return;
+          }
+          const stubs = refresh.stubs;
+          if (refresh.changed.length > 0) {
+            showToast(
+              `Recalculated against current Approved/Paid year-to-date before approving (${refresh.changed.map((c) => `${c.name}: CPP ${fmt(c.before.cpp + (c.before.cpp2 ?? 0))} → ${fmt(c.after.cpp + (c.after.cpp2 ?? 0))}, EI ${fmt(c.before.ei)} → ${fmt(c.after.ei)}`).join("; ")}).`,
+              "info"
+            );
+          }
           const totals = payRunTotals(stubs);
           update((d2) => {
             d2.payRuns.push({
@@ -5691,8 +5771,8 @@ interface OcrApply {
   number: string;
   lines: InvoiceLine[];
   subtotal: number;
-  /** HST that will be saved (bill: from the HST-applies choice;
-      invoice: derived from the lines' taxable flags). */
+  /** HST that will be saved — the document's exact amount when it
+      was partial, $0 when none was read, else 13% per the ticks. */
   hst: number;
   ocrText: string;
 }
@@ -5725,14 +5805,30 @@ function OcrReviewModal({
   const [date, setDate] = useState(parsed.date.value);
   const [dueDate, setDueDate] = useState(parsed.dueDate.value);
   const [description, setDescription] = useState(parsed.description.value);
+  // Defaults come from the HST actually read on the document: $0
+  // starts unticked / lines non-taxable, a partial (non-13%) charge
+  // is kept as an exact override, full 13% is the normal ticked path.
+  const ocrSubtotal =
+    parsed.subtotal.value ||
+    (parsed.total.value > parsed.hst.value ? round2(parsed.total.value - parsed.hst.value) : parsed.total.value) ||
+    0;
+  const ocrDefaults = ocrHstDefaults(
+    parsed.hst.value,
+    kind === "bill"
+      ? ocrSubtotal
+      : parsed.lines.length > 0
+        ? round2(parsed.lines.reduce((t, l) => t + l.qty * l.rate, 0))
+        : ocrSubtotal
+  );
   const [lines, setLines] = useState<InvoiceLine[]>(
     parsed.lines.length > 0
-      ? parsed.lines.map((l) => ({ desc: l.desc, qty: l.qty, rate: l.rate, taxable: true }))
-      : [{ desc: parsed.description.value || "Item", qty: 1, rate: parsed.total.value || 0, taxable: true }]
+      ? parsed.lines.map((l) => ({ desc: l.desc, qty: l.qty, rate: l.rate, taxable: ocrDefaults.linesTaxable }))
+      : [{ desc: parsed.description.value || "Item", qty: 1, rate: ocrSubtotal, taxable: ocrDefaults.linesTaxable }]
   );
-  // Bill: HST applies unless the document shows none / user unticks.
-  const [hstApplies, setHstApplies] = useState(true);
-  const [subtotalStr, setSubtotalStr] = useState(String(parsed.subtotal.value || parsed.total.value || 0));
+  const [hstApplies, setHstApplies] = useState(ocrDefaults.applies);
+  // Exact HST from the document — cleared when amounts/lines/taxable change.
+  const [hstOverride, setHstOverride] = useState<number | null>(ocrDefaults.override);
+  const [subtotalStr, setSubtotalStr] = useState(String(ocrSubtotal));
   const [amountPaidStr, setAmountPaidStr] = useState(parsed.amountPaid.value > 0 ? String(parsed.amountPaid.value) : "");
   const [paymentMethod, setPaymentMethod] = useState(parsed.paymentMethod.value);
   const [showRaw, setShowRaw] = useState(false);
@@ -5741,7 +5837,9 @@ function OcrReviewModal({
   const isBill = kind === "bill";
   const lineTotals = invoiceTotals(lines);
   const effSubtotal = isBill ? parseFloat(subtotalStr) || 0 : lineTotals.subtotal;
-  const hstCalc = isBill ? billTotals(effSubtotal, hstApplies).hst : lineTotals.hst;
+  const hstCalc = isBill
+    ? billTotals(effSubtotal, hstApplies, hstOverride).hst
+    : invoiceTotals(lines, hstOverride).hst;
   const totalCalc = round2(effSubtotal + hstCalc);
   const amountPaid = parseFloat(amountPaidStr) || 0;
   const paymentNote = amountPaid > 0 ? ` — Paid ${fmt(amountPaid)}${paymentMethod ? ` via ${paymentMethod}` : ""}` : "";
@@ -5750,8 +5848,12 @@ function OcrReviewModal({
     : description;
   const ocrTotalMismatch = parsed.total.value > 0 && Math.abs(parsed.total.value - totalCalc) > 0.02;
 
-  const setLine = (i: number, patch: Partial<InvoiceLine>) =>
+  const setLine = (i: number, patch: Partial<InvoiceLine>) => {
+    // Amount/quantity/taxable edits end the exact-HST override;
+    // a description-only edit keeps the document's HST.
+    if (patch.qty !== undefined || patch.rate !== undefined || patch.taxable !== undefined) setHstOverride(null);
     setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
+  };
 
   const confirm = () => {
     const partyId = partySel === "__new__" ? "" : partySel;
@@ -5838,11 +5940,11 @@ function OcrReviewModal({
                 <>
                 <div className="col-md-6">
                   <label className="form-label">Subtotal (before HST) <ConfBadge c={parsed.subtotal.confidence} /></label>
-                  <input type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => setSubtotalStr(e.target.value)} />
+                  <input type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => { setSubtotalStr(e.target.value); setHstOverride(null); }} />
                 </div>
                 <div className="col-md-6 d-flex align-items-end">
                   <div className="form-check mb-2">
-                    <input type="checkbox" className="form-check-input" id="ocr-bill-hst" checked={hstApplies} onChange={(e) => setHstApplies(e.target.checked)} />
+                    <input type="checkbox" className="form-check-input" id="ocr-bill-hst" checked={hstApplies} onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); }} />
                     <label className="form-check-label" htmlFor="ocr-bill-hst">HST applies (13%) — untick if none was charged</label>
                   </div>
                 </div>
@@ -5866,11 +5968,11 @@ function OcrReviewModal({
                         <input type="number" min="0" step="0.01" className="form-control" placeholder="Rate" value={l.rate} onChange={(e) => setLine(i, { rate: parseFloat(e.target.value) || 0 })} />
                       </div>
                       <div className="col-1 d-flex align-items-center">
-                        <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))} disabled={lines.length <= 1} aria-label="Remove line">×</button>
+                        <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => { setHstOverride(null); setLines((ls) => ls.filter((_, j) => j !== i)); }} disabled={lines.length <= 1} aria-label="Remove line">×</button>
                       </div>
                     </div>
                   ))}
-                  <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0 }])}>+ Add line</button>
+                  <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => { setHstOverride(null); setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0, taxable: ls.some((l) => l.taxable !== false) }]); }}>+ Add line</button>
                 </div>
               )}
               <div className="col-md-6">
@@ -5887,7 +5989,7 @@ function OcrReviewModal({
               <div className="card-body py-2">
                 <div className="d-flex justify-content-between"><span>Subtotal</span><strong>{fmt(effSubtotal)}</strong></div>
                 <div className="d-flex justify-content-between">
-                  <span>HST (13% on taxable lines only)</span>
+                  <span>{hstOverride !== null ? "HST (exact amount from the document)" : isBill ? "HST (13% if it applies)" : "HST (13% on taxable lines only)"}</span>
                   <strong>{fmt(hstCalc)}</strong>
                 </div>
                 <div className="d-flex justify-content-between border-top pt-1"><span>Total — this is what will be saved</span><strong>{fmt(totalCalc)}</strong></div>
@@ -5896,6 +5998,16 @@ function OcrReviewModal({
                     Total on the document: {fmt(parsed.total.value)}
                     {parsed.hst.value > 0 ? ` · HST on the document: ${fmt(parsed.hst.value)}` : ""}
                     {ocrTotalMismatch ? " — doesn't match. Adjust the amounts above until they agree." : " — matches ✓"}
+                  </small>
+                )}
+                {hstOverride !== null && (
+                  <small className="text-muted d-block">
+                    Keeping the document&apos;s exact HST of {fmt(hstOverride)} (not a flat 13%). Changing an amount, quantity or HST tick recalculates at 13%.
+                  </small>
+                )}
+                {parsed.hst.value <= 0 && (
+                  <small className="text-muted d-block">
+                    {parsed.hst.note ?? "No HST was read on this document — HST starts unticked."} Tick HST only if it was charged.
                   </small>
                 )}
                 {isBill && <small className="text-muted d-block">Description to save: {finalDescription || "—"}</small>}
@@ -8099,6 +8211,12 @@ function InvoiceForm({
   const [date, setDate] = useState(initial?.date ?? "");
   const [dueDate, setDueDate] = useState(initial?.dueDate ?? "");
   const [lines, setLines] = useState<InvoiceLine[]>(initial?.lines ?? [{ desc: "", qty: 1, rate: 0 }]);
+  // Exact HST stored on an imported/OCR invoice (partial, or $0 with
+  // taxable-looking lines) survives the edit until an amount, line
+  // quantity/rate, or taxable flag changes — then 13% governs again.
+  const [hstOverride, setHstOverride] = useState<number | null>(
+    initial ? storedHstOverride(initial.hst, invoiceTotals(initial.lines).hst) : null
+  );
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
   const [ocrBusy, setOcrBusy] = useState<string | null>(null);
@@ -8133,13 +8251,19 @@ function InvoiceForm({
     setDate(apply.date);
     setDueDate(apply.dueDate);
     setLines(apply.lines);
+    setHstOverride(storedHstOverride(apply.hst, invoiceTotals(apply.lines).hst));
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
   };
   const locked = initial?.status === "Paid";
-  const { subtotal, taxableSubtotal, hst, total } = invoiceTotals(lines);
-  const setLine = (i: number, patch: Partial<InvoiceLine>) =>
+  const { subtotal, taxableSubtotal, hst, total } = invoiceTotals(lines, hstOverride);
+  const setLine = (i: number, patch: Partial<InvoiceLine>) => {
+    if (
+      patch.qty !== undefined || patch.rate !== undefined ||
+      patch.taxable !== undefined || patch.productId !== undefined
+    ) setHstOverride(null);
     setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
+  };
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (locked) return;
@@ -8256,7 +8380,7 @@ function InvoiceForm({
             <button
               type="button"
               className="btn btn-sm btn-outline-danger"
-              onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))}
+              onClick={() => { setHstOverride(null); setLines((ls) => ls.filter((_, j) => j !== i)); }}
               disabled={locked || lines.length <= 1}
               aria-label="Remove line"
             >
@@ -8268,7 +8392,7 @@ function InvoiceForm({
       <button
         type="button"
         className="btn btn-sm btn-outline-secondary mb-3"
-        onClick={() => setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0, taxable: true }])}
+        onClick={() => { setHstOverride(null); setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0, taxable: true }]); }}
         disabled={locked}
       >
         + Add line
@@ -8280,14 +8404,18 @@ function InvoiceForm({
             <strong>{fmt(subtotal)}</strong>
           </div>
           <div className="d-flex justify-content-between">
-            <span>HST (13% on {fmt(taxableSubtotal)} taxable)</span>
+            <span>{hstOverride !== null ? "HST (exact amount from the source record)" : `HST (13% on ${fmt(taxableSubtotal)} taxable)`}</span>
             <strong>{fmt(hst)}</strong>
           </div>
           <div className="d-flex justify-content-between border-top pt-1">
             <span>Total</span>
             <strong>{fmt(total)}</strong>
           </div>
-          <small className="text-muted">Totals update live. Untick “HST applies” on a zero-rated/exempt line — it adds no HST.</small>
+          <small className="text-muted">
+            {hstOverride !== null
+              ? `Keeping the stored exact HST of ${fmt(hstOverride)} from the imported/OCR record. Changing an amount, quantity or HST tick recalculates at 13% on taxable lines.`
+              : "Totals update live. Untick “HST applies” on a zero-rated/exempt line — it adds no HST."}
+          </small>
         </div>
       </div>
       {ocrBusy && <div className="alert alert-info py-2">{ocrBusy}</div>}
@@ -8332,8 +8460,12 @@ function BillForm({
   const [description, setDescription] = useState(initial?.description ?? "");
   const [subtotal, setSubtotal] = useState(initial ? String(initial.subtotal) : "");
   const [hstApplies, setHstApplies] = useState(initial ? initial.hst > 0 : true);
-  // Exact HST read from a document (OCR) — wins over 13% until edited.
-  const [hstOverride, setHstOverride] = useState<number | null>(null);
+  // Exact HST from the source document/record (OCR/import) — wins
+  // over 13% until the amount or HST-applies choice changes. Seeded
+  // from the stored bill so editing a partial-HST bill keeps it.
+  const [hstOverride, setHstOverride] = useState<number | null>(
+    initial ? storedHstOverride(initial.hst, billTotals(initial.subtotal, initial.hst > 0).hst) : null
+  );
   const [expenseAccount, setExpenseAccount] = useState(initial?.expenseAccount ?? expenseAccounts[0] ?? "");
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
@@ -8371,13 +8503,13 @@ function BillForm({
     setDescription(apply.description);
     setSubtotal(String(apply.subtotal));
     setHstApplies(apply.hst > 0);
-    setHstOverride(apply.hst);
+    setHstOverride(storedHstOverride(apply.hst, billTotals(apply.subtotal, apply.hst > 0).hst));
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
   };
   const locked = initial?.status === "Paid";
   const sub = parseFloat(subtotal) || 0;
-  const hst = hstOverride !== null ? safeAmount(hstOverride) : billTotals(sub, hstApplies).hst;
+  const hst = billTotals(sub, hstApplies, hstOverride).hst;
   const total = round2(sub + hst);
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -8463,13 +8595,18 @@ function BillForm({
       <div className="card mb-3">
         <div className="card-body py-2">
           <div className="d-flex justify-content-between">
-            <span>HST {hstApplies ? "(13%, input tax credit)" : "(none charged)"}</span>
+            <span>HST {hstOverride !== null ? "(exact amount from the source record, input tax credit)" : hstApplies ? "(13%, input tax credit)" : "(none charged)"}</span>
             <strong>{fmt(hst)}</strong>
           </div>
           <div className="d-flex justify-content-between border-top pt-1">
             <span>Total</span>
             <strong>{fmt(total)}</strong>
           </div>
+          {hstOverride !== null && (
+            <small className="text-muted">
+              Keeping the stored exact HST of {fmt(hstOverride)} from the imported/OCR record. Changing the amount or the HST tick recalculates at 13%.
+            </small>
+          )}
         </div>
       </div>
       {ocrBusy && <div className="alert alert-info py-2">{ocrBusy}</div>}

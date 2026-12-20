@@ -1,22 +1,36 @@
 # Accounting & Payroll
 
-Canadian small-business bookkeeping + payroll, built with Next.js 16, React 19,
-TypeScript and Bootstrap 5.3.8. No backend, no database, no API keys — all data
-lives in the browser (localStorage).
+Canadian small-business bookkeeping + payroll (Beta), built with Next.js 16,
+React 19, TypeScript and Bootstrap 5.3.8. Account mode uses Supabase
+(Auth + Postgres with row-level security + Storage) when configured;
+guest/local mode keeps data in the browser only and never syncs to a
+stored account session. Payroll/HST figures are estimates — verify
+before remitting.
 
 ## Features
 
 - **Overview dashboard** — cash balance, next payroll, cash buffer, open
   invoices/bills, SVG cash-flow chart, tax & remittance summary.
 - **Sales** — invoices with line items + 13% HST on taxable lines only (non-taxable products add $0), payments post to the ledger,
-  customers, products/services. Add / edit / delete everything.
-- **Expenses** — bills/vendors (HST-applies choice, ITC), expenses with optional HST-included ITC split, Pay action posts to the ledger, expense list.
+  customers, products/services. Add / edit / delete everything. An exact
+  HST amount stored from import/OCR (e.g. a partial charge, or $0) is
+  preserved on edit until an amount/line/taxable flag changes, when the
+  normal 13% rule resumes.
+- **Expenses** — bills/vendors (HST-applies choice, ITC, same exact-HST
+  preservation on edit), expenses with optional HST-included ITC split, Pay action posts to the ledger, expense list.
+- **Import / OCR** — reviewed HST is honoured as read: a document showing
+  no HST starts unticked (no forced 13%), a non-13% HST is kept exactly,
+  and invoice lines start taxable only when the document shows HST.
 - **Books** — general ledger, full chart of accounts, quick "Add transaction".
 - **Payroll** — salary / hourly / contractor employees, pay frequency
   (12/24/26/52), TD1/TD1ON claims, opening YTD; pay runs calculate CPP/CPP2,
   EI (YTD-capped), federal + Ontario tax with credits, Ontario surtax and
   Health Premium (2026 T4032-ON structure, estimates); pay stubs; Draft → Review → Approve → Paid flow
-  that posts to the ledger; remittance totals; guided 3-step pay-run wizard
+  that posts to the ledger; a stale Draft/Review/Approved run is
+  rechecked against current Approved/Paid YTD before Approve/Paid —
+  cap-breaching CPP/CPP2/EI is recalculated and held for review (or
+  blocked if recompute cannot cure it), never approved/paid as-is;
+  remittance totals; guided 3-step pay-run wizard
   (Period → Review & adjust → Preview & approve), preview-only in guest mode.
 - **Reports** — P&L, balance-sheet snapshot (with balance check), GST/HST net
   owing, T4-prep totals.
@@ -50,4 +64,12 @@ npm install
 npm run dev
 ```
 
-Deploy: import this repo into Vercel (Next.js preset, no environment variables).
+Deploy: import this repo into Vercel (Next.js preset). Account mode needs
+`NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`
+(or `NEXT_PUBLIC_SUPABASE_ANON_KEY`); without them the app runs in
+local/guest mode. Optional Genie voice uses a server-side
+`GEMINI_API_KEY`. Database schema lives in `supabase/schema.sql`;
+`supabase/migrations/0002_transactional_sync.sql` is authored but NOT
+applied to the live project — applying it (or any schema change) needs
+explicit owner approval. Preview deployments are not production;
+promotion needs independent-tester pass + separate owner approval.

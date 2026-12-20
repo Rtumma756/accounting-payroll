@@ -300,7 +300,8 @@ export function payRunTotals(stubs: PayStub[]): {
 export function ytdForEmployee(
   emp: Employee,
   payRuns: PayRun[],
-  payDate: string
+  payDate: string,
+  opts: { excludeRunId?: string; allYear?: boolean } = {}
 ): { ytdGross: number; ytdCpp: number; ytdCpp2: number; ytdEi: number } {
   const year = (payDate || "").slice(0, 4);
   let gross = clean(emp.openingYtdGross);
@@ -309,7 +310,12 @@ export function ytdForEmployee(
   let ei = clean(emp.openingYtdEi);
   for (const run of payRuns ?? []) {
     if (run.status !== "Approved" && run.status !== "Paid") continue;
-    if (!run.date || run.date.slice(0, 4) !== year || run.date > payDate) continue;
+    if (opts.excludeRunId && run.id === opts.excludeRunId) continue;
+    // allYear: annual caps are annual regardless of run order — a
+    // later-dated Approved/Paid run has still consumed cap room, so a
+    // stale-draft recheck counts it. Normal creation keeps the
+    // chronological (on-or-before pay date) view.
+    if (!run.date || run.date.slice(0, 4) !== year || (!opts.allYear && run.date > payDate)) continue;
     for (const s of run.stubs ?? []) {
       if (s.employeeId !== emp.id) continue;
       gross += clean(s.gross);
@@ -349,6 +355,22 @@ export function stubForAdjusted(
   const bonus = Number.isFinite(adj.bonus) ? round2(adj.bonus as number) : 0;
   // A deduction-style negative bonus can reduce gross to zero, never below.
   const gross = round2(Math.max(0, base + bonus));
+  return stubForGross(emp, gross, { hours, bonus }, opts);
+}
+
+/** A stub for an exact, already-decided gross (a drafted run being
+    rechecked): deductions recompute from the employee's current
+    settings and the supplied YTD, but gross itself never moves —
+    a salary edit after drafting does not rewrite the drafted pay. */
+export function stubForGross(
+  emp: Employee,
+  grossIn: number,
+  adj: { hours?: number; bonus?: number } = {},
+  opts: PayrollOptions = {}
+): PayStub {
+  const hours = adj.hours === undefined ? clean(emp.hours) : clean(adj.hours);
+  const bonus = Number.isFinite(adj.bonus) ? round2(adj.bonus as number) : 0;
+  const gross = round2(Math.max(0, clean(grossIn)));
   const d = calcDeductions(gross, emp.type, {
     payPeriodsPerYear: opts.payPeriodsPerYear ?? emp.payPeriodsPerYear,
     td1FederalClaim: opts.td1FederalClaim ?? emp.td1FederalClaim,
@@ -396,6 +418,103 @@ export function stubForAdjusted(
     ytdCpp2: round2(ytdCpp2Before + d.cpp2),
     ytdEi: round2(ytdEiBefore + d.ei),
   };
+}
+
+export interface PayRunRefreshChange {
+  employeeId: string;
+  name: string;
+  before: PayStub;
+  after: PayStub;
+}
+
+export interface PayRunRefresh {
+  stubs: PayStub[];
+  /** Stubs whose deductions/net moved on recompute (stale draft). */
+  changed: PayRunRefreshChange[];
+  /** Cap breaches that remain AFTER recompute — must block. */
+  breaches: string[];
+}
+
+/** Recheck a not-yet-Paid run against the CURRENT Approved/Paid YTD.
+    A Draft/Review/Approved run drafted before another run was
+    approved can carry CPP/CPP2/EI that would now breach the annual
+    caps; approving or paying it as-is would over-withhold. This
+    recomputes every stub at its drafted gross (bonus/hours kept)
+    against opening YTD + all same-year Approved/Paid runs except
+    itself (any date order — caps are annual), and reports what
+    moved plus any breach that recompute could not cure. A stub
+    whose employee was deleted is cap-trimmed to the remaining room
+    (net rises by the trim) rather than recomputed. Idempotent:
+    refreshing an already-current run reports no changes. */
+export function refreshPayRun(run: PayRun, employees: Employee[], payRuns: PayRun[]): PayRunRefresh {
+  const changed: PayRunRefreshChange[] = [];
+  const breaches: string[] = [];
+  const year = (run.date || "").slice(0, 4);
+  const stubs = (run.stubs ?? []).map((stub) => {
+    const emp = (employees ?? []).find((e) => e.id === stub.employeeId);
+    let ytd: { ytdGross: number; ytdCpp: number; ytdCpp2: number; ytdEi: number };
+    let after: PayStub;
+    if (emp) {
+      ytd = ytdForEmployee(emp, payRuns, run.date, { excludeRunId: run.id, allYear: true });
+      after = stubForGross(emp, stub.gross, { hours: stub.hoursWorked, bonus: stub.bonus }, ytd);
+    } else {
+      // Employee deleted since drafting: no settings to recompute
+      // from, so trim CPP/CPP2/EI to the room other Approved/Paid
+      // same-year runs leave, and give the trim back in net.
+      ytd = { ytdGross: 0, ytdCpp: 0, ytdCpp2: 0, ytdEi: 0 };
+      for (const other of payRuns ?? []) {
+        if (other.id === run.id) continue;
+        if (other.status !== "Approved" && other.status !== "Paid") continue;
+        if (!other.date || other.date.slice(0, 4) !== year) continue;
+        for (const s of other.stubs ?? []) {
+          if (s.employeeId !== stub.employeeId) continue;
+          ytd.ytdGross += clean(s.gross);
+          ytd.ytdCpp += clean(s.cpp);
+          ytd.ytdCpp2 += clean(s.cpp2);
+          ytd.ytdEi += clean(s.ei);
+        }
+      }
+      const cpp = round2(Math.min(clean(stub.cpp), Math.max(0, CPP_MAX - ytd.ytdCpp)));
+      const cpp2 = round2(Math.min(clean(stub.cpp2), Math.max(0, CPP2_MAX - ytd.ytdCpp2)));
+      const ei = round2(Math.min(clean(stub.ei), Math.max(0, EI_MAX - ytd.ytdEi)));
+      const trim = round2(clean(stub.cpp) - cpp + (clean(stub.cpp2) - cpp2) + (clean(stub.ei) - ei));
+      const share = employerShare({ cpp, cpp2, ei });
+      after = {
+        ...stub,
+        cpp,
+        cpp2,
+        ei,
+        net: round2(clean(stub.net) + trim),
+        employerCpp: share.employerCpp,
+        employerEi: share.employerEi,
+        ytdGross: round2(ytd.ytdGross + clean(stub.gross)),
+        ytdCpp: round2(ytd.ytdCpp + cpp),
+        ytdCpp2: round2(ytd.ytdCpp2 + cpp2),
+        ytdEi: round2(ytd.ytdEi + ei),
+      };
+    }
+    // A breach this run itself would cause (prior YTD alone over a
+    // cap is an earlier run's problem, not a reason to block this
+    // one forever — its own contribution is already trimmed to $0).
+    const capCheck: [string, number, number, number][] = [
+      ["CPP", ytd.ytdCpp, after.cpp, CPP_MAX],
+      ["CPP2", ytd.ytdCpp2, after.cpp2 ?? 0, CPP2_MAX],
+      ["EI", ytd.ytdEi, after.ei, EI_MAX],
+    ];
+    for (const [label, before, add, cap] of capCheck) {
+      if (before <= cap + 0.005 && before + add > cap + 0.005) {
+        breaches.push(
+          `${after.name}: ${label} would reach $${round2(before + add).toFixed(2)}, over the $${cap.toFixed(2)} annual cap`
+        );
+      }
+    }
+    const moved = (["cpp", "ei", "fedTax", "provTax", "net"] as const).some(
+      (k) => Math.abs(clean(after[k]) - clean(stub[k])) > 0.005
+    ) || Math.abs(clean(after.cpp2) - clean(stub.cpp2)) > 0.005;
+    if (moved) changed.push({ employeeId: stub.employeeId, name: after.name, before: stub, after });
+    return after;
+  });
+  return { stubs, changed, breaches };
 }
 
 /* ---------- Demo seed: Demo Consulting Ltd. (Company profile) ----------
