@@ -350,9 +350,11 @@ function CashFlowChart({ data }: { data: { month: string; inn: number; out: numb
   const W = 360;
   const H = 236;
   const PAD = 28;
+  const PAD_L = 46;
+  const PAD_R = 10;
   const max = Math.max(...rows.flatMap((d) => [d.inn, d.out]), 1);
-  const bw = (W - PAD * 2) / rows.length;
-  const barW = Math.min(20, bw / 2 - 4);
+  const bw = (W - PAD_L - PAD_R) / rows.length;
+  const barW = Math.min(42, bw / 2 - 4);
   const y = (v: number) => H - PAD - (v / max) * (H - PAD * 2);
   const compact = (v: number) =>
     v >= 1000 ? `$${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}k` : fmt(v);
@@ -361,10 +363,16 @@ function CashFlowChart({ data }: { data: { month: string; inn: number; out: numb
   return (
     <svg viewBox={`0 0 ${W} ${H}`} className="w-100 cashflow-chart" role="img" aria-label="Cash flow chart, money in versus money out by month, last six months with activity">
       {[0.25, 0.5, 0.75, 1].map((f) => (
-        <line key={f} x1={PAD} x2={W - PAD} y1={y(max * f)} y2={y(max * f)} stroke="var(--bs-border-color)" strokeWidth="1" />
+        <g key={f}>
+          <line x1={PAD_L} x2={W - PAD_R} y1={y(max * f)} y2={y(max * f)} stroke="var(--bs-border-color)" strokeWidth="1" />
+          <text x={PAD_L - 6} y={y(max * f) + 4} textAnchor="end" fontSize="11" fill="var(--app-muted)">
+            {compact(max * f)}
+          </text>
+        </g>
       ))}
+      <line x1={PAD_L} x2={W - PAD_R} y1={H - PAD} y2={H - PAD} stroke="var(--app-muted)" strokeWidth="1.5" />
       {rows.map((d, i) => {
-        const x = PAD + i * bw + bw / 2;
+        const x = PAD_L + i * bw + bw / 2;
         return (
           <g key={d.month}>
             <rect x={x - barW - 2} y={y(d.inn)} width={barW} height={H - PAD - y(d.inn)} fill="#198754" rx="4">
@@ -558,7 +566,7 @@ function AuthCard({
       <div className="hero-glow" aria-hidden="true" />
       <div className="container hero-grid">
         <section className="hero-copy">
-          <div className="d-flex flex-wrap gap-2 mb-3">
+          <div className="hero-pills d-flex flex-wrap gap-2 mb-3">
             <span className="pill pill-beta">Beta</span>
             <span className="pill pill-demo">Demo preview — fictional</span>
           </div>
@@ -657,7 +665,7 @@ function AuthCard({
           </button>
         </div>
         <hr />
-        <button type="button" className="btn btn-outline-secondary w-100" onClick={onLocal}>
+        <button type="button" className="btn guest-btn w-100" onClick={onLocal}>
           Continue without an account — your books start empty and stay in this tab only
         </button>
         <p className="text-muted small mt-2 mb-0">
@@ -675,6 +683,16 @@ export default function Home() {
   const [profile, setProfile] = useState<ProfileKey>("company");
   const [data, setData] = useState<AppData | null>(null);
   const [tab, setTab] = useState<Tab>("overview");
+  const bottomNavRef = useRef<HTMLElement | null>(null);
+  const [bottomNavAtEnd, setBottomNavAtEnd] = useState(false);
+  /* Keep the active bottom-nav section visible (Planning/Reconciliation
+     sit past the fold of the scrollable strip) instead of clipped. */
+  useEffect(() => {
+    const nav = bottomNavRef.current;
+    const item = nav?.querySelector<HTMLElement>(".bottom-nav-item.active");
+    if (!nav || !item) return;
+    nav.scrollTo({ left: item.offsetLeft - nav.clientWidth / 2 + item.clientWidth / 2, behavior: "smooth" });
+  }, [tab]);
   const [modal, setModal] = useState<ModalState | null>(null);
   const [doc, setDoc] = useState<DocState | null>(null);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
@@ -2165,15 +2183,15 @@ export default function Home() {
                 <table className="table table-hover mb-0">
                   <thead>
                     <tr>
-                      <SortTh label="Invoice" k="number" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} />
+                      <SortTh label="Invoice" k="number" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} className="col-phone-hide" />
                       <th>Customer</th>
-                      <SortTh label="Date" k="date" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} />
-                      <th>Due</th>
-                      <th className="text-end">Subtotal</th>
-                      <th className="text-end">HST 13%</th>
+                      <SortTh label="Date" k="date" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} className="col-phone-hide" />
+                      <th className="col-phone-hide">Due</th>
+                      <th className="text-end col-phone-hide">Subtotal</th>
+                      <th className="text-end col-phone-hide">HST 13%</th>
                       <SortTh label="Total" k="total" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} className="text-end" />
                       <th>Status</th>
-                      <th></th>
+                      <th className="col-action"></th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2181,7 +2199,7 @@ export default function Home() {
                       const cust = data.customers.find((c) => c.id === inv.customerId);
                       return (
                         <tr key={inv.id}>
-                          <td>
+                          <td className="col-phone-hide">
                             {inv.number}
                             {(inv.attachments?.length ?? 0) > 0 && (
                               <span className="badge bg-secondary ms-1" title={`${inv.attachments.length} image${inv.attachments.length === 1 ? "" : "s"} attached`}>
@@ -2189,18 +2207,21 @@ export default function Home() {
                               </span>
                             )}
                           </td>
-                          <td>{cust?.name ?? "—"}</td>
-                          <td>{dateLabel(inv.date)}</td>
-                          <td>{dateLabel(inv.dueDate)}</td>
-                          <td className="text-end">{fmt(inv.subtotal)}</td>
-                          <td className="text-end">{fmt(inv.hst)}</td>
+                          <td>
+                            {cust?.name ?? "—"}
+                            <small className="text-muted d-block d-md-none">{inv.number} · {dateLabel(inv.date)}</small>
+                          </td>
+                          <td className="col-phone-hide">{dateLabel(inv.date)}</td>
+                          <td className="col-phone-hide">{dateLabel(inv.dueDate)}</td>
+                          <td className="text-end col-phone-hide">{fmt(inv.subtotal)}</td>
+                          <td className="text-end col-phone-hide">{fmt(inv.hst)}</td>
                           <td className="text-end fw-bold">{fmt(inv.total)}</td>
                           <td>
                             <span className={`badge ${inv.status === "Paid" ? "bg-success" : "bg-warning text-dark"}`}>
                               {inv.status}
                             </span>
                           </td>
-                          <td className="text-nowrap">
+                          <td className="col-action">
                             <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setDoc({ kind: "invoice", id: inv.id })}>
                               View
                             </button>
@@ -2363,15 +2384,15 @@ export default function Home() {
                 <table className="table table-hover mb-0">
                   <thead>
                     <tr>
-                      <SortTh label="Bill" k="number" sortKey={billSort.sortKey} sortDir={billSort.sortDir} onSort={billSort.toggleSort} />
+                      <SortTh label="Bill" k="number" sortKey={billSort.sortKey} sortDir={billSort.sortDir} onSort={billSort.toggleSort} className="col-phone-hide" />
                       <th>Vendor</th>
-                      <SortTh label="Date" k="date" sortKey={billSort.sortKey} sortDir={billSort.sortDir} onSort={billSort.toggleSort} />
-                      <th>Description</th>
-                      <th className="text-end">Subtotal</th>
-                      <th className="text-end">HST 13%</th>
+                      <SortTh label="Date" k="date" sortKey={billSort.sortKey} sortDir={billSort.sortDir} onSort={billSort.toggleSort} className="col-phone-hide" />
+                      <th className="col-phone-hide">Description</th>
+                      <th className="text-end col-phone-hide">Subtotal</th>
+                      <th className="text-end col-phone-hide">HST 13%</th>
                       <SortTh label="Total" k="total" sortKey={billSort.sortKey} sortDir={billSort.sortDir} onSort={billSort.toggleSort} className="text-end" />
                       <th>Status</th>
-                      <th></th>
+                      <th className="col-action"></th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2379,7 +2400,7 @@ export default function Home() {
                       const vend = data.vendors.find((v) => v.id === b.vendorId);
                       return (
                         <tr key={b.id}>
-                          <td>
+                          <td className="col-phone-hide">
                             {b.number}
                             {(b.attachments?.length ?? 0) > 0 && (
                               <span className="badge bg-secondary ms-1" title={`${b.attachments.length} image${b.attachments.length === 1 ? "" : "s"} attached`}>
@@ -2387,16 +2408,19 @@ export default function Home() {
                               </span>
                             )}
                           </td>
-                          <td>{vend?.name ?? "—"}</td>
-                          <td>{dateLabel(b.date)}</td>
-                          <td>{b.description}</td>
-                          <td className="text-end">{fmt(b.subtotal)}</td>
-                          <td className="text-end">{fmt(b.hst)}</td>
+                          <td>
+                            {vend?.name ?? "—"}
+                            <small className="text-muted d-block d-md-none">{b.number} · {dateLabel(b.date)}{b.description ? ` · ${b.description}` : ""}</small>
+                          </td>
+                          <td className="col-phone-hide">{dateLabel(b.date)}</td>
+                          <td className="col-phone-hide">{b.description}</td>
+                          <td className="text-end col-phone-hide">{fmt(b.subtotal)}</td>
+                          <td className="text-end col-phone-hide">{fmt(b.hst)}</td>
                           <td className="text-end fw-bold">{fmt(b.total)}</td>
                           <td>
                             <span className={`badge ${b.status === "Paid" ? "bg-success" : "bg-warning text-dark"}`}>{b.status}</span>
                           </td>
-                          <td className="text-nowrap">
+                          <td className="col-action">
                             <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setDoc({ kind: "bill", id: b.id })}>
                               View
                             </button>
@@ -2572,9 +2596,9 @@ export default function Home() {
                     <tr>
                       <th>Code</th>
                       <th>Account</th>
-                      <th>Type</th>
+                      <th className="col-phone-hide">Type</th>
                       <th className="text-end">Balance</th>
-                      <th></th>
+                      <th className="col-action"></th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2582,9 +2606,9 @@ export default function Home() {
                       <tr key={a.id}>
                         <td>{a.code}</td>
                         <td>{a.name}</td>
-                        <td>{a.type}</td>
+                        <td className="col-phone-hide">{a.type}</td>
                         <td className="text-end">{fmt(acctBalance(a.code))}</td>
-                        <td className="text-nowrap">
+                        <td className="col-action">
                           <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setModal({ kind: "account", id: a.id })}>
                             Edit
                           </button>
@@ -2619,21 +2643,24 @@ export default function Home() {
                     <tr>
                       <SortTh label="Date" k="date" sortKey={ledgerSort.sortKey} sortDir={ledgerSort.sortDir} onSort={ledgerSort.toggleSort} />
                       <th>Description</th>
-                      <th>Account</th>
+                      <th className="col-phone-hide">Account</th>
                       <SortTh label="Debit" k="debit" sortKey={ledgerSort.sortKey} sortDir={ledgerSort.sortDir} onSort={ledgerSort.toggleSort} className="text-end" />
                       <SortTh label="Credit" k="credit" sortKey={ledgerSort.sortKey} sortDir={ledgerSort.sortDir} onSort={ledgerSort.toggleSort} className="text-end" />
-                      <th>Ref</th>
+                      <th className="col-phone-hide">Ref</th>
                     </tr>
                   </thead>
                   <tbody>
                     {ledgerRows.map((l) => (
                         <tr key={l.id}>
                           <td>{dateLabel(l.date)}</td>
-                          <td>{l.description}</td>
-                          <td>{l.account}</td>
+                          <td>
+                            {l.description}
+                            <small className="text-muted d-block d-md-none">{l.account}</small>
+                          </td>
+                          <td className="col-phone-hide">{l.account}</td>
                           <td className="text-end">{l.debit > 0 ? fmt(l.debit) : ""}</td>
                           <td className="text-end">{l.credit > 0 ? fmt(l.credit) : ""}</td>
-                          <td className="text-muted small">{l.ref}</td>
+                          <td className="text-muted small col-phone-hide">{l.ref}</td>
                         </tr>
                       ))}
                   </tbody>
@@ -2652,7 +2679,7 @@ export default function Home() {
                   <thead>
                     <tr>
                       <th>Account</th>
-                      <th>Type</th>
+                      <th className="col-phone-hide">Type</th>
                       <th className="text-end">Debit</th>
                       <th className="text-end">Credit</th>
                     </tr>
@@ -2663,7 +2690,7 @@ export default function Home() {
                         <td>
                           {r.account.code} {r.account.name}
                         </td>
-                        <td>{r.account.type}</td>
+                        <td className="col-phone-hide">{r.account.type}</td>
                         <td className="text-end">{r.debit > 0 ? fmt(r.debit) : ""}</td>
                         <td className="text-end">{r.credit > 0 ? fmt(r.credit) : ""}</td>
                       </tr>
@@ -2701,21 +2728,22 @@ export default function Home() {
                 <table className="table table-hover mb-0">
                   <thead>
                     <tr>
-                      <th>Ref</th>
-                      <th>Date</th>
+                      <th className="col-phone-hide">Ref</th>
+                      <th className="col-phone-hide">Date</th>
                       <th>Description</th>
                       <th className="text-end">Debit</th>
                       <th className="text-end">Credit</th>
-                      <th></th>
+                      <th className="col-action"></th>
                     </tr>
                   </thead>
                   <tbody>
                     {journalGroups.map((g) => (
                       <tr key={g.ref}>
-                        <td>{g.ref}</td>
-                        <td>{dateLabel(g.date)}</td>
+                        <td className="col-phone-hide">{g.ref}</td>
+                        <td className="col-phone-hide">{dateLabel(g.date)}</td>
                         <td>
                           {g.description}
+                          <small className="text-muted d-block d-md-none">{g.ref} · {dateLabel(g.date)}</small>
                           <br />
                           <small className="text-muted">
                             {g.lines} lines
@@ -2724,7 +2752,7 @@ export default function Home() {
                         </td>
                         <td className="text-end">{fmt(g.debit)}</td>
                         <td className="text-end">{fmt(g.credit)}</td>
-                        <td className="text-nowrap">
+                        <td className="col-action">
                           {!g.reversed && (
                             <button
                               type="button"
@@ -2838,10 +2866,10 @@ export default function Home() {
                   <thead>
                     <tr>
                       <th>Name</th>
-                      <th>Role</th>
-                      <th>Type</th>
+                      <th className="col-phone-hide">Role</th>
+                      <th className="col-phone-hide">Type</th>
                       <th className="text-end">Pay (per period)</th>
-                      <th></th>
+                      <th className="col-action"></th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2851,11 +2879,12 @@ export default function Home() {
                           {e.name}
                           <br />
                           <small className="text-muted">{e.email}</small>
+                          <small className="text-muted d-block d-md-none">{e.role} · {e.type === "salary" ? "Salary" : e.type === "hourly" ? "Hourly" : "Contractor"}</small>
                         </td>
-                        <td>{e.role}</td>
-                        <td>{e.type === "salary" ? "Salary" : e.type === "hourly" ? `Hourly (${e.hours}h × ${fmt(e.hourlyRate)})` : "Contractor"}{e.type !== "contractor" && (e.payPeriodsPerYear ?? 12) !== 12 ? <small className="text-muted d-block">{e.payPeriodsPerYear} pays/yr</small> : null}</td>
+                        <td className="col-phone-hide">{e.role}</td>
+                        <td className="col-phone-hide">{e.type === "salary" ? "Salary" : e.type === "hourly" ? `Hourly (${e.hours}h × ${fmt(e.hourlyRate)})` : "Contractor"}{e.type !== "contractor" && (e.payPeriodsPerYear ?? 12) !== 12 ? <small className="text-muted d-block">{e.payPeriodsPerYear} pays/yr</small> : null}</td>
                         <td className="text-end">{fmt(grossFor(e))}</td>
-                        <td className="text-nowrap">
+                        <td className="col-action">
                           <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setModal({ kind: "employee", id: e.id })}>
                             Edit
                           </button>
@@ -3109,13 +3138,13 @@ export default function Home() {
                             <tr>
                               <th>Employee</th>
                               <th className="text-end">Gross</th>
-                              <th className="text-end">CPP</th>
-                              {run.stubs.some((s) => (s.cpp2 ?? 0) > 0) && <th className="text-end">CPP2</th>}
-                              <th className="text-end">EI</th>
-                              <th className="text-end">Fed tax</th>
-                              <th className="text-end">ON tax</th>
+                              <th className="text-end col-phone-hide">CPP</th>
+                              {run.stubs.some((s) => (s.cpp2 ?? 0) > 0) && <th className="text-end col-phone-hide">CPP2</th>}
+                              <th className="text-end col-phone-hide">EI</th>
+                              <th className="text-end col-phone-hide">Fed tax</th>
+                              <th className="text-end col-phone-hide">ON tax</th>
                               <th className="text-end">Net</th>
-                              <th></th>
+                              <th className="col-action"></th>
                             </tr>
                           </thead>
                           <tbody>
@@ -3127,13 +3156,13 @@ export default function Home() {
                                   {s.hoursWorked !== undefined ? <small className="text-muted d-block">{s.hoursWorked}h this run</small> : null}
                                 </td>
                                 <td className="text-end">{fmt(s.gross)}</td>
-                                <td className="text-end">{fmt(s.cpp)}</td>
-                                {run.stubs.some((x) => (x.cpp2 ?? 0) > 0) && <td className="text-end">{fmt(s.cpp2 ?? 0)}</td>}
-                                <td className="text-end">{fmt(s.ei)}</td>
-                                <td className="text-end">{fmt(s.fedTax)}</td>
-                                <td className="text-end">{fmt(s.provTax)}</td>
+                                <td className="text-end col-phone-hide">{fmt(s.cpp)}</td>
+                                {run.stubs.some((x) => (x.cpp2 ?? 0) > 0) && <td className="text-end col-phone-hide">{fmt(s.cpp2 ?? 0)}</td>}
+                                <td className="text-end col-phone-hide">{fmt(s.ei)}</td>
+                                <td className="text-end col-phone-hide">{fmt(s.fedTax)}</td>
+                                <td className="text-end col-phone-hide">{fmt(s.provTax)}</td>
                                 <td className="text-end fw-bold">{fmt(s.net)}</td>
-                                <td>
+                                <td className="col-action">
                                   <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setDoc({ kind: "stub", runId: run.id, employeeId: s.employeeId })}>
                                     Pay stub
                                   </button>
@@ -3187,13 +3216,13 @@ export default function Home() {
                       <thead>
                         <tr>
                           <th>Period</th>
-                          <th>Status</th>
-                          <th className="text-end">Gross</th>
+                          <th className="col-phone-hide">Status</th>
+                          <th className="text-end col-phone-hide">Gross</th>
                           <th className="text-end">Net</th>
-                          <th className="text-end">CPP + CPP2</th>
-                          <th className="text-end">EI</th>
-                          <th className="text-end">Income tax</th>
-                          <th className="text-end">Employer share</th>
+                          <th className="text-end col-phone-hide">CPP + CPP2</th>
+                          <th className="text-end col-phone-hide">EI</th>
+                          <th className="text-end col-phone-hide">Income tax</th>
+                          <th className="text-end col-phone-hide">Employer share</th>
                           <th className="text-end">Total to remit</th>
                           <th className="text-end">Due</th>
                         </tr>
@@ -3204,13 +3233,13 @@ export default function Home() {
                           return (
                             <tr key={r.id}>
                               <td>{r.period}</td>
-                              <td>{r.status}</td>
-                              <td className="text-end">{fmt(t.gross)}</td>
+                              <td className="col-phone-hide">{r.status}</td>
+                              <td className="text-end col-phone-hide">{fmt(t.gross)}</td>
                               <td className="text-end">{fmt(t.net)}</td>
-                              <td className="text-end">{fmt(t.cpp)}</td>
-                              <td className="text-end">{fmt(t.ei)}</td>
-                              <td className="text-end">{fmt(round2(t.fedTax + t.provTax))}</td>
-                              <td className="text-end">{fmt(round2(t.employerCpp + t.employerEi))}</td>
+                              <td className="text-end col-phone-hide">{fmt(t.cpp)}</td>
+                              <td className="text-end col-phone-hide">{fmt(t.ei)}</td>
+                              <td className="text-end col-phone-hide">{fmt(round2(t.fedTax + t.provTax))}</td>
+                              <td className="text-end col-phone-hide">{fmt(round2(t.employerCpp + t.employerEi))}</td>
                               <td className="text-end fw-bold">{fmt(t.totalRemittance)}</td>
                               <td className="text-end">{r.remittanceDue ?? remittanceDueDate(r.date)}</td>
                             </tr>
@@ -3260,11 +3289,11 @@ export default function Home() {
                         <thead>
                           <tr>
                             <th>Account</th>
-                            <th>Period</th>
+                            <th className="col-phone-hide">Period</th>
                             <th className="text-end">Budget</th>
-                            <th className="text-end">Actual</th>
+                            <th className="text-end col-phone-hide">Actual</th>
                             <th className="text-end">Variance</th>
-                            <th></th>
+                            <th className="col-action"></th>
                           </tr>
                         </thead>
                         <tbody>
@@ -3279,11 +3308,11 @@ export default function Home() {
                                 <td>
                                   {acct ? `${acct.code} ${acct.name}` : b.accountCode}
                                 </td>
-                                <td>
+                                <td className="col-phone-hide">
                                   {b.period === "annual" ? `${b.year} (annual)` : `${monthName(b.month ?? 0)} ${b.year}`}
                                 </td>
                                 <td className="text-end">{fmt(b.amount)}</td>
-                                <td className="text-end">{fmt(actual)}</td>
+                                <td className="text-end col-phone-hide">{fmt(actual)}</td>
                                 <td className={`text-end fw-bold ${variance === 0 ? "" : favourable ? "text-success" : "text-danger"}`}>
                                   {variance > 0 ? "+" : ""}
                                   {fmt(variance)}
@@ -3292,7 +3321,7 @@ export default function Home() {
                                     {b.amount !== 0 ? `${Math.round((variance / b.amount) * 100)}%` : "—"}
                                   </small>
                                 </td>
-                                <td>
+                                <td className="col-action">
                                   <button
                                     type="button"
                                     className="btn btn-sm btn-outline-danger"
@@ -3351,8 +3380,8 @@ export default function Home() {
                         <thead>
                           <tr>
                             <th>Month</th>
-                            <th className="text-end">Money in</th>
-                            <th className="text-end">Money out</th>
+                            <th className="text-end col-phone-hide">Money in</th>
+                            <th className="text-end col-phone-hide">Money out</th>
                             <th className="text-end">Net</th>
                             <th className="text-end">Projected cash</th>
                           </tr>
@@ -3361,8 +3390,8 @@ export default function Home() {
                           {forecast.rows.map((r) => (
                             <tr key={r.month} className={r.cash < 0 ? "table-danger" : ""}>
                               <td>{r.month}</td>
-                              <td className="text-end">{fmt(r.inn)}</td>
-                              <td className="text-end">{fmt(r.out)}</td>
+                              <td className="text-end col-phone-hide">{fmt(r.inn)}</td>
+                              <td className="text-end col-phone-hide">{fmt(r.out)}</td>
                               <td className={`text-end ${r.net >= 0 ? "text-success" : "text-danger"}`}>{fmt(r.net)}</td>
                               <td className="text-end fw-bold">{fmt(r.cash)}</td>
                             </tr>
@@ -3409,12 +3438,12 @@ export default function Home() {
                     <thead>
                       <tr>
                         <th>Scenario</th>
-                        <th>Revenue shift</th>
-                        <th>Expense shift</th>
-                        <th className="text-end">Projected revenue</th>
-                        <th className="text-end">Projected expenses</th>
+                        <th className="col-phone-hide">Revenue shift</th>
+                        <th className="col-phone-hide">Expense shift</th>
+                        <th className="text-end col-phone-hide">Projected revenue</th>
+                        <th className="text-end col-phone-hide">Projected expenses</th>
                         <th className="text-end">Projected net</th>
-                        <th></th>
+                        <th className="col-action"></th>
                       </tr>
                     </thead>
                     <tbody>
@@ -3425,12 +3454,12 @@ export default function Home() {
                         return (
                           <tr key={s.id}>
                             <td>{s.name}</td>
-                            <td>{s.revenueChangePct > 0 ? "+" : ""}{s.revenueChangePct}%</td>
-                            <td>{s.expenseChangePct > 0 ? "+" : ""}{s.expenseChangePct}%</td>
-                            <td className="text-end">{fmt(pRev)}</td>
-                            <td className="text-end">{fmt(pExp)}</td>
+                            <td className="col-phone-hide">{s.revenueChangePct > 0 ? "+" : ""}{s.revenueChangePct}%</td>
+                            <td className="col-phone-hide">{s.expenseChangePct > 0 ? "+" : ""}{s.expenseChangePct}%</td>
+                            <td className="text-end col-phone-hide">{fmt(pRev)}</td>
+                            <td className="text-end col-phone-hide">{fmt(pExp)}</td>
                             <td className={`text-end fw-bold ${pNet >= trailing.net ? "text-success" : "text-danger"}`}>{fmt(pNet)}</td>
-                            <td>
+                            <td className="col-action">
                               <button
                                 type="button"
                                 className="btn btn-sm btn-outline-danger"
@@ -3563,10 +3592,10 @@ export default function Home() {
                         <thead>
                           <tr>
                             <th>{s.method === "monthly" ? "Slice" : "Milestone"}</th>
-                            <th>Date</th>
+                            <th className="col-phone-hide">Date</th>
                             <th className="text-end">Amount</th>
                             <th>Status</th>
-                            <th></th>
+                            <th className="col-action"></th>
                           </tr>
                         </thead>
                         <tbody>
@@ -3574,14 +3603,14 @@ export default function Home() {
                             ? s.entries.map((e, i) => (
                                 <tr key={e.id}>
                                   <td>Month {i + 1}</td>
-                                  <td>{dateLabel(e.date)}</td>
+                                  <td className="col-phone-hide">{dateLabel(e.date)}</td>
                                   <td className="text-end">{fmt(e.amount)}</td>
                                   <td>
                                     <span className={`badge ${e.status === "recognized" ? "bg-success" : "bg-warning text-dark"}`}>
                                       {e.status === "recognized" ? "Recognised" : "Scheduled"}
                                     </span>
                                   </td>
-                                  <td>
+                                  <td className="col-action">
                                     {s.status === "active" && e.status !== "recognized" && (
                                       <button
                                         type="button"
@@ -3612,14 +3641,14 @@ export default function Home() {
                             : s.milestones.map((m) => (
                                 <tr key={m.id}>
                                   <td>{m.label}</td>
-                                  <td>{dateLabel(m.date)}</td>
+                                  <td className="col-phone-hide">{dateLabel(m.date)}</td>
                                   <td className="text-end">{fmt(m.amount)}</td>
                                   <td>
                                     <span className={`badge ${m.status === "recognized" ? "bg-success" : "bg-warning text-dark"}`}>
                                       {m.status === "recognized" ? "Recognised" : "Pending"}
                                     </span>
                                   </td>
-                                  <td>
+                                  <td className="col-action">
                                     {s.status === "active" && m.status !== "recognized" && (
                                       <button
                                         type="button"
@@ -4145,11 +4174,11 @@ export default function Home() {
                               <table className="table table-sm mb-0">
                                 <thead>
                                   <tr>
-                                    <th>Date</th>
+                                    <th className="col-phone-hide">Date</th>
                                     <th>Description</th>
                                     <th className="text-end">Amount</th>
                                     <th>Status</th>
-                                    <th>Match to ledger</th>
+                                    <th className="col-action">Match to ledger</th>
                                   </tr>
                                 </thead>
                                 <tbody>
@@ -4159,8 +4188,11 @@ export default function Home() {
                                       : undefined;
                                     return (
                                       <tr key={line.id} className={line.status === "matched" ? "" : "table-warning"}>
-                                        <td>{dateLabel(line.date)}</td>
-                                        <td>{line.description}</td>
+                                        <td className="col-phone-hide">{dateLabel(line.date)}</td>
+                                        <td>
+                                          {line.description}
+                                          <small className="text-muted d-block d-md-none">{dateLabel(line.date)}</small>
+                                        </td>
                                         <td className={`text-end ${line.amount >= 0 ? "text-success" : "text-danger"}`}>{fmt(line.amount)}</td>
                                         <td>
                                           <span className={`badge ${line.status === "matched" ? "bg-success" : "bg-warning text-dark"}`}>
@@ -4172,7 +4204,7 @@ export default function Home() {
                                             </small>
                                           )}
                                         </td>
-                                        <td>
+                                        <td className="col-action">
                                           {line.status === "matched" ? (
                                             <button
                                               type="button"
@@ -4444,6 +4476,7 @@ export default function Home() {
                       </div>
                       <div className="col-md-6">
                         <h4 className="h6 small fw-bold">AR / AP aging</h4>
+                        <div className="table-responsive">
                         <table className="table table-sm mb-0">
                           <thead>
                             <tr>
@@ -4474,6 +4507,7 @@ export default function Home() {
                             </tr>
                           </tbody>
                         </table>
+                        </div>
                       </div>
                       <div className="col-md-6">
                         <h4 className="h6 small fw-bold">Budget variance — {recPeriod}</h4>
@@ -4483,12 +4517,13 @@ export default function Home() {
                         }).length === 0 ? (
                           <p className="text-muted small mb-0">No budgets cover this period — set one in Planning.</p>
                         ) : (
+                          <div className="table-responsive">
                           <table className="table table-sm mb-0">
                             <thead>
                               <tr>
                                 <th>Account</th>
                                 <th className="text-end">Budget</th>
-                                <th className="text-end">Actual</th>
+                                <th className="text-end col-phone-hide">Actual</th>
                                 <th className="text-end">Variance</th>
                               </tr>
                             </thead>
@@ -4506,13 +4541,14 @@ export default function Home() {
                                     <tr key={b.id}>
                                       <td>{acct ? acct.name : b.accountCode}</td>
                                       <td className="text-end">{fmt(b.amount)}</td>
-                                      <td className="text-end">{fmt(actual)}</td>
+                                      <td className="text-end col-phone-hide">{fmt(actual)}</td>
                                       <td className="text-end">{fmt(round2(actual - b.amount))}</td>
                                     </tr>
                                   );
                                 })}
                             </tbody>
                           </table>
+                          </div>
                         )}
                       </div>
                     </div>
@@ -4664,7 +4700,8 @@ export default function Home() {
                     <p className="small mb-2">
                       Reconciliation status (this month): <ReconBadge status={reconStatusForPeriod(today.slice(0, 7))} />
                     </p>
-                    <table className="table table-sm">
+                    <div className="table-responsive">
+                    <table className="table table-sm mb-0">
                       <tbody>
                         {data.accounts
                           .filter((a) => a.type === "Income")
@@ -4696,6 +4733,7 @@ export default function Home() {
                         </tr>
                       </tbody>
                     </table>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -4707,7 +4745,8 @@ export default function Home() {
                     <p className="small mb-2">
                       Reconciliation status (this month): <ReconBadge status={reconStatusForPeriod(today.slice(0, 7))} />
                     </p>
-                    <table className="table table-sm">
+                    <div className="table-responsive">
+                    <table className="table table-sm mb-0">
                       <tbody>
                         <tr>
                           <td colSpan={2} className="fw-bold">
@@ -4772,6 +4811,7 @@ export default function Home() {
                         </tr>
                       </tbody>
                     </table>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -4803,13 +4843,14 @@ export default function Home() {
                     <p className="text-muted small">
                       Totals from paid pay runs only. Add pay runs to build the year.
                     </p>
+                    <div className="table-responsive">
                     <table className="table table-sm mb-0">
                       <thead>
                         <tr>
                           <th>Employee</th>
                           <th className="text-end">Gross</th>
-                          <th className="text-end">CPP</th>
-                          <th className="text-end">EI</th>
+                          <th className="text-end col-phone-hide">CPP</th>
+                          <th className="text-end col-phone-hide">EI</th>
                           <th className="text-end">Tax withheld</th>
                         </tr>
                       </thead>
@@ -4829,8 +4870,8 @@ export default function Home() {
                             <tr key={e.id}>
                               <td>{e.name}</td>
                               <td className="text-end">{fmt(gross)}</td>
-                              <td className="text-end">{fmt(cpp)}</td>
-                              <td className="text-end">{fmt(ei)}</td>
+                              <td className="text-end col-phone-hide">{fmt(cpp)}</td>
+                              <td className="text-end col-phone-hide">{fmt(ei)}</td>
                               <td className="text-end">{fmt(tax)}</td>
                             </tr>
                           );
@@ -4844,6 +4885,7 @@ export default function Home() {
                         )}
                       </tbody>
                     </table>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -5552,7 +5594,15 @@ export default function Home() {
       />
     )}
 
-    <nav className="bottom-nav d-lg-none" aria-label="Sections">
+    <nav
+      ref={bottomNavRef}
+      className={`bottom-nav d-lg-none ${bottomNavAtEnd ? "nav-at-end" : ""}`}
+      aria-label="Sections"
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        setBottomNavAtEnd(el.scrollLeft + el.clientWidth >= el.scrollWidth - 4);
+      }}
+    >
       {NAV.map(([key, label]) => (
         <button
           key={key}
