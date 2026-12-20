@@ -41,10 +41,25 @@ Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
   fallback is user-scoped only.
 - Transactional sync client: save/clear try `save_books`/`clear_books`
   RPC (migration 0002) first, legacy replace-per-table ONLY on
-  function-missing with `cloudUsedLegacyFallback()` flag + one plain
-  toast; version conflict never falls back. SQL static checks:
+  PGRST202/42883 naming that exact function, flagged via
+  `cloudUsedLegacyFallback()` + one plain toast; version conflict /
+  inner-function-missing / expected-user mismatch never fall back.
+  RPC asserts `p_expected_user_id = auth.uid()` (client also refuses
+  when the browser session switched account); null
+  `p_expected_version` only when no profile/books/version row exist
+  (existing unversioned books expect 0, loaded as such). SQL checks:
   invoker (never definer), advisory lock, forced `auth.uid()`,
-  profile check, backup snapshot, authenticated-only grants.
+  `search_path = public` (no pg_temp), profile check, backup
+  snapshot, authenticated-only grants, `notify pgrst` reload.
+  Migration executed twice + 17 scenario checks in embedded
+  Postgres (PGlite, stubbed auth/storage) — still NOT live-applied.
+- Legacy offer: claim recorded on the offer path before the dialog;
+  `hasLegacyBookRecords` counts every entity type + feature data +
+  filled details (empty copy does not count).
+- Load-failure guard: cloud load error shows the scoped browser
+  copy / empty books with sync BLOCKED per user+profile (banner +
+  badge) until a successful load or explicit migrate/start-fresh/
+  clear — the fallback can never sync-overwrite the cloud books.
 
 Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
 
@@ -58,8 +73,10 @@ Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
    applied to the live Supabase project — owner approval required.
    Until applied, saves use the flagged legacy replace-per-table path
    (a crash mid-save can leave mixed tables; write mutex prevents
-   interleave, not partial failure). SQL has static tests only; it
-   has not been executed against Postgres.
+   interleave, not partial failure). SQL has static tests + an
+   embedded-Postgres (PGlite) execution run; it has NOT been
+   executed against the live Supabase project. Apply only together
+   with/after the client sending `p_expected_user_id`.
 2. Product `taxable` flag not honoured in invoice HST calc.
 3. Payroll tax structure simplifications (no ON surtax/health premium,
    monthly annualisation) — estimates only.

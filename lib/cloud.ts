@@ -66,7 +66,11 @@ const versionKey = (userId: string, profile: ProfileKey) => `${userId}:${profile
 
 /** Last books version this client loaded/saved for user+profile, or
     null when unknown (pre-migration, or never loaded). Sent as
-    p_expected_version so a stale tab cannot overwrite newer books. */
+    p_expected_version so a stale tab cannot overwrite newer books.
+    0 means "books exist but predate versioning" (loaded profile, no
+    books_versions row yet). Null is only legitimate for a profile
+    with no cloud books at all — the RPC rejects a null expectation
+    when profile/books (or a version row) already exist. */
 export function getKnownBooksVersion(userId: string, profile: ProfileKey): number | null {
   return knownBooksVersions.get(versionKey(userId, profile)) ?? null;
 }
@@ -84,19 +88,60 @@ export function cloudUsedLegacyFallback(): boolean {
   return legacyFallbackUsed;
 }
 
-type RpcErrorLike = { code?: string; message?: string } | null | undefined;
+type RpcErrorLike =
+  | { code?: string; message?: string; details?: string; hint?: string }
+  | null
+  | undefined;
 
-/** PostgREST/Postgres "function does not exist" — the only error that
-    may fall back to the legacy path. PGRST202 = not in schema cache,
-    42883 = undefined_function. */
-export function isMissingRpcError(error: RpcErrorLike): boolean {
+/**
+ * The ONLY error that may fall back to the legacy path: PostgREST /
+ * Postgres reporting that THIS named function does not exist
+ * (PGRST202 = not in schema cache, 42883 = undefined_function, and
+ * the message/details must name `functionName` itself).
+ *
+ * Deliberately narrow: a missing INNER function (e.g. books_snapshot
+ * broken inside an installed save_books), a PGRST202 for some other
+ * function, or any message-only lookalike must NOT fall back — that
+ * would mask a broken migration behind non-transactional writes.
+ */
+export function isMissingRpcError(
+  error: RpcErrorLike,
+  functionName: "save_books" | "clear_books"
+): boolean {
   if (!error) return false;
-  if (error.code === "PGRST202" || error.code === "42883") return true;
-  const m = (error.message ?? "").toLowerCase();
-  return (
-    m.includes("could not find the function") ||
-    (m.includes("function") && m.includes("does not exist"))
-  );
+  if (error.code !== "PGRST202" && error.code !== "42883") return false;
+  const text = `${error.message ?? ""} ${error.details ?? ""} ${error.hint ?? ""}`.toLowerCase();
+  // Named function, word-boundaried so save_books_backup / xsave_books
+  // do not count: "public.save_books(p_profile, ...)" or "save_books".
+  return new RegExp(`(^|[^a-z0-9_])${functionName}([^a-z0-9_]|$)`).test(text);
+}
+
+/**
+ * Fail closed if the browser session now belongs to a different
+ * account than the one whose books are being saved/cleared (session
+ * switched in another tab). The RPC asserts the same thing server-
+ * side via p_expected_user_id; this guard also covers the legacy
+ * fallback path, which has no such parameter. Only a positive
+ * mismatch blocks — a session-read hiccup defers to the RPC/RLS.
+ */
+async function assertSessionMatches(db: Db, userId: string): Promise<void> {
+  const auth = (db as { auth?: { getSession?: unknown } }).auth;
+  if (!auth || typeof auth.getSession !== "function") return;
+  let sessionUserId: string | undefined;
+  try {
+    const res = await (auth.getSession as () => Promise<{
+      data?: { session?: { user?: { id?: string } } | null };
+    }>).call(auth);
+    sessionUserId = res?.data?.session?.user?.id;
+  } catch {
+    return; // RPC p_expected_user_id assert + RLS remain the guard
+  }
+  if (sessionUserId && sessionUserId !== userId) {
+    throw new Error(
+      "The signed-in account changed in this browser — reload and sign in again before saving, " +
+        "so these books are not written to the wrong account."
+    );
+  }
 }
 
 /** Optimistic-concurrency conflict raised by save_books/clear_books. */
@@ -309,6 +354,13 @@ export async function loadCloudData(db: Db, userId: string, profile: ProfileKey)
   const loadedVersion = !ver.error && ver.data ? asVersion(ver.data.version) : null;
   if (loadedVersion !== null) {
     knownBooksVersions.set(versionKey(userId, profile), loadedVersion);
+  } else if (!ver.error && prof.data) {
+    // Books exist but predate versioning (no books_versions row):
+    // expectation is version 0, NOT null — a null expectation is
+    // only valid when no profile/books exist, and the RPC now
+    // conflicts otherwise. First save establishes version 1; a
+    // second tab still holding 0 then conflicts as it should.
+    knownBooksVersions.set(versionKey(userId, profile), 0);
   } else if (!ver.error) {
     knownBooksVersions.delete(versionKey(userId, profile));
   }
@@ -381,6 +433,7 @@ export function saveCloudData(db: Db, userId: string, profile: ProfileKey, data:
 }
 
 async function saveCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey, data: AppData): Promise<AppData> {
+  await assertSessionMatches(db, userId);
   // Repair old-format data first (see normalizeAppData): an invoice or
   // bill without an `attachments` array would otherwise throw
   // "e.attachments is not iterable" halfway through the save.
@@ -419,6 +472,7 @@ async function saveCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey
     p_profile: profile,
     p_payload: buildBooksPayload(next),
     p_expected_version: getKnownBooksVersion(userId, profile),
+    p_expected_user_id: userId,
   });
   if (!rpc.error) {
     const newVersion = asVersion(rpc.data);
@@ -433,7 +487,7 @@ async function saveCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey
         "your changes are kept in this browser; reload to see the newer books before saving again."
     );
   }
-  if (!isMissingRpcError(rpc.error)) {
+  if (!isMissingRpcError(rpc.error, "save_books")) {
     throw new Error(`Could not save books: ${rpc.error.message}`);
   }
   legacyFallbackUsed = true;
@@ -525,12 +579,14 @@ export function clearCloudData(db: Db, userId: string, profile: ProfileKey): Pro
 }
 
 async function clearCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey): Promise<void> {
+  await assertSessionMatches(db, userId);
   // Transactional clear_books RPC first (migration 0002); legacy
   // per-table deletes only when the function is not installed yet.
   legacyFallbackUsed = false;
   const rpc = await db.rpc("clear_books", {
     p_profile: profile,
     p_expected_version: getKnownBooksVersion(userId, profile),
+    p_expected_user_id: userId,
   });
   if (rpc.error) {
     if (isBooksVersionConflict(rpc.error)) {
@@ -538,7 +594,7 @@ async function clearCloudDataUnlocked(db: Db, userId: string, profile: ProfileKe
         "These books were changed in another session since you loaded them — reload before clearing."
       );
     }
-    if (!isMissingRpcError(rpc.error)) {
+    if (!isMissingRpcError(rpc.error, "clear_books")) {
       throw new Error(`Could not clear books: ${rpc.error.message}`);
     }
     legacyFallbackUsed = true;

@@ -15,7 +15,7 @@
  *                           user-scoped browser copy.
  *   enteredAs = null      → still on the sign-in card; nothing loads.
  */
-import type { ProfileKey } from "./types";
+import type { AppData, ProfileKey } from "./types";
 
 export type EnteredAs = "guest" | "account";
 export type AuthState = "loading" | "auth" | "ready";
@@ -93,12 +93,23 @@ export function saveTarget(
 }
 
 /** Cloud sync is account-entry only — a guest never syncs, even when
-    a stored session exists in this browser. */
+    a stored session exists in this browser. `blocked` is the
+    load-failure guard: when the account books could not be loaded,
+    the on-screen fallback (this account's browser copy, or empty
+    books) must never sync back over the cloud books. Sync stays
+    blocked for that user+profile until a load succeeds or the user
+    takes an explicit action (migrate / start fresh / clear). */
 export function canSyncCloud(
   enteredAs: EnteredAs | null,
-  storedUserId: string | null
+  storedUserId: string | null,
+  blocked = false
 ): boolean {
-  return enteredAs === "account" && storedUserId !== null;
+  return enteredAs === "account" && storedUserId !== null && !blocked;
+}
+
+/** Key for the per-user+profile sync-block set (load-failure guard). */
+export function cloudSyncBlockKey(userId: string, profile: ProfileKey): string {
+  return `${userId}:${profile}`;
 }
 
 /**
@@ -139,4 +150,43 @@ export function shouldOfferLegacyMigration(args: {
   if (args.enteredAs !== "account" || !args.userId) return false;
   if (args.hasCloudData || !args.hasLegacyRecords) return false;
   return args.legacyOwnerId === null || args.legacyOwnerId === args.userId;
+}
+
+/**
+ * Does a legacy browser copy hold anything worth offering to move?
+ * EVERY entity type counts — customers/vendors/products/accounts/
+ * employees/expenses/pay runs/ledger alone are real books, not just
+ * invoices/bills/transactions — plus feature data and filled-in
+ * profile details. Defensive about old copies missing newer arrays.
+ * A truly empty copy (emptyData shape) returns false.
+ */
+export function hasLegacyBookRecords(data: AppData | null | undefined): boolean {
+  if (!data) return false;
+  const anyRows = (v: unknown): boolean => Array.isArray(v) && v.length > 0;
+  if (
+    anyRows(data.customers) || anyRows(data.vendors) || anyRows(data.products) ||
+    anyRows(data.accounts) || anyRows(data.employees) || anyRows(data.invoices) ||
+    anyRows(data.bills) || anyRows(data.expenses) || anyRows(data.transactions) ||
+    anyRows(data.payRuns) || anyRows(data.ledger)
+  ) {
+    return true;
+  }
+  const d = data.details;
+  if (!d) return false;
+  if (
+    anyRows(d.budgets) || anyRows(d.scenarios) || anyRows(d.revSchedules) ||
+    anyRows(d.bankStatements) || anyRows(d.reconRecords) || anyRows(d.periodLocks) ||
+    anyRows(d.savedReports) || anyRows(d.learnedRules) || anyRows(d.incorporationDocs) ||
+    anyRows(d.incomeSources) || anyRows(d.revenueCategories) ||
+    anyRows(d.expenseCategories) || anyRows(d.assets) || anyRows(d.liabilities) ||
+    anyRows(d.bankAccounts)
+  ) {
+    return true;
+  }
+  if (d.onboardingDone) return true;
+  // Filled-in profile details are records too. `currency` is the one
+  // field emptyData pre-fills ("CAD"), so it never counts by itself.
+  return Object.entries(d).some(
+    ([k, v]) => k !== "currency" && typeof v === "string" && v.trim() !== ""
+  );
 }

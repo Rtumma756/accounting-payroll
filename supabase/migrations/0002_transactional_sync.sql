@@ -16,17 +16,26 @@
 --     a single JSONB row per profile, overwritten each save.
 --     clear_books DELETES the backup too: "clear all data" must not
 --     secretly retain the books.
---   * save_books(p_profile, p_payload, p_expected_version):
---     atomically replaces profiles + the 12 child tables in ONE
---     transaction. Advisory xact lock per user+profile serialises
---     concurrent saves; p_expected_version (when not null) must match
---     the current version or the save is rejected with
---     'books_version_conflict' (SQLSTATE 40001) and nothing changes.
---     Returns the new version.
---   * clear_books(p_profile, p_expected_version): same lock/version
---     discipline; deletes profiles + 12 child tables + the backup,
---     bumps the version (so a stale tab's next save conflicts instead
---     of resurrecting cleared books). Returns the new version.
+--   * save_books(p_profile, p_payload, p_expected_version,
+--     p_expected_user_id): atomically replaces profiles + the 12
+--     child tables in ONE transaction. Advisory xact lock per
+--     user+profile serialises concurrent saves. p_expected_user_id
+--     MUST equal auth.uid() (asserted, SQLSTATE 42501 otherwise) so
+--     books loaded under one account can never be written into a
+--     session that has since switched to another account.
+--     p_expected_version must match the current version; a NULL
+--     expectation is accepted ONLY when no profile/books (and no
+--     books_versions row) exist yet for this user+profile — i.e. the
+--     very first save. Existing-but-unversioned books are version 0
+--     and must be saved with p_expected_version = 0. Any other
+--     mismatch is rejected with 'books_version_conflict' (SQLSTATE
+--     40001) and nothing changes. Returns the new version.
+--   * clear_books(p_profile, p_expected_version,
+--     p_expected_user_id): same expected-user + lock/version
+--     discipline (null version only when nothing exists at all);
+--     deletes profiles + 12 child tables + the backup, bumps the
+--     version (so a stale tab's next save conflicts instead of
+--     resurrecting cleared books). Returns the new version.
 --   * books_snapshot(p_profile): current books of auth.uid() as a
 --     save_books-shaped payload (used for the backup; also handy for
 --     a future "restore last version" button).
@@ -37,6 +46,11 @@
 --   * user_id is FORCED to auth.uid() inside the functions; the
 --     payload carries no user_id/profile_key and any such keys in row
 --     objects are ignored. A client cannot write another user's rows.
+--     p_expected_user_id is an ASSERTION only (must equal
+--     auth.uid()); it never selects whose rows are written.
+--   * search_path is pinned to `public` only (no pg_temp), so a
+--     caller-created temp object can never shadow a real table or
+--     function inside these functions.
 --   * p_profile is checked against ('company','personal').
 --   * Payload shape/counts are validated before any write; table
 --     CHECK / NOT NULL / PK constraints remain the final guard, and
@@ -72,6 +86,10 @@
 --   select count(*) from public.books_versions;  -- grows per profile saved
 --   -- then sign in, edit a record, and confirm the app shows
 --   -- "Synced to your account" with no legacy-fallback notice.
+-- SEQUENCING: apply together with (or after) the client that sends
+-- p_expected_user_id. An older client omitting it gets a 42501
+-- assertion failure (fail-closed, changes kept in its browser) —
+-- never a silent legacy fallback.
 -- ROLLBACK (only if needed): drop the three functions and the two new
 -- tables; the client automatically returns to the flagged legacy path.
 -- Books data itself is untouched by rollback.
@@ -129,7 +147,7 @@ create or replace function public.books_snapshot(p_profile text)
 returns jsonb
 language sql
 security invoker
-set search_path = public, pg_temp
+set search_path = public
 as $$
   select jsonb_build_object(
     'details', coalesce(
@@ -164,19 +182,25 @@ as $$
 $$;
 
 -- ---------- save_books: atomic replace, version-checked ----------
+-- Drop the pre-assertion overload so PostgREST can never route a
+-- call to a version without the expected-user assert.
+drop function if exists public.save_books(text, jsonb, bigint);
 create or replace function public.save_books(
   p_profile text,
   p_payload jsonb,
-  p_expected_version bigint default null
+  p_expected_version bigint default null,
+  p_expected_user_id uuid default null
 )
 returns bigint
 language plpgsql
 security invoker
-set search_path = public, pg_temp
+set search_path = public
 as $$
 declare
   v_uid uuid := auth.uid();
   v_current bigint;
+  v_version_exists boolean;
+  v_has_books boolean;
   v_key text;
   v_count bigint;
   v_total bigint := 0;
@@ -188,6 +212,13 @@ declare
 begin
   if v_uid is null then
     raise exception 'save_books: not authenticated' using errcode = '42501';
+  end if;
+  -- Expected-user assert: the books were loaded under
+  -- p_expected_user_id; if this session is now a different account,
+  -- refuse rather than write them into the wrong account.
+  if p_expected_user_id is null or p_expected_user_id <> v_uid then
+    raise exception 'save_books: expected user does not match authenticated user'
+      using errcode = '42501';
   end if;
   if p_profile is null or p_profile not in ('company', 'personal') then
     raise exception 'save_books: invalid profile %', p_profile using errcode = '22023';
@@ -233,19 +264,49 @@ begin
   -- Serialise saves for this user+profile for the whole transaction.
   perform pg_advisory_xact_lock(hashtextextended(v_uid::text || ':' || p_profile, 0));
 
-  insert into public.books_versions (user_id, profile_key, version)
-  values (v_uid, p_profile, 0)
-  on conflict (user_id, profile_key) do nothing;
-
   select bv.version into v_current
     from public.books_versions bv
    where bv.user_id = v_uid and bv.profile_key = p_profile
    for update;
+  v_version_exists := found;
+  if not v_version_exists then
+    v_current := 0;
+  end if;
 
-  if p_expected_version is not null and p_expected_version <> v_current then
+  v_has_books :=
+    exists (select 1 from public.profiles       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.customers      t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.vendors        t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.products       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.accounts       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.employees      t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.invoices       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.bills          t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.expenses       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.transactions   t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.pay_runs       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.ledger_entries t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.attachments    t where t.user_id = v_uid and t.profile_key = p_profile);
+
+  -- Null expectation = "I believe nothing exists yet". That is only
+  -- true for a genuinely fresh profile: if profile/books exist, or
+  -- a version row exists (e.g. books were cleared, bumping the
+  -- version), a null expectation is a stale tab and must conflict
+  -- instead of overwriting/resurrecting. Existing unversioned books
+  -- are version 0 and must send p_expected_version = 0.
+  if p_expected_version is null then
+    if v_has_books or v_version_exists then
+      raise exception 'books_version_conflict: expected version required, current %',
+        v_current using errcode = '40001';
+    end if;
+  elsif p_expected_version <> v_current then
     raise exception 'books_version_conflict: expected %, current %',
       p_expected_version, v_current using errcode = '40001';
   end if;
+
+  insert into public.books_versions (user_id, profile_key, version)
+  values (v_uid, p_profile, 0)
+  on conflict (user_id, profile_key) do nothing;
 
   -- Backup snapshot of the version being replaced (1 per profile).
   if exists (select 1 from public.profiles p
@@ -345,21 +406,29 @@ end;
 $$;
 
 -- ---------- clear_books: atomic delete, version-checked ----------
+drop function if exists public.clear_books(text, bigint);
 create or replace function public.clear_books(
   p_profile text,
-  p_expected_version bigint default null
+  p_expected_version bigint default null,
+  p_expected_user_id uuid default null
 )
 returns bigint
 language plpgsql
 security invoker
-set search_path = public, pg_temp
+set search_path = public
 as $$
 declare
   v_uid uuid := auth.uid();
   v_current bigint;
+  v_version_exists boolean;
+  v_has_books boolean;
 begin
   if v_uid is null then
     raise exception 'clear_books: not authenticated' using errcode = '42501';
+  end if;
+  if p_expected_user_id is null or p_expected_user_id <> v_uid then
+    raise exception 'clear_books: expected user does not match authenticated user'
+      using errcode = '42501';
   end if;
   if p_profile is null or p_profile not in ('company', 'personal') then
     raise exception 'clear_books: invalid profile %', p_profile using errcode = '22023';
@@ -367,19 +436,49 @@ begin
 
   perform pg_advisory_xact_lock(hashtextextended(v_uid::text || ':' || p_profile, 0));
 
-  insert into public.books_versions (user_id, profile_key, version)
-  values (v_uid, p_profile, 0)
-  on conflict (user_id, profile_key) do nothing;
-
   select bv.version into v_current
     from public.books_versions bv
    where bv.user_id = v_uid and bv.profile_key = p_profile
    for update;
+  v_version_exists := found;
+  if not v_version_exists then
+    v_current := 0;
+  end if;
 
-  if p_expected_version is not null and p_expected_version <> v_current then
+  v_has_books :=
+    exists (select 1 from public.profiles       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.customers      t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.vendors        t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.products       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.accounts       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.employees      t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.invoices       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.bills          t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.expenses       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.transactions   t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.pay_runs       t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.ledger_entries t where t.user_id = v_uid and t.profile_key = p_profile)
+    or exists (select 1 from public.attachments    t where t.user_id = v_uid and t.profile_key = p_profile);
+
+  -- Null expectation = "I believe nothing exists yet". That is only
+  -- true for a genuinely fresh profile: if profile/books exist, or
+  -- a version row exists (e.g. books were cleared, bumping the
+  -- version), a null expectation is a stale tab and must conflict
+  -- instead of overwriting/resurrecting. Existing unversioned books
+  -- are version 0 and must send p_expected_version = 0.
+  if p_expected_version is null then
+    if v_has_books or v_version_exists then
+      raise exception 'books_version_conflict: expected version required, current %',
+        v_current using errcode = '40001';
+    end if;
+  elsif p_expected_version <> v_current then
     raise exception 'books_version_conflict: expected %, current %',
       p_expected_version, v_current using errcode = '40001';
   end if;
+
+  insert into public.books_versions (user_id, profile_key, version)
+  values (v_uid, p_profile, 0)
+  on conflict (user_id, profile_key) do nothing;
 
   delete from public.attachments    where user_id = v_uid and profile_key = p_profile;
   delete from public.ledger_entries where user_id = v_uid and profile_key = p_profile;
@@ -406,8 +505,12 @@ end;
 $$;
 
 revoke all on function public.books_snapshot(text) from public, anon;
-revoke all on function public.save_books(text, jsonb, bigint) from public, anon;
-revoke all on function public.clear_books(text, bigint) from public, anon;
+revoke all on function public.save_books(text, jsonb, bigint, uuid) from public, anon;
+revoke all on function public.clear_books(text, bigint, uuid) from public, anon;
 grant execute on function public.books_snapshot(text) to authenticated;
-grant execute on function public.save_books(text, jsonb, bigint) to authenticated;
-grant execute on function public.clear_books(text, bigint) to authenticated;
+grant execute on function public.save_books(text, jsonb, bigint, uuid) to authenticated;
+grant execute on function public.clear_books(text, bigint, uuid) to authenticated;
+
+-- Make PostgREST pick up the new/changed functions immediately
+-- instead of serving PGRST202 from a stale schema cache.
+notify pgrst, 'reload schema';

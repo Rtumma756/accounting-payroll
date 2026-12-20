@@ -60,8 +60,10 @@ import {
   accountLocalKey,
   canLoadBooks,
   canSyncCloud,
+  cloudSyncBlockKey,
   effectiveUserId,
   guestKey,
+  hasLegacyBookRecords,
   isGuestEntry,
   legacyLocalKey,
   legacyOwnerKey,
@@ -604,6 +606,22 @@ export default function Home() {
   const loadedForRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
   const legacySyncNoticeRef = useRef(false);
+  /* Load-failure sync block, per user+profile: when the account
+     books could not be loaded, the on-screen fallback (this
+     account's browser copy or EMPTY books) must never sync back
+     over the cloud books. Edits keep saving in this browser only
+     until a load succeeds or the user explicitly migrates / starts
+     fresh / clears. Ref for async callbacks, state for the UI. */
+  const syncBlockedRef = useRef<Set<string>>(new Set());
+  const [syncBlockedKeys, setSyncBlockedKeys] = useState<ReadonlySet<string>>(new Set());
+  const setSyncBlockedFor = (userId: string, p: ProfileKey, blocked: boolean) => {
+    const key = cloudSyncBlockKey(userId, p);
+    if (blocked) syncBlockedRef.current.add(key);
+    else syncBlockedRef.current.delete(key);
+    setSyncBlockedKeys(new Set(syncBlockedRef.current));
+  };
+  const isSyncBlockedFor = (userId: string | null | undefined, p: ProfileKey) =>
+    !!userId && syncBlockedRef.current.has(cloudSyncBlockKey(userId, p));
 
   useEffect(() => {
     userRef.current = user;
@@ -631,6 +649,10 @@ export default function Home() {
      invalidated. The stored session itself is left alone. */
   const leaveToAuth = () => {
     cancelCloudTimer();
+    // Re-entry retries the load from scratch; a fresh failure
+    // re-blocks. Never carry a stale block into a new entry.
+    syncBlockedRef.current = new Set();
+    setSyncBlockedKeys(new Set());
     loadSeqRef.current += 1;
     loadedForRef.current = null;
     enteredUserIdRef.current = null;
@@ -788,6 +810,7 @@ export default function Home() {
         setData(cloud);
         writeAccountProfile(u.id, p, cloud);
         claimLegacyFor(u.id, p);
+        setSyncBlockedFor(u.id, p, false); // successful load unblocks sync
         setCloudStatus("saved");
         return;
       }
@@ -799,20 +822,25 @@ export default function Home() {
       // the dialog — never the legacy books themselves, which would
       // look like they already belong to this account.
       const local = readLegacyProfile(p);
-      const hasLegacyRecords = !!(
-        local &&
-        (local.invoices.length > 0 || local.bills.length > 0 || local.transactions.length > 0)
-      );
+      // Every entity type counts (customers/employees/ledger/… alone
+      // are real books), not just invoices/bills/transactions.
+      const legacyHasRecords = hasLegacyBookRecords(local);
       if (
         local &&
         shouldOfferLegacyMigration({
           enteredAs: entered,
           userId: u.id,
           hasCloudData: false,
-          hasLegacyRecords,
+          hasLegacyRecords: legacyHasRecords,
           legacyOwnerId: readLegacyOwner(p),
         })
       ) {
+        // Claim on the OFFER path too, before showing the dialog: if
+        // the user closes it / signs out without choosing, the copy
+        // is already this account's and can never be offered to a
+        // different fresh account on this shared browser.
+        claimLegacyFor(u.id, p);
+        setSyncBlockedFor(u.id, p, false); // load itself succeeded
         const blank = emptyData(p);
         dataRef.current = blank;
         setData(blank);
@@ -828,11 +856,24 @@ export default function Home() {
       writeAccountProfile(u.id, p, fresh);
       await saveCloudData(supabase, u.id, p, fresh);
       if (!stillCurrent()) return;
+      setSyncBlockedFor(u.id, p, false);
       noteLegacyFallback();
       setCloudStatus("saved");
     } catch (e) {
       if (!stillCurrent()) return;
-      showToast(e instanceof Error ? `Could not load your account data: ${e.message}` : "Could not load your account data.", "danger");
+      // Block sync BEFORE showing the fallback: this copy (scoped
+      // browser copy, or EMPTY books when there is none) must never
+      // sync back over the cloud books we failed to load. Edits save
+      // in this browser only until a load succeeds (reload) or the
+      // user explicitly clears/starts fresh.
+      cancelCloudTimer();
+      setSyncBlockedFor(u.id, p, true);
+      showToast(
+        e instanceof Error
+          ? `Could not load your account data: ${e.message} Sync is paused so this copy cannot overwrite your account books — reload to retry.`
+          : "Could not load your account data. Sync is paused so this copy cannot overwrite your account books — reload to retry.",
+        "danger"
+      );
       // Fallback is THIS account's scoped browser copy only — never
       // the legacy copy and never another account's copy. No copy
       // here means empty books, not somebody else's.
@@ -858,7 +899,15 @@ export default function Home() {
     if (userIdArg && u && userIdArg !== u.id) return;
     // Account entry only: a guest entry never syncs, even when a
     // stored session user exists in this browser.
-    if (!db || !u || !snapshot || !canSyncCloud(enteredAsRef.current, u.id)) return;
+    if (
+      !db || !u || !snapshot ||
+      !canSyncCloud(enteredAsRef.current, u.id, isSyncBlockedFor(u.id, profileAtStart))
+    ) {
+      // Load-failure block: never sync the fallback copy over the
+      // cloud books. (Guest / no-entry also land here, silently.)
+      if (u && isSyncBlockedFor(u.id, profileAtStart)) setCloudStatus("error");
+      return;
+    }
     if (enteredUserIdRef.current && enteredUserIdRef.current !== u.id) return;
     try {
       const updated = await saveCloudData(db, u.id, profileAtStart, snapshot);
@@ -901,6 +950,7 @@ export default function Home() {
       // Moved in: the unscoped legacy copy must not be offered again
       // (to this or any other account).
       removeLegacyProfile(profile);
+      setSyncBlockedFor(accountUser.id, profile, false); // explicit action
       noteLegacyFallback();
       setCloudStatus("saved");
       setMigration(null);
@@ -921,6 +971,7 @@ export default function Home() {
     try {
       await saveCloudData(supabase, accountUser.id, profile, fresh);
       removeLegacyProfile(profile);
+      setSyncBlockedFor(accountUser.id, profile, false); // explicit action
       writeAccountProfile(accountUser.id, profile, fresh);
       dataRef.current = fresh;
       setData(fresh);
@@ -1015,6 +1066,7 @@ export default function Home() {
         // Clear this account's legacy copy too when it is theirs —
         // never another account's claimed copy.
         if (readLegacyOwner(profile) === accountUser.id) removeLegacyProfile(profile);
+        setSyncBlockedFor(accountUser.id, profile, false); // explicit clear
         noteLegacyFallback();
       } else {
         // Guest entry (stored session ignored): wipe this profile's
@@ -1144,7 +1196,11 @@ export default function Home() {
     // Cloud sync is debounced: every edit saves instantly in this browser
     // and syncs to the account ~1 second after the last change.
     // Account entry only — a guest never syncs to a stored session.
-    if (supabase && canSyncCloud(enteredAs, user?.id ?? null)) {
+    if (supabase && enteredAs === "account" && user && isSyncBlockedFor(user.id, profile)) {
+      // Load failed earlier: keep the edit in this browser only.
+      cancelCloudTimer();
+      setCloudStatus("error");
+    } else if (supabase && canSyncCloud(enteredAs, user?.id ?? null)) {
       setCloudStatus("saving");
       cancelCloudTimer();
       const snapshot = next;
@@ -1732,7 +1788,13 @@ export default function Home() {
                             : "text-bg-success"
                       }`}
                     >
-                      {cloudStatus === "saving" ? "Syncing…" : cloudStatus === "error" ? "Sync failed — saved in this browser" : "✓ Synced to your account"}
+                      {cloudStatus === "saving"
+                        ? "Syncing…"
+                        : cloudStatus === "error"
+                          ? syncBlockedKeys.has(cloudSyncBlockKey(accountUser.id, profile))
+                            ? "Sync paused — account books not loaded"
+                            : "Sync failed — saved in this browser"
+                          : "✓ Synced to your account"}
                     </span>
                   )}
                   <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => void signOut()}>
@@ -1783,6 +1845,20 @@ export default function Home() {
               : "Edit or delete any row, and add your own."}{" "}
             Payroll tax figures are estimates from the 2026 CRA payroll tables (T4032-ON); verify before remitting.
           </p>
+
+          {accountUser && syncBlockedKeys.has(cloudSyncBlockKey(accountUser.id, profile)) && (
+            <div className="alert alert-warning d-flex flex-wrap justify-content-between align-items-center gap-2">
+              <span>
+                <strong>Sync is paused.</strong> Your account books could not be loaded, so what you see is
+                this browser&rsquo;s copy (or empty books). Edits are saved in this browser only and will
+                not overwrite your account. Reload to retry loading your account books — or, only if you
+                mean to discard them, use &ldquo;Clear all data&rdquo; in Setup.
+              </span>
+              <button type="button" className="btn btn-sm btn-warning" onClick={() => window.location.reload()}>
+                Reload and retry
+              </button>
+            </div>
+          )}
 
           {data && !data.details.onboardingDone && isFreshBooks(data) && !showWizard && !bannerDismissed && (
             <div className="alert alert-info d-flex justify-content-between align-items-center gap-2">
@@ -5187,8 +5263,10 @@ export default function Home() {
     {migration && accountUser && (
       <Modal title="Move your browser records into your account?" onClose={() => setMigration(null)}>
         <p>
-          We found books saved in this browser — {migration.invoices.length} invoices, {migration.bills.length} bills
-          and {migration.transactions.length} quick transactions. Move them into {accountUser.email} so they sync across
+          We found books saved in this browser — {migration.customers.length} customers,{" "}
+          {migration.employees.length} employees, {migration.invoices.length} invoices, {migration.bills.length} bills,{" "}
+          {migration.expenses.length} expenses, {migration.transactions.length} quick transactions and{" "}
+          {migration.ledger.length} ledger entries. Move them into {accountUser.email} so they sync across
           devices? Starting fresh gives you empty books and the setup wizard instead, and removes those
           browser records so they are not offered again.
         </p>
