@@ -7,7 +7,7 @@
 --     accounts, employees, invoices, bills, expenses, transactions,
 --     pay_runs, ledger_entries, attachments)
 --   * row-level security so every user only ever sees their own rows
---   * the public `attachments` Storage bucket + storage policies
+--   * the PRIVATE `attachments` Storage bucket + owner-only storage policies
 --
 -- Auth: enable Email auth in Dashboard → Authentication → Providers.
 -- No email confirmation is required for the first version, but turning
@@ -250,17 +250,24 @@ end $$;
 -- Storage: `attachments` bucket (PRIVATE).
 -- Files are stored at <user-id>/<profile>/<invoice|bill>/<record-id>/<attachment-id>.jpg
 -- The app reads them back through time-limited signed URLs (7 days).
--- Reads are restricted to signed-in users; writes are restricted to the
--- signed-in owner of the path prefix. If the bucket was created through
--- the dashboard already, the insert below is skipped (on conflict).
+-- Reads AND writes are restricted to the signed-in owner of the path
+-- prefix (<user-id>/...): no authenticated user can read another
+-- user's attachments. The upsert below also forces the bucket private
+-- even if it was created public through the dashboard.
+-- NOTE: editing this file does NOT change the live Supabase project —
+-- applying it there needs the account owner's explicit approval.
 -- =====================================================================
 insert into storage.buckets (id, name, public)
 values ('attachments', 'attachments', false)
-on conflict (id) do nothing;
+on conflict (id) do update set public = false;
 
 drop policy if exists "attachments signed-in read" on storage.objects;
-create policy "attachments signed-in read" on storage.objects
-  for select using (bucket_id = 'attachments' and auth.role() = 'authenticated');
+drop policy if exists "attachments owner read" on storage.objects;
+create policy "attachments owner read" on storage.objects
+  for select using (
+    bucket_id = 'attachments'
+    and auth.uid()::text = (string_to_array(name, '/'))[1]
+  );
 
 drop policy if exists "attachments owner write" on storage.objects;
 create policy "attachments owner write" on storage.objects
@@ -272,6 +279,9 @@ create policy "attachments owner write" on storage.objects
 drop policy if exists "attachments owner update" on storage.objects;
 create policy "attachments owner update" on storage.objects
   for update using (
+    bucket_id = 'attachments'
+    and auth.uid()::text = (string_to_array(name, '/'))[1]
+  ) with check (
     bucket_id = 'attachments'
     and auth.uid()::text = (string_to_array(name, '/'))[1]
   );

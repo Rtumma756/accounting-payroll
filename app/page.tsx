@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { cloneElement, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
 import type {
   Account,
   AppData,
@@ -56,6 +56,7 @@ import {
 } from "@/lib/importers";
 import { supabase, supabaseConfigured } from "@/lib/supabase";
 import { clearCloudData, loadCloudData, saveCloudData } from "@/lib/cloud";
+import { reverseRefLines } from "@/lib/ledger";
 import { emptyData } from "@/lib/seed";
 import { applyDraftDetails, applyOnboardingDraft, defaultDraft, isFreshBooks, localToday, BUSINESS_TYPES, PROVINCES } from "@/lib/onboarding";
 import {
@@ -1132,19 +1133,13 @@ export default function Home() {
     }
   };
 
+  // Reverse only the CURRENT effective posting for a ref. Editing
+  // re-posts under the same ref, so reversing every historical line
+  // double-reversed on the second edit (invoice 100 -> 120 -> 130
+  // left net AR 30). reverseRefLines nets ref + ref-REV per account
+  // first — see lib/ledger.ts and tests/audit-fix.test.mjs.
   const reverseRef = (d: AppData, ref: string, date: string, note: string) => {
-    const orig = d.ledger.filter((l) => l.ref === ref);
-    for (const l of orig) {
-      d.ledger.push({
-        id: uid("le"),
-        date,
-        description: `Reversal — ${note}`,
-        account: l.account,
-        debit: l.credit,
-        credit: l.debit,
-        ref: ref + "-REV",
-      });
-    }
+    d.ledger.push(...reverseRefLines(d.ledger, ref, date, note, () => uid("le")));
   };
 
   // Placeholder until the mount effect below sets the real local date —
@@ -1196,6 +1191,12 @@ export default function Home() {
       hook fixed it). A plain object rebuild per render is cheap (small
       object; the only work is sorting the pay-run list) and Genie only
       reacts to the snapshot TEXT changing, not to object identity. */
+  const isDemoBooks =
+    d.isDemo === true ||
+    // Legacy fallback: books seeded before the isDemo flag existed
+    // carry the seed's own dummy markers.
+    d.legalName === "Demo Consulting Ltd." ||
+    (d.fullName === "Alex Morgan" && d.email === "alex.morgan@example.com");
   const genieCtx: GenieContext = (() => {
     const latestRun = [...data.payRuns].sort((a, b) => b.date.localeCompare(a.date))[0] ?? null;
     return {
@@ -1203,12 +1204,7 @@ export default function Home() {
       profile,
       currency: d.currency || "CAD",
       isGuest: !user,
-      isDemo:
-        d.isDemo === true ||
-        // Legacy fallback: books seeded before the isDemo flag existed
-        // carry the seed's own dummy markers.
-        d.legalName === "Demo Consulting Ltd." ||
-        (d.fullName === "Alex Morgan" && d.email === "alex.morgan@example.com"),
+      isDemo: isDemoBooks,
       isFresh: isFreshBooks(data),
       cash,
       openInvCount: openInvoices.length,
@@ -1480,6 +1476,14 @@ export default function Home() {
               <span className="badge text-bg-secondary d-none d-lg-inline">
                 {NAV.find(([k]) => k === tab)?.[1] ?? ""}
               </span>
+              <span className="badge text-bg-info" title="Beta — figures are estimates; verify payroll/HST before remitting">
+                Beta
+              </span>
+              {isDemoBooks && (
+                <span className="badge text-bg-warning text-dark" title="Demo data is loaded — every name, company and figure is fictional sample data">
+                  Demo data — fictional
+                </span>
+              )}
               <small className="text-muted d-none d-md-inline">
                 {displayName} · {displayAddr}
               </small>
@@ -1576,7 +1580,7 @@ export default function Home() {
         {tab === "overview" && (
           <section>
             <div className="row g-3 mb-4">
-              <div className="col-md-3">
+              <div className="col-6 col-md-3">
                 <div className="card kpi-card h-100">
                   <div className="card-body">
                     <div className="text-muted small">Cash balance</div>
@@ -1586,7 +1590,7 @@ export default function Home() {
                   </div>
                 </div>
               </div>
-              <div className="col-md-3">
+              <div className="col-6 col-md-3">
                 <div className="card kpi-card h-100">
                   <div className="card-body">
                     <div className="text-muted small">Next payroll</div>
@@ -1602,7 +1606,7 @@ export default function Home() {
                   </div>
                 </div>
               </div>
-              <div className="col-md-3">
+              <div className="col-6 col-md-3">
                 <div className="card kpi-card h-100">
                   <div className="card-body">
                     <div className="text-muted small">Cash buffer</div>
@@ -1616,7 +1620,7 @@ export default function Home() {
                   </div>
                 </div>
               </div>
-              <div className="col-md-3">
+              <div className="col-6 col-md-3">
                 <div className="card kpi-card h-100">
                   <div className="card-body">
                     <div className="text-muted small">Open invoices / bills</div>
@@ -6466,10 +6470,22 @@ function ImportRecordsModal({
 }
 
 function F({ label, error, children }: { label: string; error?: string; children: ReactNode }) {
+  const autoId = useId();
+  // Associate the label with its control: when the child is a single
+  // input/select/textarea without an id, give it one and point the
+  // label at it (screen readers + tap-to-focus). Composite children
+  // (input groups, custom pickers) keep their own aria-labels.
+  let control = children;
+  let htmlFor: string | undefined;
+  if (isValidElement(children) && typeof children.type === "string" && ["input", "select", "textarea"].includes(children.type)) {
+    const child = children as ReactElement<{ id?: string }>;
+    htmlFor = child.props.id ?? autoId;
+    if (!child.props.id) control = cloneElement(child, { id: autoId });
+  }
   return (
     <div className="mb-3">
-      <label className="form-label">{label}</label>
-      {children}
+      <label className="form-label" htmlFor={htmlFor}>{label}</label>
+      {control}
       {error && <div className="invalid-feedback d-block">{error}</div>}
     </div>
   );

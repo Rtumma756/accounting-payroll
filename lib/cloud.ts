@@ -13,6 +13,7 @@
  * has not been uploaded yet.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { fetchAllPages } from "./pagination";
 import type {
   AppData,
   Attachment,
@@ -26,6 +27,29 @@ import type {
 export const ATTACHMENTS_BUCKET = "attachments";
 
 type Db = SupabaseClient;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Row = Record<string, any>;
+
+/**
+ * Per-profile write mutex. A save replaces 13 tables one by one; two
+ * saves interleaving (debounced sync + Clear/migrate/start-fresh)
+ * could leave a mix of old and new tables, or let the older snapshot
+ * finish last and overwrite the newer one. Saves and clears for the
+ * same user+profile now run strictly one at a time, in call order,
+ * so the last call's data is what ends up stored. Different profiles
+ * still run in parallel.
+ */
+const writeChains = new Map<string, Promise<unknown>>();
+function serializeWrite<T>(userId: string, profile: ProfileKey, fn: () => Promise<T>): Promise<T> {
+  const key = `${userId}:${profile}`;
+  const prev = writeChains.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  writeChains.set(key, run);
+  void run.catch(() => undefined).then(() => {
+    if (writeChains.get(key) === run) writeChains.delete(key);
+  });
+  return run;
+}
 
 /**
  * Repair data that predates a field: older local copies (saved before
@@ -129,45 +153,44 @@ export async function uploadAttachmentImage(
  * has no data for this profile yet (fresh account → seed it).
  */
 export async function loadCloudData(db: Db, userId: string, profile: ProfileKey): Promise<AppData | null> {
+  // Every table is loaded through fetchAllPages: an unpaginated select
+  // is silently capped at 1,000 rows by PostgREST, and saving that
+  // truncated copy back would delete the rest of the books. Ordered by
+  // id (ledger: date, then id) so pages are stable.
+  const loadTable = <T,>(table: string, orderByDate = false): Promise<T[]> =>
+    fetchAllPages<T>(table, async (from, to) => {
+      let q = db
+        .from(table)
+        .select("*", { count: "exact" })
+        .eq("user_id", userId)
+        .eq("profile_key", profile);
+      q = orderByDate ? q.order("date", { ascending: true }).order("id", { ascending: true }) : q.order("id", { ascending: true });
+      const res = await q.range(from, to);
+      return { data: res.data as T[] | null, error: res.error, count: res.count };
+    });
   const [prof, customers, vendors, products, accounts, employees, invoices, bills, expenses, txns, payRuns, ledger, atts] =
     await Promise.all([
       db.from("profiles").select("details").eq("user_id", userId).eq("profile_key", profile).maybeSingle(),
-      db.from("customers").select("*").eq("user_id", userId).eq("profile_key", profile),
-      db.from("vendors").select("*").eq("user_id", userId).eq("profile_key", profile),
-      db.from("products").select("*").eq("user_id", userId).eq("profile_key", profile),
-      db.from("accounts").select("*").eq("user_id", userId).eq("profile_key", profile),
-      db.from("employees").select("*").eq("user_id", userId).eq("profile_key", profile),
-      db.from("invoices").select("*").eq("user_id", userId).eq("profile_key", profile),
-      db.from("bills").select("*").eq("user_id", userId).eq("profile_key", profile),
-      db.from("expenses").select("*").eq("user_id", userId).eq("profile_key", profile),
-      db.from("transactions").select("*").eq("user_id", userId).eq("profile_key", profile),
-      db.from("pay_runs").select("*").eq("user_id", userId).eq("profile_key", profile),
-      db.from("ledger_entries").select("*").eq("user_id", userId).eq("profile_key", profile).order("date", { ascending: true }),
-      db.from("attachments").select("*").eq("user_id", userId).eq("profile_key", profile),
+      loadTable<Row>("customers"),
+      loadTable<Row>("vendors"),
+      loadTable<Row>("products"),
+      loadTable<Row>("accounts"),
+      loadTable<Row>("employees"),
+      loadTable<Row>("invoices"),
+      loadTable<Row>("bills"),
+      loadTable<Row>("expenses"),
+      loadTable<Row>("transactions"),
+      loadTable<Row>("pay_runs"),
+      loadTable<Row>("ledger_entries", true),
+      loadTable<Row>("attachments"),
     ]);
-  for (const [name, res] of [
-    ["profiles", prof],
-    ["customers", customers],
-    ["vendors", vendors],
-    ["products", products],
-    ["accounts", accounts],
-    ["employees", employees],
-    ["invoices", invoices],
-    ["bills", bills],
-    ["expenses", expenses],
-    ["transactions", txns],
-    ["pay_runs", payRuns],
-    ["ledger_entries", ledger],
-    ["attachments", atts],
-  ] as const) {
-    if (res.error) throw new Error(`Could not load ${name}: ${res.error.message}`);
-  }
+  if (prof.error) throw new Error(`Could not load profiles: ${prof.error.message}`);
   if (!prof.data) return null;
   const details = prof.data.details as ProfileDetails;
 
   const attsByOwner = new Map<string, Attachment[]>();
   const urlJobs: Promise<void>[] = [];
-  for (const a of atts.data ?? []) {
+  for (const a of atts) {
     const att: Attachment = {
       id: a.id,
       name: a.name,
@@ -192,28 +215,28 @@ export async function loadCloudData(db: Db, userId: string, profile: ProfileKey)
 
   const data: AppData = {
     details,
-    customers: (customers.data ?? []).map((c) => ({ id: c.id, name: c.name, email: c.email ?? "", phone: c.phone ?? "", address: c.address ?? "" })),
-    vendors: (vendors.data ?? []).map((v) => ({ id: v.id, name: v.name, email: v.email ?? "", phone: v.phone ?? "", category: v.category ?? "" })),
-    products: (products.data ?? []).map((p) => ({ id: p.id, name: p.name, description: p.description ?? "", price: p.price, taxable: p.taxable })),
-    accounts: (accounts.data ?? []).map((a) => ({ id: a.id, code: a.code, name: a.name, type: a.type })),
-    employees: (employees.data ?? []).map((e) => ({
+    customers: customers.map((c) => ({ id: c.id, name: c.name, email: c.email ?? "", phone: c.phone ?? "", address: c.address ?? "" })),
+    vendors: vendors.map((v) => ({ id: v.id, name: v.name, email: v.email ?? "", phone: v.phone ?? "", category: v.category ?? "" })),
+    products: products.map((p) => ({ id: p.id, name: p.name, description: p.description ?? "", price: p.price, taxable: p.taxable })),
+    accounts: accounts.map((a) => ({ id: a.id, code: a.code, name: a.name, type: a.type })),
+    employees: employees.map((e) => ({
       id: e.id, name: e.name, email: e.email ?? "", role: e.role ?? "", type: e.type,
       salary: e.salary, hourlyRate: e.hourly_rate, hours: e.hours,
     })),
-    invoices: (invoices.data ?? []).map((i): Invoice => ({
+    invoices: invoices.map((i): Invoice => ({
       id: i.id, number: i.number, customerId: i.customer_id, date: i.date, dueDate: i.due_date,
       lines: (i.lines as Invoice["lines"]) ?? [], subtotal: i.subtotal, hst: i.hst, total: i.total,
       status: i.status, attachments: attsByOwner.get(`invoice:${i.id}`) ?? [], source: i.source ?? undefined,
     })),
-    bills: (bills.data ?? []).map((b): Bill => ({
+    bills: bills.map((b): Bill => ({
       id: b.id, number: b.number, vendorId: b.vendor_id, date: b.date, dueDate: b.due_date,
       description: b.description, subtotal: b.subtotal, hst: b.hst, total: b.total, status: b.status,
       expenseAccount: b.expense_account, attachments: attsByOwner.get(`bill:${b.id}`) ?? [], source: b.source ?? undefined,
     })),
-    expenses: (expenses.data ?? []).map((e) => ({ id: e.id, date: e.date, description: e.description, category: e.category ?? "", amount: e.amount, account: e.account })),
-    transactions: (txns.data ?? []).map((t) => ({ id: t.id, date: t.date, account: t.account, description: t.description, amount: t.amount, kind: t.kind, category: t.category ?? "", source: t.source ?? undefined })),
-    payRuns: (payRuns.data ?? []).map((r) => ({ id: r.id, period: r.period, date: r.date, status: r.status, stubs: (r.stubs as never) ?? [], gross: r.gross, net: r.net })),
-    ledger: (ledger.data ?? []).map((l) => ({ id: l.id, date: l.date, description: l.description, account: l.account, debit: l.debit, credit: l.credit, ref: l.ref ?? "" })),
+    expenses: expenses.map((e) => ({ id: e.id, date: e.date, description: e.description, category: e.category ?? "", amount: e.amount, account: e.account })),
+    transactions: txns.map((t) => ({ id: t.id, date: t.date, account: t.account, description: t.description, amount: t.amount, kind: t.kind, category: t.category ?? "", source: t.source ?? undefined })),
+    payRuns: payRuns.map((r) => ({ id: r.id, period: r.period, date: r.date, status: r.status, stubs: (r.stubs as never) ?? [], gross: r.gross, net: r.net })),
+    ledger: ledger.map((l) => ({ id: l.id, date: l.date, description: l.description, account: l.account, debit: l.debit, credit: l.credit, ref: l.ref ?? "" })),
   };
   return data;
 }
@@ -224,7 +247,11 @@ export async function loadCloudData(db: Db, userId: string, profile: ProfileKey)
  * profile. Returns the data with storage paths filled in (callers should
  * keep using the returned copy).
  */
-export async function saveCloudData(db: Db, userId: string, profile: ProfileKey, data: AppData): Promise<AppData> {
+export function saveCloudData(db: Db, userId: string, profile: ProfileKey, data: AppData): Promise<AppData> {
+  return serializeWrite(userId, profile, () => saveCloudDataUnlocked(db, userId, profile, data));
+}
+
+async function saveCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey, data: AppData): Promise<AppData> {
   // Repair old-format data first (see normalizeAppData): an invoice or
   // bill without an `attachments` array would otherwise throw
   // "e.attachments is not iterable" halfway through the save.
@@ -323,7 +350,11 @@ const CLOUD_TABLES = [
  * private bucket is harmless, and a storage hiccup must never block
  * the books themselves being cleared.
  */
-export async function clearCloudData(db: Db, userId: string, profile: ProfileKey): Promise<void> {
+export function clearCloudData(db: Db, userId: string, profile: ProfileKey): Promise<void> {
+  return serializeWrite(userId, profile, () => clearCloudDataUnlocked(db, userId, profile));
+}
+
+async function clearCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey): Promise<void> {
   for (const table of CLOUD_TABLES) {
     const res = await db.from(table).delete().eq("user_id", userId).eq("profile_key", profile);
     if (res.error) throw new Error(`Could not clear ${table}: ${res.error.message}`);

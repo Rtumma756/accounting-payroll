@@ -1,11 +1,10 @@
-import {
+import type {
   Account,
   AppData,
   Bill,
   Customer,
   Employee,
   Expense,
-  HST_RATE,
   Invoice,
   LedgerEntry,
   PayRun,
@@ -13,10 +12,9 @@ import {
   Product,
   ProfileDetails,
   ProfileKey,
-  round2,
-  uid,
   Vendor,
 } from "./types";
+import { HST_RATE, round2, uid } from "./types";
 
 /* ---------- Canadian payroll estimates (2026, CRA T4032-ON) ----------
    Source: CRA Payroll Deductions Tables T4032-ON, effective Jan 1, 2026
@@ -89,7 +87,9 @@ export interface Deductions {
     gross (gross × 12) the way the simplified monthly method does.
     Contractors have nothing withheld. */
 export function calcDeductions(gross: number, type: string): Deductions {
-  if (type === "contractor") return { cpp: 0, cpp2: 0, ei: 0, fedTax: 0, provTax: 0 };
+  // Floor at zero: a negative gross (bad hours/bonus input) must never
+  // produce negative EI/tax "deductions" that inflate net pay.
+  if (type === "contractor" || !(gross > 0)) return { cpp: 0, cpp2: 0, ei: 0, fedTax: 0, provTax: 0 };
   const annual = gross * 12;
   const cpp = Math.min(Math.max(annual - 3500, 0) * 0.0595, 4230.45) / 12;
   const cpp2 = Math.min(Math.max(annual - 74600, 0), 10400) * 0.04 / 12;
@@ -103,8 +103,8 @@ export function calcDeductions(gross: number, type: string): Deductions {
     EI at 1.4x the employee premium (CRA T4032-ON 2026). */
 export function employerShare(stub: Pick<PayStub, "cpp" | "cpp2" | "ei">): { employerCpp: number; employerEi: number } {
   return {
-    employerCpp: round2((stub.cpp ?? 0) + (stub.cpp2 ?? 0)),
-    employerEi: round2(stub.ei * 1.4),
+    employerCpp: round2(Math.max(0, stub.cpp ?? 0) + Math.max(0, stub.cpp2 ?? 0)),
+    employerEi: round2(Math.max(0, stub.ei) * 1.4),
   };
 }
 
@@ -153,8 +153,8 @@ export function payRunTotals(stubs: PayStub[]): {
 }
 
 export function grossFor(emp: Employee): number {
-  if (emp.type === "hourly") return round2(emp.hourlyRate * emp.hours);
-  return round2(emp.salary);
+  if (emp.type === "hourly") return round2(Math.max(0, emp.hourlyRate) * Math.max(0, emp.hours));
+  return round2(Math.max(0, emp.salary));
 }
 
 export function stubFor(emp: Employee): PayStub {
@@ -165,11 +165,15 @@ export function stubFor(emp: Employee): PayStub {
     `hours` overrides the employee's usual hours (hourly staff),
     `bonus` is added to gross for this run only. */
 export function stubForAdjusted(emp: Employee, adj: { hours?: number; bonus?: number }): PayStub {
-  const base = emp.type === "hourly" ? round2(emp.hourlyRate * (adj.hours ?? emp.hours)) : round2(emp.salary);
+  const base =
+    emp.type === "hourly"
+      ? round2(Math.max(0, emp.hourlyRate) * Math.max(0, adj.hours ?? emp.hours))
+      : round2(Math.max(0, emp.salary));
   const bonus = round2(adj.bonus ?? 0);
-  const gross = round2(base + bonus);
+  // A deduction-style negative bonus can reduce gross to zero, never below.
+  const gross = round2(Math.max(0, base + bonus));
   const d = calcDeductions(gross, emp.type);
-  const net = round2(gross - d.cpp - d.cpp2 - d.ei - d.fedTax - d.provTax);
+  const net = round2(Math.max(0, gross - d.cpp - d.cpp2 - d.ei - d.fedTax - d.provTax));
   const share = employerShare({ cpp: d.cpp, cpp2: d.cpp2, ei: d.ei });
   return {
     employeeId: emp.id,
@@ -235,6 +239,7 @@ const accounts: Account[] = [
   { id: "a4100", code: "4100", name: "Support Revenue", type: "Income" },
   { id: "a5000", code: "5000", name: "Salaries & Wages", type: "Expense" },
   { id: "a5100", code: "5100", name: "Contractor Fees", type: "Expense" },
+  { id: "a5150", code: "5150", name: "Employer Payroll Costs", type: "Expense" },
   { id: "a5200", code: "5200", name: "Office Expenses", type: "Expense" },
   { id: "a5300", code: "5300", name: "Software & Subscriptions", type: "Expense" },
   { id: "a5400", code: "5400", name: "Travel & Meals", type: "Expense" },
@@ -419,10 +424,16 @@ export function seedCompany(): AppData {
   const cpp = round2(novRun.stubs.reduce((s, x) => s + x.cpp + (x.cpp2 ?? 0), 0));
   const ei = round2(novRun.stubs.reduce((s, x) => s + x.ei, 0));
   const tax = round2(novRun.stubs.reduce((s, x) => s + x.fedTax + x.provTax, 0));
+  // Employer share, same as the live pay-run posting: CPP/CPP2 matched,
+  // EI at 1.4x — expensed and credited to the same payables, so the
+  // demo remittance balances match what the app itself would post.
+  const employerCpp = round2(novRun.stubs.reduce((s, x) => s + (x.employerCpp ?? 0), 0));
+  const employerEi = round2(novRun.stubs.reduce((s, x) => s + (x.employerEi ?? 0), 0));
   post("2026-11-27", "Payroll — November 2026", "5000 Salaries & Wages", salaries, 0, "PR-NOV");
   post("2026-11-27", "Payroll — November 2026", "5100 Contractor Fees", contractor, 0, "PR-NOV");
-  post("2026-11-27", "Payroll — November 2026", "2200 CPP Payable", 0, cpp, "PR-NOV");
-  post("2026-11-27", "Payroll — November 2026", "2300 EI Payable", 0, ei, "PR-NOV");
+  post("2026-11-27", "Payroll — November 2026 (employer CPP/EI)", "5150 Employer Payroll Costs", round2(employerCpp + employerEi), 0, "PR-NOV");
+  post("2026-11-27", "Payroll — November 2026", "2200 CPP Payable", 0, round2(cpp + employerCpp), "PR-NOV");
+  post("2026-11-27", "Payroll — November 2026", "2300 EI Payable", 0, round2(ei + employerEi), "PR-NOV");
   post("2026-11-27", "Payroll — November 2026", "2400 Income Tax Payable", 0, tax, "PR-NOV");
   post("2026-11-27", "Payroll — November 2026 (net pay)", "1000 Cash — Bank", 0, novRun.net, "PR-NOV");
 

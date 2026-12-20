@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { cloneElement, isValidElement, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactElement, type ReactNode } from "react";
 import type {
   Account,
   AssetItem,
@@ -73,13 +73,23 @@ function HelpTip({ text }: { text: string }) {
 
 /** A wizard field: label + optional help pop-up + helper line underneath. */
 function WF({ label, hint, help, children }: { label: string; hint?: string; help?: string; children: ReactNode }) {
+  const autoId = useId();
+  // Same label association as F in page.tsx: single input/select/
+  // textarea children get an id the label points at.
+  let control = children;
+  let htmlFor: string | undefined;
+  if (isValidElement(children) && typeof children.type === "string" && ["input", "select", "textarea"].includes(children.type)) {
+    const child = children as ReactElement<{ id?: string }>;
+    htmlFor = child.props.id ?? autoId;
+    if (!child.props.id) control = cloneElement(child, { id: autoId });
+  }
   return (
     <div className="mb-3">
-      <label className="form-label mb-1">
+      <label className="form-label mb-1" htmlFor={htmlFor}>
         {label}
         {help && <HelpTip text={help} />}
       </label>
-      {children}
+      {control}
       {hint && <div className="form-text">{hint}</div>}
     </div>
   );
