@@ -55,7 +55,21 @@ import {
   type ImportColumn,
 } from "@/lib/importers";
 import { supabase, supabaseConfigured } from "@/lib/supabase";
-import { clearCloudData, loadCloudData, saveCloudData } from "@/lib/cloud";
+import { clearCloudData, cloudUsedLegacyFallback, loadCloudData, saveCloudData } from "@/lib/cloud";
+import {
+  accountLocalKey,
+  canLoadBooks,
+  canSyncCloud,
+  effectiveUserId,
+  guestKey,
+  isGuestEntry,
+  legacyLocalKey,
+  legacyOwnerKey,
+  payrollGuestBlocked as payrollGuestBlockedFor,
+  saveTarget,
+  shouldOfferLegacyMigration,
+  type EnteredAs,
+} from "@/lib/entry";
 import { reverseRefLines } from "@/lib/ledger";
 import { emptyData } from "@/lib/seed";
 import { applyDraftDetails, applyOnboardingDraft, defaultDraft, isFreshBooks, localToday, BUSINESS_TYPES, PROVINCES } from "@/lib/onboarding";
@@ -125,59 +139,96 @@ type ModalState =
 
 type DocState = { kind: "invoice"; id: string } | { kind: "bill"; id: string } | { kind: "stub"; runId: string; employeeId: string };
 
-const KEY = (p: ProfileKey) => `ap-${p}-v1`;
-
-/** Guest books live in sessionStorage, never localStorage: a guest
-    must never see the signed-in account's browser copy (which is
-    synced to `ap-*-v1` on sign-in and stays there after sign-out),
-    and must never see demo data they didn't ask for in this session.
-    A fresh guest entry is always empty; demo data only ever arrives
-    through the explicit "Load demo data" button in Setup. */
-const GUEST_KEY = (p: ProfileKey) => `ap-guest-${p}-v1`;
+/* Browser-copy keys (see lib/entry.ts):
+   - account books: `ap-<userid>-<profile>-v1`, scoped to the account
+     so one account can never fall back to another account's copy;
+   - guest books: sessionStorage `ap-guest-<profile>-v1` only — a
+     guest must never see the stored account's books, and guest books
+     never leak into (or out of) an account;
+   - legacy `ap-<profile>-v1`: the pre-scoping copy. Read ONLY to
+     offer migration to a fresh account when it is unclaimed or
+     claimed by that same account (shouldOfferLegacyMigration);
+     never written again, never used as a load fallback. */
 
 function loadGuestProfile(p: ProfileKey): AppData {
   try {
-    const raw = sessionStorage.getItem(GUEST_KEY(p));
+    const raw = sessionStorage.getItem(guestKey(p));
     if (raw) return JSON.parse(raw) as AppData;
   } catch {
     /* fall through to empty start */
   }
   const d = emptyData(p);
   try {
-    sessionStorage.setItem(GUEST_KEY(p), JSON.stringify(d));
+    sessionStorage.setItem(guestKey(p), JSON.stringify(d));
   } catch {
     /* storage unavailable */
   }
   return d;
 }
 
-function loadProfile(p: ProfileKey): AppData {
+/** This account's own browser copy only — no seeding, no legacy or
+    other-account fallback. Null when this account has no copy here. */
+function readAccountProfile(userId: string, p: ProfileKey): AppData | null {
   try {
-    const raw = localStorage.getItem(KEY(p));
-    if (raw) return JSON.parse(raw) as AppData;
-  } catch {
-    /* fall through to empty start */
-  }
-  // Brand-new browser profile: empty books. The setup wizard fills
-  // the details in; the demo books are only loaded from Settings.
-  const d = emptyData(p);
-  try {
-    localStorage.setItem(KEY(p), JSON.stringify(d));
-  } catch {
-    /* storage unavailable */
-  }
-  return d;
-}
-
-/** Browser copy only — no seeding. Used to offer migration on first sign-in. */
-function readLocalProfile(p: ProfileKey): AppData | null {
-  try {
-    const raw = localStorage.getItem(KEY(p));
+    const raw = localStorage.getItem(accountLocalKey(userId, p));
     if (raw) return JSON.parse(raw) as AppData;
   } catch {
     /* ignore */
   }
   return null;
+}
+
+function writeAccountProfile(userId: string, p: ProfileKey, d: AppData): void {
+  try {
+    localStorage.setItem(accountLocalKey(userId, p), JSON.stringify(d));
+  } catch {
+    /* ignore — cloud copy is the source of truth */
+  }
+}
+
+/** Legacy pre-scoping browser copy, for the migration offer only. */
+function readLegacyProfile(p: ProfileKey): AppData | null {
+  try {
+    const raw = localStorage.getItem(legacyLocalKey(p));
+    if (raw) return JSON.parse(raw) as AppData;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function readLegacyOwner(p: ProfileKey): string | null {
+  try {
+    return localStorage.getItem(legacyOwnerKey(p));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fail-closed legacy claim: the first account session after scoping
+ * claims an unclaimed legacy copy, so it can never later be offered
+ * to a different fresh account on this shared browser. The legacy
+ * books themselves are left untouched.
+ */
+function claimLegacyFor(userId: string, p: ProfileKey): void {
+  try {
+    if (localStorage.getItem(legacyLocalKey(p)) && !localStorage.getItem(legacyOwnerKey(p))) {
+      localStorage.setItem(legacyOwnerKey(p), userId);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Remove the legacy copy + claim (migration accepted or declined). */
+function removeLegacyProfile(p: ProfileKey): void {
+  try {
+    localStorage.removeItem(legacyLocalKey(p));
+    localStorage.removeItem(legacyOwnerKey(p));
+  } catch {
+    /* ignore */
+  }
 }
 
 function monthLabel(iso: string): string {
@@ -526,21 +577,100 @@ export default function Home() {
   const [theme, setTheme] = useState<"light" | "dark" | "auto">("auto");
 
   /* ---------- accounts (Supabase) ---------- */
+  /* `user` is merely the STORED session user (Supabase keeps it in
+     localStorage). It must never by itself decide whose books load:
+     `enteredAs` is the explicit entry for this page session —
+     "guest" ignores the stored user for data/save/sync/payroll/
+     Genie, "account" uses that account's books, null is still on
+     the sign-in card and loads nothing. See lib/entry.ts. */
   const [user, setUser] = useState<User | null>(null);
+  const [enteredAs, setEnteredAs] = useState<EnteredAs | null>(null);
   const [authState, setAuthState] = useState<"loading" | "auth" | "ready">("loading");
   const [cloudStatus, setCloudStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [migration, setMigration] = useState<AppData | null>(null);
   const dataRef = useRef<AppData | null>(null);
   const userRef = useRef<User | null>(null);
+  const enteredAsRef = useRef<EnteredAs | null>(null);
+  /* Account id this entry belongs to, once known. A session change to
+     a different account mid-entry bounces back to the sign-in card
+     instead of silently switching books. */
+  const enteredUserIdRef = useRef<string | null>(null);
   const profileRef = useRef<ProfileKey>(profile);
   const cloudTimer = useRef<number | null>(null);
+  /* Which entry+profile the books were last loaded for, so token
+     refreshes / re-renders never reload (and clobber edits), and a
+     load sequence so a stale async load cannot land after the entry
+     or profile changed. */
+  const loadedForRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const legacySyncNoticeRef = useRef(false);
 
   useEffect(() => {
     userRef.current = user;
   }, [user]);
   useEffect(() => {
+    enteredAsRef.current = enteredAs;
+  }, [enteredAs]);
+  useEffect(() => {
     profileRef.current = profile;
   }, [profile]);
+
+  /* The account whose books this entry may touch — null for guest
+     entry even when a stored session user exists. */
+  const accountUser = enteredAs === "account" ? user : null;
+
+  const cancelCloudTimer = () => {
+    if (cloudTimer.current) {
+      window.clearTimeout(cloudTimer.current);
+      cloudTimer.current = null;
+    }
+  };
+
+  /* Back to the sign-in card with nothing loaded: entry cleared,
+     books/migration dropped, pending sync cancelled, in-flight load
+     invalidated. The stored session itself is left alone. */
+  const leaveToAuth = () => {
+    cancelCloudTimer();
+    loadSeqRef.current += 1;
+    loadedForRef.current = null;
+    enteredUserIdRef.current = null;
+    enteredAsRef.current = null;
+    setEnteredAs(null);
+    dataRef.current = null;
+    setData(null);
+    setMigration(null);
+    setCloudStatus("idle");
+    setAuthState("auth");
+  };
+
+  const enterGuest = () => {
+    enteredUserIdRef.current = null;
+    enteredAsRef.current = "guest";
+    setEnteredAs("guest");
+    setAuthState("ready");
+  };
+
+  const enterAccount = () => {
+    // Do not bind to userRef here: after a fresh sign-in it may still
+    // hold the previous stored user. The load binds the entry to the
+    // session user it actually loads (loadProfileData).
+    enteredUserIdRef.current = null;
+    enteredAsRef.current = "account";
+    setEnteredAs("account");
+    setAuthState("ready");
+  };
+
+  /* Say once, plainly, when a save had to use the legacy
+     replace-per-table path because migration 0002 is not applied. */
+  const noteLegacyFallback = () => {
+    if (cloudUsedLegacyFallback() && !legacySyncNoticeRef.current) {
+      legacySyncNoticeRef.current = true;
+      showToast(
+        "Saved with legacy sync — transactional sync (migration 0002) is not installed yet.",
+        "info"
+      );
+    }
+  };
 
   const showToast = (text: string, kind: "success" | "danger" | "info" = "success") => {
     // Identical toasts don't stack: a repeated "Sync failed" (one per
@@ -583,13 +713,31 @@ export default function Home() {
       // Only a sign-out bounces the user out. Every other event —
       // INITIAL_SESSION on subscribe, SIGNED_IN from a token refresh
       // or a confirmation-link landing, TOKEN_REFRESHED — must not
-      // open the books on its own: entry is explicit-only.
-      if (event === "SIGNED_OUT") setAuthState("auth");
+      // open the books on its own: entry is explicit-only. In
+      // particular a guest entry stays a guest entry whatever the
+      // stored session does.
+      if (event === "SIGNED_OUT") {
+        leaveToAuth();
+        return;
+      }
+      // Account entry bound to a different account than the session
+      // now reports: bounce to the sign-in card rather than silently
+      // switching whose books are on screen / being synced.
+      if (
+        enteredAsRef.current === "account" &&
+        enteredUserIdRef.current &&
+        session?.user?.id &&
+        session.user.id !== enteredUserIdRef.current
+      ) {
+        leaveToAuth();
+      }
     });
     return () => {
       cancelled = true;
       subscription.unsubscribe();
     };
+    // leaveToAuth only touches refs/setState; subscribe once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /* Reopening the app in a live tab (back-forward cache restore) is a
@@ -599,70 +747,121 @@ export default function Home() {
   useEffect(() => {
     const onPageShow = (e: PageTransitionEvent) => {
       if (!e.persisted) return;
-      setAuthState("auth");
+      leaveToAuth();
       setTab("overview");
       setModal(null);
       setDoc(null);
     };
     window.addEventListener("pageshow", onPageShow);
     return () => window.removeEventListener("pageshow", onPageShow);
+    // leaveToAuth only touches refs/setState; subscribe once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const loadProfileData = async (p: ProfileKey, u: User | null) => {
+  const loadProfileData = async (p: ProfileKey, entered: EnteredAs, u: User | null) => {
+    const seq = ++loadSeqRef.current;
+    const stillCurrent = () =>
+      loadSeqRef.current === seq && enteredAsRef.current === entered && profileRef.current === p;
     setData(null);
+    dataRef.current = null;
     setMigration(null);
-    if (u && supabase) {
-      try {
-        const cloud = await loadCloudData(supabase, u.id, p);
-        if (cloud) {
-          dataRef.current = cloud;
-          setData(cloud);
-          try {
-            localStorage.setItem(KEY(p), JSON.stringify(cloud));
-          } catch {
-            /* ignore */
-          }
-          setCloudStatus("saved");
-          return;
-        }
-        // Fresh account: offer to move this browser's records in first.
-        // Show EMPTY books behind the dialog — never the previous
-        // account's browser-local books, which look like they already
-        // belong to this new account before the user has chosen anything.
-        const local = readLocalProfile(p);
-        if (local && (local.invoices.length > 0 || local.bills.length > 0 || local.transactions.length > 0)) {
-          const blank = emptyData(p);
-          dataRef.current = blank;
-          setData(blank);
-          setMigration(local);
-          return;
-        }
-        // Fresh account with nothing to move: empty books. The setup
-        // wizard opens on top of them (see the auto-open effect below).
-        const fresh = emptyData(p);
-        dataRef.current = fresh;
-        setData(fresh);
-        await saveCloudData(supabase, u.id, p, fresh);
+    if (entered === "guest") {
+      // Guest entry: session storage only, and the stored session
+      // user (if any) is ignored completely — a guest always starts
+      // from this tab's guest books and can never see an account's
+      // cloud books, browser copy, or demo data from an earlier
+      // session.
+      const guest = loadGuestProfile(p);
+      dataRef.current = guest;
+      setData(guest);
+      return;
+    }
+    // Account entry: only that account's books. The caller waits
+    // until the session user is known (canLoadBooks).
+    if (!u || !supabase) return;
+    enteredUserIdRef.current = u.id;
+    try {
+      const cloud = await loadCloudData(supabase, u.id, p);
+      if (!stillCurrent()) return;
+      if (cloud) {
+        dataRef.current = cloud;
+        setData(cloud);
+        writeAccountProfile(u.id, p, cloud);
+        claimLegacyFor(u.id, p);
         setCloudStatus("saved");
-      } catch (e) {
-        showToast(e instanceof Error ? `Could not load your account data: ${e.message}` : "Could not load your account data.", "danger");
-        setData(loadProfile(p));
+        return;
       }
-    } else {
-      // Guest (no account): session storage only, so a guest always
-      // starts empty and can never see another account's books or
-      // demo data loaded in an earlier session.
-      setData(loadGuestProfile(p));
+      // Fresh account (no cloud books for this profile yet): offer to
+      // move the legacy browser records in first — but only when the
+      // legacy copy is unclaimed or claimed by this same account, so
+      // a previous account's books on a shared browser are never
+      // offered to a different fresh account. Show EMPTY books behind
+      // the dialog — never the legacy books themselves, which would
+      // look like they already belong to this account.
+      const local = readLegacyProfile(p);
+      const hasLegacyRecords = !!(
+        local &&
+        (local.invoices.length > 0 || local.bills.length > 0 || local.transactions.length > 0)
+      );
+      if (
+        local &&
+        shouldOfferLegacyMigration({
+          enteredAs: entered,
+          userId: u.id,
+          hasCloudData: false,
+          hasLegacyRecords,
+          legacyOwnerId: readLegacyOwner(p),
+        })
+      ) {
+        const blank = emptyData(p);
+        dataRef.current = blank;
+        setData(blank);
+        setMigration(local);
+        return;
+      }
+      // Fresh account with nothing (safely) to move: empty books. The
+      // setup wizard opens on top of them (see the auto-open effect).
+      claimLegacyFor(u.id, p);
+      const fresh = emptyData(p);
+      dataRef.current = fresh;
+      setData(fresh);
+      writeAccountProfile(u.id, p, fresh);
+      await saveCloudData(supabase, u.id, p, fresh);
+      if (!stillCurrent()) return;
+      noteLegacyFallback();
+      setCloudStatus("saved");
+    } catch (e) {
+      if (!stillCurrent()) return;
+      showToast(e instanceof Error ? `Could not load your account data: ${e.message}` : "Could not load your account data.", "danger");
+      // Fallback is THIS account's scoped browser copy only — never
+      // the legacy copy and never another account's copy. No copy
+      // here means empty books, not somebody else's.
+      const fallback = readAccountProfile(u.id, p) ?? emptyData(p);
+      dataRef.current = fallback;
+      setData(fallback);
+      setCloudStatus("error");
     }
   };
 
-  const syncCloud = async () => {
+  const syncCloud = async (
+    snapshotArg?: AppData,
+    profileArg?: ProfileKey,
+    userIdArg?: string
+  ) => {
     const db = supabase;
     const u = userRef.current;
-    const snapshot = dataRef.current;
-    if (!db || !u || !snapshot) return;
+    // Snapshot/profile/user are captured when the edit was saved, so
+    // switching profile before the debounce fires cannot sync one
+    // profile's books into the other (or lose the edit entirely).
+    const snapshot = snapshotArg ?? dataRef.current;
+    const profileAtStart = profileArg ?? profileRef.current;
+    if (userIdArg && u && userIdArg !== u.id) return;
+    // Account entry only: a guest entry never syncs, even when a
+    // stored session user exists in this browser.
+    if (!db || !u || !snapshot || !canSyncCloud(enteredAsRef.current, u.id)) return;
+    if (enteredUserIdRef.current && enteredUserIdRef.current !== u.id) return;
     try {
-      const updated = await saveCloudData(db, u.id, profileRef.current, snapshot);
+      const updated = await saveCloudData(db, u.id, profileAtStart, snapshot);
       // STALE-SYNC GUARD: saving takes seconds (13 tables), and the
       // user can keep working meanwhile. If a newer local save landed
       // while this one was in flight (Finish, Mark paid, Approve…),
@@ -672,13 +871,13 @@ export default function Home() {
       // lists were all this bug). Discard it: the newer save scheduled
       // its own sync, which will carry the fresh data to the cloud.
       if (dataRef.current !== snapshot) return;
+      // Entry/profile changed while saving: do not land the result
+      // on whatever is on screen now.
+      if (enteredAsRef.current !== "account" || profileRef.current !== profileAtStart) return;
       dataRef.current = updated;
       setData(updated);
-      try {
-        localStorage.setItem(KEY(profileRef.current), JSON.stringify(updated));
-      } catch {
-        /* ignore */
-      }
+      writeAccountProfile(u.id, profileAtStart, updated);
+      noteLegacyFallback();
       setCloudStatus("saved");
     } catch (e) {
       setCloudStatus("error");
@@ -692,17 +891,17 @@ export default function Home() {
   };
 
   const migrateLocal = async () => {
-    if (!migration || !user || !supabase) return;
+    if (!migration || !accountUser || !supabase) return;
     setCloudStatus("saving");
     try {
-      const updated = await saveCloudData(supabase, user.id, profile, migration);
+      const updated = await saveCloudData(supabase, accountUser.id, profile, migration);
       dataRef.current = updated;
       setData(updated);
-      try {
-        localStorage.setItem(KEY(profile), JSON.stringify(updated));
-      } catch {
-        /* ignore */
-      }
+      writeAccountProfile(accountUser.id, profile, updated);
+      // Moved in: the unscoped legacy copy must not be offered again
+      // (to this or any other account).
+      removeLegacyProfile(profile);
+      noteLegacyFallback();
       setCloudStatus("saved");
       setMigration(null);
       showToast("Your browser records are now in your account.");
@@ -713,14 +912,19 @@ export default function Home() {
   };
 
   const startFresh = async () => {
-    if (!user || !supabase) return;
-    // Start empty: blank books, then the setup wizard.
+    if (!accountUser || !supabase) return;
+    // Start empty: blank books, then the setup wizard. Declining the
+    // legacy migration removes those browser records so they are not
+    // offered to the next fresh account on this browser.
     const fresh = emptyData(profile);
     setCloudStatus("saving");
     try {
-      await saveCloudData(supabase, user.id, profile, fresh);
+      await saveCloudData(supabase, accountUser.id, profile, fresh);
+      removeLegacyProfile(profile);
+      writeAccountProfile(accountUser.id, profile, fresh);
       dataRef.current = fresh;
       setData(fresh);
+      noteLegacyFallback();
       setCloudStatus("saved");
       setMigration(null);
       openWizardFor(fresh);
@@ -731,10 +935,10 @@ export default function Home() {
   };
 
   const signOut = async () => {
+    cancelCloudTimer();
     if (supabase) await supabase.auth.signOut();
     setUser(null);
-    setData(null);
-    setAuthState("auth");
+    leaveToAuth();
   };
 
   /* ---------- setup wizard ---------- */
@@ -800,21 +1004,24 @@ export default function Home() {
   const clearAllData = async () => {
     // A sync debounced from an edit made just before Clear must not
     // fire afterwards and resurrect the old books.
-    if (cloudTimer.current) {
-      window.clearTimeout(cloudTimer.current);
-      cloudTimer.current = null;
-    }
+    cancelCloudTimer();
     const fresh = emptyData(profile);
     setCloudStatus("saving");
     try {
-      if (user && supabase) {
-        await clearCloudData(supabase, user.id, profile);
-        await saveCloudData(supabase, user.id, profile, fresh);
+      if (accountUser && supabase) {
+        await clearCloudData(supabase, accountUser.id, profile);
+        await saveCloudData(supabase, accountUser.id, profile, fresh);
+        writeAccountProfile(accountUser.id, profile, fresh);
+        // Clear this account's legacy copy too when it is theirs —
+        // never another account's claimed copy.
+        if (readLegacyOwner(profile) === accountUser.id) removeLegacyProfile(profile);
+        noteLegacyFallback();
       } else {
-        // Guest: wipe this profile's session books so a reload can't
-        // resurrect what was just cleared.
+        // Guest entry (stored session ignored): wipe this profile's
+        // session books only — the account's cloud and browser
+        // copies are untouched.
         try {
-          sessionStorage.setItem(GUEST_KEY(profile), JSON.stringify(fresh));
+          sessionStorage.setItem(guestKey(profile), JSON.stringify(fresh));
         } catch {
           /* storage unavailable */
         }
@@ -896,43 +1103,57 @@ export default function Home() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  /* Books load ONLY after an explicit entry: authState "ready" with
+     enteredAs set (account entry also waits for the session user).
+     Behind the sign-in card ("auth"/"loading") nothing loads — the
+     old effect loaded the stored account's cloud books behind the
+     card, and guest entry inherited them. loadedForRef keeps token
+     refreshes/re-renders from reloading over edits. */
+  const enteredUserId = effectiveUserId(enteredAs, user?.id ?? null);
   useEffect(() => {
-    if (authState === "loading") return;
+    if (!enteredAs || !canLoadBooks(authState, enteredAs, user?.id ?? null)) return;
+    const key = `${enteredAs}:${enteredUserId ?? "guest"}:${profile}`;
+    if (loadedForRef.current === key) return;
+    loadedForRef.current = key;
     setTab("overview");
     setModal(null);
     setDoc(null);
     setBannerDismissed(false);
-    void loadProfileData(profile, user);
+    void loadProfileData(profile, enteredAs, enteredAs === "account" ? user : null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profile, authState]);
+  }, [profile, authState, enteredAs, enteredUserId]);
 
   const save = (next: AppData) => {
     setData(next);
     dataRef.current = next;
-    if (user) {
+    // Entry decides where a save may write: guest → sessionStorage
+    // only (stored session ignored, never the account's copy);
+    // account → that account's scoped local copy. No entry → nowhere.
+    const target = saveTarget(enteredAs, user?.id ?? null, profile);
+    if (target) {
       try {
-        localStorage.setItem(KEY(profile), JSON.stringify(next));
+        const store = target.kind === "session" ? sessionStorage : localStorage;
+        store.setItem(target.key, JSON.stringify(next));
       } catch {
-        // Most likely the ~5 MB localStorage quota — attached images are the
+        // Most likely the ~5 MB storage quota — attached images are the
         // usual cause. The in-memory data still shows, but tell the user the
         // save did not stick so nothing is silently lost on reload.
-        showToast("Couldn't save — browser storage is full. Remove some attached images and try again.", "danger");
-      }
-    } else {
-      // Guest: session storage only — never the account's localStorage
-      // copy, so guest books can never leak into (or out of) an account.
-      try {
-        sessionStorage.setItem(GUEST_KEY(profile), JSON.stringify(next));
-      } catch {
         showToast("Couldn't save — browser storage is full. Remove some attached images and try again.", "danger");
       }
     }
     // Cloud sync is debounced: every edit saves instantly in this browser
     // and syncs to the account ~1 second after the last change.
-    if (user && supabase) {
+    // Account entry only — a guest never syncs to a stored session.
+    if (supabase && canSyncCloud(enteredAs, user?.id ?? null)) {
       setCloudStatus("saving");
-      if (cloudTimer.current) window.clearTimeout(cloudTimer.current);
-      cloudTimer.current = window.setTimeout(() => void syncCloud(), 1200);
+      cancelCloudTimer();
+      const snapshot = next;
+      const profileAtSave = profile;
+      const userIdAtSave = user?.id;
+      cloudTimer.current = window.setTimeout(
+        () => void syncCloud(snapshot, profileAtSave, userIdAtSave),
+        1200
+      );
     }
   };
 
@@ -970,12 +1191,11 @@ export default function Home() {
       codes differ from the old seed numbering, so code-based lookups
       read the wrong accounts (a $500 long-term loan was showing up as
       payroll tax, and EI payable showed negative). */
-  /** Guest payroll rule: when Supabase is configured and nobody is
-      signed in, the books are a guest session — a guided pay run can
-      be previewed as an estimate, but it cannot be saved. Signed-in
-      accounts (and local mode, where Supabase isn't configured) can
-      save runs normally. */
-  const payrollGuestBlocked = supabaseConfigured && !user;
+  /** Guest payroll rule: a guest ENTRY (stored session ignored) can
+      preview a guided pay run as an estimate, but cannot save it
+      when Supabase is configured. Account entry (and local mode,
+      where Supabase isn't configured) can save runs normally. */
+  const payrollGuestBlocked = payrollGuestBlockedFor(enteredAs, supabaseConfigured);
 
   const balanceByName = (name: string): number => balanceByNameLib(data?.accounts ?? [], ledger, name);
 
@@ -1157,8 +1377,8 @@ export default function Home() {
   if (authState === "auth") {
     return (
       <AuthCard
-        onLocal={() => setAuthState("ready")}
-        onEnter={() => setAuthState("ready")}
+        onLocal={enterGuest}
+        onEnter={enterAccount}
         sessionEmail={user?.email ?? null}
       />
     );
@@ -1203,7 +1423,7 @@ export default function Home() {
       displayName,
       profile,
       currency: d.currency || "CAD",
-      isGuest: !user,
+      isGuest: isGuestEntry(enteredAs),
       isDemo: isDemoBooks,
       isFresh: isFreshBooks(data),
       cash,
@@ -1497,10 +1717,10 @@ export default function Home() {
               >
                 Theme: {theme === "auto" ? "Auto" : theme === "light" ? "Light" : "Dark"}
               </button>
-              {supabaseConfigured && user && (
+              {supabaseConfigured && accountUser && (
                 <>
-                  <span className="small text-muted d-none d-md-inline" title={user.email}>
-                    {user.email}
+                  <span className="small text-muted d-none d-md-inline" title={accountUser.email}>
+                    {accountUser.email}
                   </span>
                   {cloudStatus !== "idle" && (
                     <span
@@ -1520,14 +1740,16 @@ export default function Home() {
                   </button>
                 </>
               )}
-              {supabaseConfigured && !user && (
+              {enteredAs === "guest" && (
                 <>
                   <span className="badge text-bg-warning text-dark" title="Guest mode — your books start empty and live only in this tab">
                     Guest — books start empty
                   </span>
-                  <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setAuthState("auth")}>
-                    Sign in
-                  </button>
+                  {supabaseConfigured && (
+                    <button type="button" className="btn btn-sm btn-outline-primary" onClick={leaveToAuth}>
+                      Sign in
+                    </button>
+                  )}
                 </>
               )}
               <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setTab("setup")}>
@@ -1551,8 +1773,8 @@ export default function Home() {
             {profile === "company"
               ? "Company bookkeeping for " + displayName + ". "
               : "Personal bookkeeping — your own money, kept separate from the company. "}
-            {user
-              ? `Saved to your account (${user.email}) and synced across devices. `
+            {accountUser
+              ? `Saved to your account (${accountUser.email}) and synced across devices. `
               : !supabaseConfigured
                 ? "Guest mode — your books start empty and live only in this tab; account sign-in is being set up. "
                 : "Guest mode — your books start empty and live only in this tab; sign in to save them to your account. "}
@@ -4388,7 +4610,7 @@ export default function Home() {
                   </p>
                   <IncorporationDocsEditor
                     docs={data.details.incorporationDocs ?? []}
-                    userId={user?.id ?? null}
+                    userId={accountUser?.id ?? null}
                     onChange={(docs) => update((d2) => { d2.details.incorporationDocs = docs; }, "Documents updated.")}
                   />
                 </div>
@@ -4962,12 +5184,13 @@ export default function Home() {
       />
     )}
 
-    {migration && user && (
+    {migration && accountUser && (
       <Modal title="Move your browser records into your account?" onClose={() => setMigration(null)}>
         <p>
           We found books saved in this browser — {migration.invoices.length} invoices, {migration.bills.length} bills
-          and {migration.transactions.length} quick transactions. Move them into {user.email} so they sync across
-          devices? Starting fresh gives you empty books and the setup wizard instead.
+          and {migration.transactions.length} quick transactions. Move them into {accountUser.email} so they sync across
+          devices? Starting fresh gives you empty books and the setup wizard instead, and removes those
+          browser records so they are not offered again.
         </p>
         <div className="d-flex gap-2 justify-content-end">
           <button type="button" className="btn btn-outline-secondary" onClick={() => void startFresh()}>
@@ -5006,11 +5229,11 @@ export default function Home() {
 
     {showWizard && wizardDraft && (
       <OnboardingWizard
-        key={`${profile}-${user?.id ?? "local"}-${wizardReset}`}
+        key={`${profile}-${enteredAs ?? "none"}-${accountUser?.id ?? "local"}-${wizardReset}`}
         profile={profile}
         draft={wizardDraft}
         existingAccounts={data.accounts}
-        userId={user?.id ?? null}
+        userId={accountUser?.id ?? null}
         initialStep={wizardStep}
         hasExistingBooks={!isFreshBooks(data)}
         onboardingDone={data.details.onboardingDone}

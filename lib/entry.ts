@@ -1,0 +1,142 @@
+/**
+ * Entry-mode rules: how the person in this tab entered the app.
+ *
+ * The bug this guards against: a stored Supabase session (kept in
+ * localStorage) made `user` non-null even when the person explicitly
+ * chose "Continue without an account". Guest entry then loaded, saved
+ * and synced the stored account's cloud books. Entry is therefore an
+ * explicit state of its own — `enteredAs` — and every data path keys
+ * off it, never off the mere presence of a stored session user:
+ *
+ *   enteredAs = "guest"   → sessionStorage only; the stored user is
+ *                           ignored for data, save, sync, payroll
+ *                           and Genie.
+ *   enteredAs = "account" → that account's cloud books + a
+ *                           user-scoped browser copy.
+ *   enteredAs = null      → still on the sign-in card; nothing loads.
+ */
+import type { ProfileKey } from "./types";
+
+export type EnteredAs = "guest" | "account";
+export type AuthState = "loading" | "auth" | "ready";
+
+/** Browser copy of an account's books, scoped to that account so one
+    account can never fall back to another account's copy. */
+export function accountLocalKey(userId: string, profile: ProfileKey): string {
+  return `ap-${userId}-${profile}-v1`;
+}
+
+/** Pre-scoping browser copy (`ap-company-v1`). Owner unknown unless a
+    marker was recorded; read only for the legacy migration offer. */
+export function legacyLocalKey(profile: ProfileKey): string {
+  return `ap-${profile}-v1`;
+}
+
+/** Records which account claimed the legacy copy, so it is never
+    offered to a different (fresh) account on a shared browser. */
+export function legacyOwnerKey(profile: ProfileKey): string {
+  return `ap-legacy-owner-${profile}-v1`;
+}
+
+/** Guest books live in sessionStorage, never localStorage. */
+export function guestKey(profile: ProfileKey): string {
+  return `ap-guest-${profile}-v1`;
+}
+
+/**
+ * The user whose books this entry may touch. A guest entry ignores a
+ * stored session user entirely; an account entry uses it; no entry
+ * (sign-in card) touches nobody's books.
+ */
+export function effectiveUserId(
+  enteredAs: EnteredAs | null,
+  storedUserId: string | null
+): string | null {
+  return enteredAs === "account" ? storedUserId : null;
+}
+
+/**
+ * Books load only after an explicit entry (authState "ready"), and an
+ * account entry additionally waits until the session user is known
+ * (sign-in resolves the user asynchronously). Behind the sign-in card
+ * ("auth") and while the session is still being read ("loading"),
+ * nothing loads.
+ */
+export function canLoadBooks(
+  authState: AuthState,
+  enteredAs: EnteredAs | null,
+  storedUserId: string | null
+): boolean {
+  if (authState !== "ready" || enteredAs === null) return false;
+  if (enteredAs === "guest") return true;
+  return storedUserId !== null;
+}
+
+export type SaveTarget =
+  | { kind: "session"; key: string }
+  | { kind: "local"; key: string }
+  | null;
+
+/** Where a save may write. Guest → sessionStorage only (even with a
+    stored session user); account → that account's scoped local copy;
+    no entry / account without a user → nowhere. */
+export function saveTarget(
+  enteredAs: EnteredAs | null,
+  storedUserId: string | null,
+  profile: ProfileKey
+): SaveTarget {
+  if (enteredAs === "guest") return { kind: "session", key: guestKey(profile) };
+  if (enteredAs === "account" && storedUserId) {
+    return { kind: "local", key: accountLocalKey(storedUserId, profile) };
+  }
+  return null;
+}
+
+/** Cloud sync is account-entry only — a guest never syncs, even when
+    a stored session exists in this browser. */
+export function canSyncCloud(
+  enteredAs: EnteredAs | null,
+  storedUserId: string | null
+): boolean {
+  return enteredAs === "account" && storedUserId !== null;
+}
+
+/**
+ * Guest payroll rule: with Supabase configured, a guest entry can
+ * preview a pay run as an estimate but cannot save it — regardless of
+ * any stored session. Account entry can save. In local mode (Supabase
+ * not configured) there is no account to sign into, so the local
+ * books keep saving runs as before.
+ */
+export function payrollGuestBlocked(
+  enteredAs: EnteredAs | null,
+  supabaseConfigured: boolean
+): boolean {
+  return supabaseConfigured && enteredAs !== "account";
+}
+
+/** Genie (and every "guest" label) keys off entry, not the session. */
+export function isGuestEntry(enteredAs: EnteredAs | null): boolean {
+  return enteredAs !== "account";
+}
+
+/**
+ * Legacy browser-copy migration is offered only when it is safe:
+ * an account entry, a fresh account (no cloud books for this profile
+ * yet — an account that already has cloud books never sees the legacy
+ * copy), legacy records actually present, and the legacy copy is
+ * either unclaimed (pre-account local books) or claimed by this same
+ * account. A legacy copy claimed by a different account is never
+ * offered — that is the cross-account leak this closes.
+ */
+export function shouldOfferLegacyMigration(args: {
+  enteredAs: EnteredAs | null;
+  userId: string | null;
+  hasCloudData: boolean;
+  hasLegacyRecords: boolean;
+  legacyOwnerId: string | null;
+}): boolean {
+  if (args.enteredAs !== "account" || !args.userId) return false;
+  if (args.hasCloudData || !args.hasLegacyRecords) return false;
+  return args.legacyOwnerId === null || args.legacyOwnerId === args.userId;
+}

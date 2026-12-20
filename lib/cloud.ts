@@ -51,6 +51,122 @@ function serializeWrite<T>(userId: string, profile: ProfileKey, fn: () => Promis
   return run;
 }
 
+/* ---------- transactional sync RPC (migration 0002) ----------
+ * save_books / clear_books replace profiles + the 12 child tables in
+ * ONE Postgres transaction (advisory lock per user+profile, optimistic
+ * version check, last-version backup snapshot). The client tries the
+ * RPC first and falls back to the legacy replace-per-table path ONLY
+ * when the function does not exist yet (migration not applied) — that
+ * fallback is flagged via cloudUsedLegacyFallback() so the UI can say
+ * so plainly. A version conflict is never retried through the legacy
+ * path: that would silently overwrite the other session's books. */
+
+const knownBooksVersions = new Map<string, number>();
+const versionKey = (userId: string, profile: ProfileKey) => `${userId}:${profile}`;
+
+/** Last books version this client loaded/saved for user+profile, or
+    null when unknown (pre-migration, or never loaded). Sent as
+    p_expected_version so a stale tab cannot overwrite newer books. */
+export function getKnownBooksVersion(userId: string, profile: ProfileKey): number | null {
+  return knownBooksVersions.get(versionKey(userId, profile)) ?? null;
+}
+
+/** PostgREST may serialise bigint as a JSON number or string. */
+function asVersion(v: unknown): number | null {
+  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+let legacyFallbackUsed = false;
+/** True when the most recent save/clear had to use the legacy
+    replace-per-table path because the RPC is not installed yet. */
+export function cloudUsedLegacyFallback(): boolean {
+  return legacyFallbackUsed;
+}
+
+type RpcErrorLike = { code?: string; message?: string } | null | undefined;
+
+/** PostgREST/Postgres "function does not exist" — the only error that
+    may fall back to the legacy path. PGRST202 = not in schema cache,
+    42883 = undefined_function. */
+export function isMissingRpcError(error: RpcErrorLike): boolean {
+  if (!error) return false;
+  if (error.code === "PGRST202" || error.code === "42883") return true;
+  const m = (error.message ?? "").toLowerCase();
+  return (
+    m.includes("could not find the function") ||
+    (m.includes("function") && m.includes("does not exist"))
+  );
+}
+
+/** Optimistic-concurrency conflict raised by save_books/clear_books. */
+export function isBooksVersionConflict(error: RpcErrorLike): boolean {
+  if (!error) return false;
+  return (error.message ?? "").includes("books_version_conflict");
+}
+
+export class BooksVersionConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BooksVersionConflictError";
+  }
+}
+
+/**
+ * The save_books payload: profiles.details plus one array per child
+ * table, rows in DB column shape WITHOUT user_id/profile_key (the
+ * function forces user_id = auth.uid() and the profile argument, so a
+ * client can never write another user's rows) and without attachment
+ * bytes/data URLs (files live in Storage; only the path is kept).
+ */
+export function buildBooksPayload(data: AppData): Record<string, unknown> {
+  const d = normalizeAppData(data);
+  return {
+    details: d.details,
+    customers: d.customers.map((c) => ({ ...c })),
+    vendors: d.vendors.map((v) => ({ ...v })),
+    products: d.products.map((p) => ({ ...p })),
+    accounts: d.accounts.map((a) => ({ ...a })),
+    employees: d.employees.map((e) => ({
+      id: e.id, name: e.name, email: e.email, role: e.role, type: e.type,
+      salary: e.salary, hourly_rate: e.hourlyRate, hours: e.hours,
+    })),
+    invoices: d.invoices.map((i) => ({
+      id: i.id, number: i.number, customer_id: i.customerId, date: i.date, due_date: i.dueDate,
+      lines: i.lines, subtotal: i.subtotal, hst: i.hst, total: i.total, status: i.status,
+      source: i.source ?? null,
+    })),
+    bills: d.bills.map((b) => ({
+      id: b.id, number: b.number, vendor_id: b.vendorId, date: b.date, due_date: b.dueDate,
+      description: b.description, subtotal: b.subtotal, hst: b.hst, total: b.total, status: b.status,
+      expense_account: b.expenseAccount, source: b.source ?? null,
+    })),
+    expenses: d.expenses.map((e) => ({ ...e })),
+    transactions: d.transactions.map((t) => ({ ...t, source: t.source ?? null })),
+    pay_runs: d.payRuns.map((r) => ({
+      id: r.id, period: r.period, date: r.date, status: r.status, stubs: r.stubs,
+      gross: r.gross, net: r.net,
+    })),
+    ledger_entries: d.ledger.map((l) => ({ ...l })),
+    attachments: [
+      ...d.invoices.flatMap((i) =>
+        (i.attachments ?? []).map((a) => ({
+          id: a.id, owner_type: "invoice", owner_id: i.id, name: a.name,
+          storage_path: a.storagePath ?? null, size_bytes: null, added_at: a.addedAt,
+          ocr_text: a.ocrText ?? null,
+        }))
+      ),
+      ...d.bills.flatMap((b) =>
+        (b.attachments ?? []).map((a) => ({
+          id: a.id, owner_type: "bill", owner_id: b.id, name: a.name,
+          storage_path: a.storagePath ?? null, size_bytes: null, added_at: a.addedAt,
+          ocr_text: a.ocrText ?? null,
+        }))
+      ),
+    ],
+  };
+}
+
 /**
  * Repair data that predates a field: older local copies (saved before
  * attachments, or before a newer field existed) can have invoices or
@@ -168,7 +284,7 @@ export async function loadCloudData(db: Db, userId: string, profile: ProfileKey)
       const res = await q.range(from, to);
       return { data: res.data as T[] | null, error: res.error, count: res.count };
     });
-  const [prof, customers, vendors, products, accounts, employees, invoices, bills, expenses, txns, payRuns, ledger, atts] =
+  const [prof, customers, vendors, products, accounts, employees, invoices, bills, expenses, txns, payRuns, ledger, atts, ver] =
     await Promise.all([
       db.from("profiles").select("details").eq("user_id", userId).eq("profile_key", profile).maybeSingle(),
       loadTable<Row>("customers"),
@@ -183,8 +299,19 @@ export async function loadCloudData(db: Db, userId: string, profile: ProfileKey)
       loadTable<Row>("pay_runs"),
       loadTable<Row>("ledger_entries", true),
       loadTable<Row>("attachments"),
+      // Books version for the optimistic-concurrency check on save.
+      // Pre-migration the table does not exist — that error is ignored
+      // (version unknown → save sends no expectation and the RPC, once
+      // installed, establishes version 1).
+      db.from("books_versions").select("version").eq("user_id", userId).eq("profile_key", profile).maybeSingle(),
     ]);
   if (prof.error) throw new Error(`Could not load profiles: ${prof.error.message}`);
+  const loadedVersion = !ver.error && ver.data ? asVersion(ver.data.version) : null;
+  if (loadedVersion !== null) {
+    knownBooksVersions.set(versionKey(userId, profile), loadedVersion);
+  } else if (!ver.error) {
+    knownBooksVersions.delete(versionKey(userId, profile));
+  }
   if (!prof.data) return null;
   const details = prof.data.details as ProfileDetails;
 
@@ -243,9 +370,11 @@ export async function loadCloudData(db: Db, userId: string, profile: ProfileKey)
 
 /**
  * Save one profile's books to the cloud. Uploads any attached images that
- * still only exist as data URLs, then replaces each table's rows for this
- * profile. Returns the data with storage paths filled in (callers should
- * keep using the returned copy).
+ * still only exist as data URLs, then saves via the transactional
+ * save_books RPC (migration 0002), falling back to legacy
+ * replace-per-table ONLY when that function is not installed yet
+ * (flagged via cloudUsedLegacyFallback()). Returns the data with
+ * storage paths filled in (callers should keep using the returned copy).
  */
 export function saveCloudData(db: Db, userId: string, profile: ProfileKey, data: AppData): Promise<AppData> {
   return serializeWrite(userId, profile, () => saveCloudDataUnlocked(db, userId, profile, data));
@@ -282,6 +411,48 @@ async function saveCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey
     }
   }
 
+  // 2. Transactional RPC (migration 0002): profiles + 12 child tables
+  // in one transaction, version-checked. Legacy replace-per-table is
+  // used ONLY when the function is not installed yet, and flagged.
+  legacyFallbackUsed = false;
+  const rpc = await db.rpc("save_books", {
+    p_profile: profile,
+    p_payload: buildBooksPayload(next),
+    p_expected_version: getKnownBooksVersion(userId, profile),
+  });
+  if (!rpc.error) {
+    const newVersion = asVersion(rpc.data);
+    if (newVersion !== null) {
+      knownBooksVersions.set(versionKey(userId, profile), newVersion);
+    }
+    return next;
+  }
+  if (isBooksVersionConflict(rpc.error)) {
+    throw new BooksVersionConflictError(
+      "These books were changed in another session since you loaded them — " +
+        "your changes are kept in this browser; reload to see the newer books before saving again."
+    );
+  }
+  if (!isMissingRpcError(rpc.error)) {
+    throw new Error(`Could not save books: ${rpc.error.message}`);
+  }
+  legacyFallbackUsed = true;
+  console.warn(
+    "[cloud] save_books RPC not installed — using legacy replace-per-table sync. " +
+      "Apply supabase/migrations/0002_transactional_sync.sql for transactional saves."
+  );
+  await saveLegacyTables(db, userId, profile, next);
+  return next;
+}
+
+/**
+ * Legacy save path (pre-migration 0002): upsert the profile row, then
+ * replace each child table one by one. NOT atomic — a crash mid-save
+ * can leave mixed tables; the per-profile write mutex prevents
+ * interleaving but not partial failure. Kept only as the flagged
+ * fallback until the save_books RPC is applied.
+ */
+async function saveLegacyTables(db: Db, userId: string, profile: ProfileKey, next: AppData): Promise<void> {
   // 2. Upsert the profile row (details).
   const prof = await db.from("profiles").upsert({ ...rowBase(userId, profile), details: next.details, updated_at: new Date().toISOString() });
   if (prof.error) throw new Error(`Could not save profile: ${prof.error.message}`);
@@ -326,7 +497,6 @@ async function saveCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey
     ),
   ];
   await replaceTable(db, "attachments", userId, profile, attRows);
-  return next;
 }
 
 /** Does the cloud already hold data for this profile? */
@@ -355,9 +525,38 @@ export function clearCloudData(db: Db, userId: string, profile: ProfileKey): Pro
 }
 
 async function clearCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey): Promise<void> {
-  for (const table of CLOUD_TABLES) {
-    const res = await db.from(table).delete().eq("user_id", userId).eq("profile_key", profile);
-    if (res.error) throw new Error(`Could not clear ${table}: ${res.error.message}`);
+  // Transactional clear_books RPC first (migration 0002); legacy
+  // per-table deletes only when the function is not installed yet.
+  legacyFallbackUsed = false;
+  const rpc = await db.rpc("clear_books", {
+    p_profile: profile,
+    p_expected_version: getKnownBooksVersion(userId, profile),
+  });
+  if (rpc.error) {
+    if (isBooksVersionConflict(rpc.error)) {
+      throw new BooksVersionConflictError(
+        "These books were changed in another session since you loaded them — reload before clearing."
+      );
+    }
+    if (!isMissingRpcError(rpc.error)) {
+      throw new Error(`Could not clear books: ${rpc.error.message}`);
+    }
+    legacyFallbackUsed = true;
+    console.warn(
+      "[cloud] clear_books RPC not installed — using legacy per-table clear. " +
+        "Apply supabase/migrations/0002_transactional_sync.sql for transactional clears."
+    );
+    for (const table of CLOUD_TABLES) {
+      const res = await db.from(table).delete().eq("user_id", userId).eq("profile_key", profile);
+      if (res.error) throw new Error(`Could not clear ${table}: ${res.error.message}`);
+    }
+  } else {
+    // Keep the bumped version so the save-fresh that follows a clear
+    // passes its version check instead of conflicting with itself.
+    const newVersion = asVersion(rpc.data);
+    if (newVersion !== null) {
+      knownBooksVersions.set(versionKey(userId, profile), newVersion);
+    }
   }
   try {
     const paths: string[] = [];
