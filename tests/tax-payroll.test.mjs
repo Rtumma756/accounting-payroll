@@ -8,13 +8,14 @@ import {
   refreshPayRun,
   ontarioHealthPremium,
   ontarioSurtax,
+  grossFor,
   stubForAdjusted,
   ytdForEmployee,
 } from "../lib/seed.ts";
 import { billTotals, expenseSplit, invoiceTotals, ocrHstDefaults, storedExpenseSplit, storedHstOverride } from "../lib/tax.ts";
 import { buildBooksPayload, normalizeAppData, packedDetails } from "../lib/cloud.ts";
 import { emptyData, seedCompany } from "../lib/seed.ts";
-import { round2 } from "../lib/types.ts";
+import { fmt, round2 } from "../lib/types.ts";
 
 /* CRA-style worked examples (2026, Ontario, basic TD1 claims only).
    Parameters/structure cross-checked Dec 20, 2026 against CRA
@@ -288,4 +289,13 @@ test("seed December Draft is not stale against the November Paid run", () => {
   const r = refreshPayRun(dec, d.employees, d.payRuns);
   assert.equal(r.changed.length, 0);
   assert.equal(r.breaches.length, 0);
+});
+
+test("salary $1,000/month displays exactly, no 999.99 float dust", () => {
+  const emp = { id: "e", name: "E", email: "", role: "", type: "salary", salary: 1000, hourlyRate: 0, hours: 0, payPeriodsPerYear: 12 };
+  assert.equal(grossFor(emp), 1000);
+  assert.equal(stubForAdjusted(emp, {}).gross, 1000);
+  assert.equal(fmt(grossFor(emp)), "$1,000.00");
+  assert.equal(round2(999.999), 1000);
+  assert.equal(round2(2.675), 2.68);
 });
