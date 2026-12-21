@@ -98,7 +98,7 @@ test("legacy migration offered only to owner / fresh account safely", () => {
 });
 
 test("page wiring: entry state drives load/save/genie/payroll/docs", () => {
-  const page = readFileSync(new URL("../app/page.tsx", import.meta.url), "utf8");
+  const page = readFileSync(new URL("../app/app/page.tsx", import.meta.url), "utf8");
   assert.match(page, /onLocal=\{enterGuest\}/);
   assert.match(page, /onEnter=\{enterAccount\}/);
   assert.match(page, /canLoadBooks\(authState, enteredAs/);

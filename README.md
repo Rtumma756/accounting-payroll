@@ -38,6 +38,14 @@ before remitting.
   HST number, addresses, fiscal year-end, payroll account) appear on invoice,
   pay stub and report headers. Switch between Company and Personal
   bookkeeping profiles; the two sets of books stay separate.
+- **Master features (merged Dec 20)** — landing page at `/`, app at
+  `/app` (root `?tab=`/`?invoice=` deep links redirect), Cmd/Ctrl+K
+  command palette, guest books in IndexedDB (+ session mirror, still
+  enteredAs-isolated), Sales/Books sub-tabs, invoice filters + bulk
+  mark-paid + derived overdue, province sales-tax modes (GST/HST/PST/
+  QST, per-line taxable/zero/exempt — exact stored tax still wins),
+  automation (recurring invoices, receipt OCR, vendor defaults,
+  filing reminders), saved bank-statement column mappings.
 - **UI/UX** — premium hero (real Overview UI preview, fictional demo
   figures labelled) + sidebar/topbar app shell, phone bottom navigation
   (all 12 sections), sticky table action column at phone width,
@@ -68,9 +76,13 @@ npm install
 npm run dev
 ```
 
-Deploy: import this repo into Vercel (Next.js preset). Account mode needs
-`NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`
-(or `NEXT_PUBLIC_SUPABASE_ANON_KEY`); without them the app runs in
+Deploy: this repo is imported into Vercel (Next.js preset); production is
+https://accounting-payroll.vercel.app. The root URL `/` is a landing
+page; the app itself lives at `/app` ("Launch app"). A bookmarked deep
+link at the root (`?tab=` / `?invoice=`) redirects to `/app` with the
+same query string. Account mode needs `NEXT_PUBLIC_SUPABASE_URL` and
+`NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (or
+`NEXT_PUBLIC_SUPABASE_ANON_KEY`); without them the app runs in
 local/guest mode. Optional Genie voice uses a server-side
 `GEMINI_API_KEY`. Database schema lives in `supabase/schema.sql`;
 `supabase/migrations/0002_transactional_sync.sql` is authored but NOT

@@ -39,6 +39,8 @@ export interface OnboardingDraft {
   businessNumber: string;
   hstNumber: string;
   fiscalYearEnd: string;
+  /** Business province — drives the sales-tax rate on invoices. */
+  province: string;
   // Step 2 — accounts
   bankAccounts: BankAccountItem[];
   // Step 3 — income sources
@@ -134,6 +136,10 @@ export interface ProfileDetails {
   // ---- onboarding (all optional — older profiles simply lack them) ----
   /** sole proprietorship / partnership / corporation / other (free text) */
   businessType?: string;
+  /** Province / territory the business is based in — drives the
+      sales-tax rate on invoices (HST 13% in Ontario, GST 5% in
+      Alberta, GST+QST in Quebec, …). */
+  province?: string;
   /** First day the business existed — the books start here. */
   businessStartDate?: string;
   /** First day income is tracked from — may differ from the business start. */
@@ -192,6 +198,10 @@ export interface ProfileDetails {
   employeePayroll?: Record<string, EmployeePayrollSettings>;
   /** HST (ITC) portion per expense id, same details-JSONB reason. */
   expenseTax?: Record<string, { hst: number }>;
+  /** Saved bank-statement column-mapping profiles: a named mapping of
+      CSV column headers to roles, so the same bank's file maps itself
+      next month instead of re-mapping columns on every import. */
+  columnMappingProfiles?: ColumnMappingProfile[];
 }
 
 /** Per-employee payroll settings beyond the employees-table columns. */
@@ -229,6 +239,15 @@ export interface LearnedRule {
   lastUsed: string; // ISO date
 }
 
+/** A saved bank-statement column mapping: which CSV header is the
+    date, the description, the amount, and so on, for one bank's
+    export layout. Headers match case-insensitively on import. */
+export interface ColumnMappingProfile {
+  id: string;
+  name: string;
+  mapping: { header: string; role: "date" | "description" | "amount" | "debit" | "credit" | "ignore" }[];
+}
+
 export interface Customer {
   id: string;
   name: string;
@@ -243,6 +262,10 @@ export interface Vendor {
   email: string;
   phone: string;
   category: string;
+  /** Default expense account for this vendor's bills — prefilled when
+      you pick the vendor on a bill, and used by auto-categorisation
+      when the vendor's name appears on an imported statement line. */
+  defaultAccount?: string;
 }
 
 export interface Product {
@@ -288,6 +311,12 @@ export interface InvoiceLine {
   taxable?: boolean;
   /** Product this line was filled from, when picked from the list. */
   productId?: string;
+  /** Per-line sales tax: "taxable" (default) counts toward the tax
+      base; "zero" (zero-rated) and "exempt" don't. */
+  tax?: "taxable" | "zero" | "exempt";
+  /* taxable and tax are two spellings of the same per-line choice
+     (audit branch / master province-tax); code that sets one sets
+     both, and tax calc treats either non-taxable spelling as $0. */
 }
 
 /** A photo attached to a bill or invoice (receipt, supplier invoice, etc.).
@@ -314,12 +343,29 @@ export interface Invoice {
   dueDate: string;
   lines: InvoiceLine[];
   subtotal: number;
+  /** Sales-tax amount on this invoice — named "hst" for history, but it
+      holds whatever tax the invoice's tax mode charges (GST, PST, QST,
+      HST, or 0 for zero-rated/exempt). */
   hst: number;
   total: number;
   status: "Unpaid" | "Paid" | "Overdue";
   attachments: Attachment[];
   /** Where this record came from, e.g. "Imported from bills-nov.xlsx". */
   source?: string;
+  /** Sales-tax mode id (lib/tax.ts TAX_MODES) — default from the
+      business province, overridable per invoice. */
+  taxMode?: string;
+  /** Human tax label shown on the invoice, e.g. "HST 13%" or
+      "GST 5% + QST 9.975%". */
+  taxLabel?: string;
+  /** Combined tax rate actually applied (used by the "tax on file"
+      checks instead of assuming 13%). */
+  taxRate?: number;
+  /** Date the invoice was sent to the customer (mark-sent). */
+  sentAt?: string;
+  /** Amount paid so far (partial payments); status becomes Paid when
+      amountPaid >= total. */
+  amountPaid?: number;
 }
 
 export interface Bill {
@@ -352,6 +398,8 @@ export interface Expense {
       is debited hst, Cash is credited the full amount. Undefined/0
       on older records = no ITC split. */
   hst?: number;
+  /** Receipt photos attached to this expense (OCR text kept on each). */
+  attachments?: Attachment[];
 }
 
 export interface Txn {
@@ -582,8 +630,10 @@ export function round2(n: number): number {
 export function fmt(n: number): string {
   // Round through round2 first: a value like -0.001 would otherwise
   // format as "$-0.00". After rounding, -0 is normalized to 0.
+  // Negatives read "-$1,229.00" (sign before the $), never "$-1,229.00".
   const v = round2(n);
-  return "$" + v.toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const sign = v < 0 ? "-" : "";
+  return sign + "$" + Math.abs(v).toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 export function uid(prefix: string): string {

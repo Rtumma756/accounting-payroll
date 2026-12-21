@@ -145,6 +145,9 @@ export const PROVINCES = [
   "New Brunswick",
   "Newfoundland and Labrador",
   "Prince Edward Island",
+  "Yukon",
+  "Northwest Territories",
+  "Nunavut",
   "Federal (Canada)",
 ];
 export const INCOME_CATEGORIES = ["Services", "Products / Sales", "Support / Retainers", "Rent", "Interest"];
@@ -349,6 +352,7 @@ export function defaultDraft(details: ProfileDetails, accounts: Account[]): Onbo
     businessNumber: details.businessNumber ?? "",
     hstNumber: details.hstNumber ?? "",
     fiscalYearEnd: details.fiscalYearEnd ?? "",
+    province: details.province ?? "",
     bankAccounts,
     incomeSources,
     revenueCategories,
@@ -450,6 +454,7 @@ export function applyDraftDetails(draft: OnboardingDraft, d: ProfileDetails): vo
   d.businessNumber = draft.businessNumber.trim();
   d.hstNumber = draft.hstNumber.trim();
   d.fiscalYearEnd = draft.fiscalYearEnd.trim();
+  d.province = draft.province;
   d.businessStartDate = draft.businessStartDate;
   d.incomeStartDate = draft.incomeStartDate;
   d.incorporationDate = draft.incorporationDate;
@@ -488,6 +493,9 @@ export function applyOnboardingDraft(draft: OnboardingDraft, current: AppData, p
   // ---- details ----
   const d = next.details;
   applyDraftDetails(draft, d);
+  // Step 1 no longer asks for an operating name — invoices show the
+  // legal name when no separate operating name was entered.
+  if (!d.operatingName) d.operatingName = d.legalName;
   d.onboardingDone = true;
   d.onboardingStarted = true;
   d.onboardingStep = undefined;

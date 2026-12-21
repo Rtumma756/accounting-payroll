@@ -1,0 +1,407 @@
+#!/usr/bin/env node
+/**
+ * Accounting & Payroll — regression suite.
+ *
+ * Covers every automated item in QUALITY-BAR.md. Run after EACH fix or
+ * update; no fix ships unless this is green:
+ *
+ *   npm run test:regression
+ *
+ * What it does:
+ *  1. Compiles the pure library modules (lib/tax.ts, lib/deeplink.ts,
+ *     lib/seed.ts, lib/automation.ts + their deps) with the repo's own
+ *     TypeScript into a temp dir and requires them — no test framework,
+ *     no new dependencies, no app behaviour changed.
+ *  2. Asserts the money math: tax rates per province, Quebec QST-on-GST,
+ *     remittance dates (incl. the Dec -> Jan rollover that once produced
+ *     "2026-13-15" / "Invalid Date"), Meals -> 5400 Travel & Meals,
+ *     deep-link resolution by visible invoice number, the 14-account
+ *     guest chart, and the balanced demo ledger.
+ *  3. Statically checks the app shell still wires the command palette,
+ *     guest IndexedDB persistence, backup download, fresh-open rule and
+ *     modal reset (these live in app/app/page.tsx, which cannot be unit-run
+ *     in Node), and that the landing page at / fronts the app at /app
+ *     with a Launch-app CTA and a ?tab=/?invoice= redirect to /app.
+ *  4. Smoke-checks the live site: hero homepage 200 with the hero
+ *     content, /app 200, and the /app?tab=sales&invoice=INV-1001
+ *     deep link 200 (plus the root deep link redirecting to /app).
+ *     Set SKIP_LIVE=1 for offline only, or LIVE_BASE_URL=<preview> to smoke a Preview.
+ *
+ * What it does NOT cover (see tests/regression/CHECKLIST.md — phone
+ * tests, never claimed verified here): 390px overflow on a real phone,
+ * guided pay run end-to-end, saved column-mapping profiles with a real
+ * statement file, Reconciliation "Create rule", signed-in "Continue as".
+ */
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const require = createRequire(import.meta.url);
+
+let pass = 0;
+let fail = 0;
+const failures = [];
+function check(name, cond, detail = "") {
+  if (cond) {
+    pass++;
+    console.log(`  PASS  ${name}`);
+  } else {
+    fail++;
+    failures.push(name);
+    console.log(`  FAIL  ${name}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+function eq(a, b) {
+  return Math.abs(a - b) < 0.005;
+}
+function has(file, needle) {
+  return readFileSync(join(repoRoot, file), "utf8").includes(needle);
+}
+
+// ---- 1. Compile the pure libs with the repo's TypeScript --------------
+console.log("Compiling lib modules…");
+const outDir = mkdtempSync(join(tmpdir(), "acct-payroll-regr-"));
+const tsc = join(repoRoot, "node_modules", ".bin", "tsc");
+try {
+  execFileSync(
+    tsc,
+    [
+      "lib/tax.ts", "lib/deeplink.ts", "lib/seed.ts", "lib/automation.ts",
+      "lib/types.ts", "lib/onboarding.ts", "lib/extract.ts",
+      "--outDir", outDir,
+      "--module", "commonjs",
+      "--target", "es2022",
+      "--moduleResolution", "node",
+      "--skipLibCheck",
+      "--esModuleInterop",
+    ],
+    { cwd: repoRoot, stdio: "pipe", timeout: 120000 }
+  );
+} catch (e) {
+  console.log("  FAIL  lib modules compile with tsc");
+  console.log(String(e.stdout || e.stderr || e.message).slice(0, 2000));
+  process.exit(1);
+}
+console.log("  PASS  lib modules compile with tsc");
+pass++;
+
+const tax = require(join(outDir, "tax.js"));
+const deeplink = require(join(outDir, "deeplink.js"));
+const seed = require(join(outDir, "seed.js"));
+const automation = require(join(outDir, "automation.js"));
+const types = require(join(outDir, "types.js"));
+
+// ---- 2a. Remittance dates (QUALITY-BAR: Accounting core #10) ---------
+console.log("\nRemittance dates — no 'Invalid Date', Dec rolls to Jan:");
+check("remittanceDueDate 2026-12-15 -> 2027-01-15",
+  seed.remittanceDueDate("2026-12-15") === "2027-01-15",
+  `got ${seed.remittanceDueDate("2026-12-15")}`);
+check("remittanceDueDate 2026-11-15 -> 2026-12-15",
+  seed.remittanceDueDate("2026-11-15") === "2026-12-15");
+check("remittanceDueDate 2026-01-15 -> 2026-02-15",
+  seed.remittanceDueDate("2026-01-15") === "2026-02-15");
+check("remittanceDueDate never yields month 13 / Invalid Date",
+  !/13-15|Invalid/.test(seed.remittanceDueDate("2026-12-31")));
+
+// ---- 2b. Meals mapping (QUALITY-BAR: Automation #2) ------------------
+console.log("\nExpense-category mapping:");
+const expenseAccounts = ["5000 Salaries & Wages", "5400 Travel & Meals", "5100 Rent"];
+check("Meals -> 5400 Travel & Meals (never Salaries)",
+  automation.accountForExpenseCategory("Meals", expenseAccounts) === "5400 Travel & Meals",
+  `got ${automation.accountForExpenseCategory("Meals", expenseAccounts)}`);
+check("Meals mapping never returns a Salaries account",
+  !/Salaries/.test(automation.accountForExpenseCategory("Meals", expenseAccounts)));
+
+// ---- 2c. Deep links (QUALITY-BAR: Navigation #2) ---------------------
+console.log("\nDeep-link resolution (?invoice=):");
+const invs = [{ id: "inv-w9hdfriepq", number: "INV-1001" }];
+const bills = [{ id: "bill-1", number: "BILL-2001" }];
+check("visible number INV-1001 resolves",
+  deeplink.resolveInvoiceRef(invs, bills, "INV-1001")?.id === "inv-w9hdfriepq");
+check("visible number is case-insensitive (inv-1001)",
+  deeplink.resolveInvoiceRef(invs, bills, "inv-1001")?.id === "inv-w9hdfriepq");
+check("internal id still resolves",
+  deeplink.resolveInvoiceRef(invs, bills, "inv-w9hdfriepq")?.id === "inv-w9hdfriepq");
+check("bill number resolves as bill",
+  deeplink.resolveInvoiceRef(invs, bills, "BILL-2001")?.kind === "bill");
+check("unknown ref resolves to null (opens nothing)",
+  deeplink.resolveInvoiceRef(invs, bills, "INV-9999") === null);
+
+// ---- 2d. Province tax (QUALITY-BAR: Tax #1-2) ------------------------
+console.log("\nProvince tax rates (lib/tax.ts):");
+const expectedRates = {
+  "on-hst": 0.13, gst: 0.05, bc: 0.12, sk: 0.11, mb: 0.12,
+  qc: 0.1547375, hst15: 0.15, zero: 0, exempt: 0,
+};
+for (const [id, rate] of Object.entries(expectedRates)) {
+  check(`tax rate ${id} = ${rate}`, eq(tax.taxModeById(id).totalRate, rate),
+    `got ${tax.taxModeById(id).totalRate}`);
+}
+const provinceModes = {
+  Ontario: "on-hst", Alberta: "gst", "British Columbia": "bc",
+  Saskatchewan: "sk", Manitoba: "mb", Quebec: "qc",
+  "Nova Scotia": "hst15", "New Brunswick": "hst15",
+  "Newfoundland and Labrador": "hst15", "Prince Edward Island": "hst15",
+  Yukon: "gst", "Northwest Territories": "gst", Nunavut: "gst",
+};
+for (const [prov, mode] of Object.entries(provinceModes)) {
+  check(`default tax mode for ${prov} is ${mode}`,
+    tax.defaultTaxModeId(prov) === mode, `got ${tax.defaultTaxModeId(prov)}`);
+}
+const on100 = tax.calcTax([{ qty: 1, rate: 100 }], tax.taxModeById("on-hst"));
+check("ON: $100 taxable -> $13 tax, $113 total",
+  eq(on100.tax, 13) && eq(on100.total, 113), JSON.stringify(on100));
+const qc100 = tax.calcTax([{ qty: 1, rate: 100 }], tax.taxModeById("qc"));
+check("QC: $100 taxable -> $15.47 tax (QST on GST-inclusive), $115.47 total",
+  eq(qc100.tax, 15.47) && eq(qc100.total, 115.47), JSON.stringify(qc100));
+const bc100 = tax.calcTax([{ qty: 1, rate: 100 }], tax.taxModeById("bc"));
+check("BC: $100 taxable -> $12 tax, $112 total", eq(bc100.tax, 12) && eq(bc100.total, 112));
+const mixed = tax.calcTax(
+  [{ qty: 1, rate: 100 }, { qty: 1, rate: 50, tax: "zero" }],
+  tax.taxModeById("on-hst"));
+check("zero-rated line counts in subtotal ($150) but not in tax ($13)",
+  eq(mixed.subtotal, 150) && eq(mixed.tax, 13) && eq(mixed.total, 163),
+  JSON.stringify(mixed));
+
+// ---- 2e. Guest default chart (QUALITY-BAR: Guest #3) -----------------
+console.log("\nGuest default chart of accounts:");
+const accounts = seed.defaultAccounts();
+check("guest default chart has exactly 14 accounts", accounts.length === 14,
+  `got ${accounts.length}`);
+check("chart includes 1000 Chequing", accounts.some((a) => a.code === "1000"));
+check("chart includes 2200 HST Payable", accounts.some((a) => a.code === "2200"));
+check("chart includes 5120 Salaries & Wages", accounts.some((a) => a.code === "5120"));
+check("chart codes are unique",
+  new Set(accounts.map((a) => a.code)).size === accounts.length);
+
+// ---- 2f. Demo books (QUALITY-BAR: Accounting core #1-2) --------------
+console.log("\nDemo books (seedCompany):");
+const demo = seed.seedCompany();
+check("demo company is Demo Consulting Ltd.",
+  /Demo Consulting/.test(demo.details.legalName || demo.details.operatingName || ""),
+  demo.details.legalName);
+check("demo has 20 accounts (incl. 5150 Employer Payroll Costs)", demo.accounts.length === 20, `got ${demo.accounts.length}`);
+check("demo has 6 invoices", demo.invoices.length === 6, `got ${demo.invoices.length}`);
+check("demo has 5 bills", demo.bills.length === 5, `got ${demo.bills.length}`);
+check("demo has 6 employees", demo.employees.length === 6, `got ${demo.employees.length}`);
+let debits = 0, credits = 0;
+for (const e of demo.ledger) { debits += e.debit || 0; credits += e.credit || 0; }
+check("demo ledger balances (debits == credits)",
+  eq(debits, credits), `debits ${debits.toFixed(2)} vs credits ${credits.toFixed(2)}`);
+const novRun = (demo.payRuns || []).find((r) => r.date === "2026-11-27");
+// Honest seed (audit branch): net is the plain deduction calc
+// ($21,093.57), not the old invented-tax plug to a round $19,000.
+check("November pay run: gross $26,000 / net $21,093.57 (honest calc, no plug)",
+  !!novRun && eq(novRun.gross, 26000) && eq(novRun.net, 21093.57),
+  novRun ? JSON.stringify({ gross: novRun.gross, net: novRun.net }) : "no Nov 27 run");
+const stub = novRun?.stubs?.[0];
+if (stub) {
+  const deductions = (stub.cpp || 0) + (stub.cpp2 || 0) + (stub.ei || 0)
+    + (stub.fedTax || 0) + (stub.provTax || 0);
+  check("pay stub arithmetic: net = gross - CPP - CPP2 - EI - fed - prov",
+    eq(stub.net, stub.gross - deductions),
+    `gross ${stub.gross} net ${stub.net} deductions ${deductions.toFixed(2)}`);
+  check("stub carries employer share (CPP matched, EI x1.4)",
+    eq(stub.employerCpp || 0, (stub.cpp || 0) + (stub.cpp2 || 0))
+    && eq(stub.employerEi || 0, (stub.ei || 0) * 1.4));
+} else {
+  check("pay stub present on November run", false, "no stubs");
+}
+
+// ---- 2h. Money formatting (QUALITY-BAR: Benchmark #6) --------------
+console.log("\nMoney formatting (fmt — sign before the $):");
+check("fmt(-1229) is -$1,229.00, never $-1,229.00",
+  types.fmt(-1229) === "-$1,229.00", `got ${types.fmt(-1229)}`);
+check("fmt(1234.5) is $1,234.50", types.fmt(1234.5) === "$1,234.50", `got ${types.fmt(1234.5)}`);
+check("fmt(0) is $0.00", types.fmt(0) === "$0.00", `got ${types.fmt(0)}`);
+
+// ---- 2i. Cash-flow derivation excludes opening balances (Benchmark #5)
+// The Overview chart and the Planning forecast must show operating cash
+// flow only: the demo's Nov 2026 bank "in" was $106,518.10 only because
+// it counted the opening balance as a receipt. Honest seed: fixed
+// $65,000 opening cash; operating in is the four paid invoices
+// ($31,301.00); out is bills + expenses + November payroll net
+// ($21,093.57) + employer-share remittance legs ($28,611.67 total).
+console.log("\nCash-flow derivation (opening balances are not receipts):");
+{
+  const bankNov = demo.ledger.filter(
+    (l) => l.account.startsWith("1000") && l.date.slice(0, 7) === "2026-11");
+  const openIn = bankNov.filter((l) => l.ref === "OPEN").reduce((s, l) => s + l.debit, 0);
+  const opIn = bankNov.filter((l) => l.ref !== "OPEN").reduce((s, l) => s + l.debit, 0);
+  const opOut = bankNov.filter((l) => l.ref !== "OPEN").reduce((s, l) => s + l.credit, 0);
+  check("Nov 2026 opening-balance inflow is $65,000.00 (excluded from charts)",
+    eq(openIn, 65000.00), `got ${openIn.toFixed(2)}`);
+  check("Nov 2026 operating money in is $31,301.00 (4 paid invoices)",
+    eq(opIn, 31301.00), `got ${opIn.toFixed(2)}`);
+  check("Nov 2026 operating money out is $28,611.67",
+    eq(opOut, 28611.67), `got ${opOut.toFixed(2)}`);
+}
+
+// ---- 2j. Benchmark wiring (static — QUALITY-BAR: Benchmark) ---------
+console.log("\nBenchmark wiring (static — page.tsx / globals.css):");
+const pageSrc = readFileSync(join(repoRoot, "app/app/page.tsx"), "utf8");
+const cssSrc = readFileSync(join(repoRoot, "app/globals.css"), "utf8");
+const openSkips = (pageSrc.match(/l\.ref === "OPEN"/g) || []).length;
+check("cash-flow chart AND forecast both skip opening balances (ref OPEN)",
+  openSkips >= 2, `found ${openSkips} skip(s)`);
+check("cash-flow chart is container-measured (ResizeObserver, pixel fonts)",
+  pageSrc.includes("ResizeObserver") && pageSrc.includes("fmtCompact"),
+  "CashFlowChart must measure its container and use compact labels");
+check("cash-flow chart draws $ axis tick labels",
+  /textAnchor="end"[\s\S]{0,200}fmtCompact\(max/.test(pageSrc),
+  "y-axis needs visible $ tick labels, not bare gridlines");
+check("progress bars carry a visible value (Overview % of cash / % collected)",
+  pageSrc.includes("% of cash") && pageSrc.includes("% collected"),
+  "a bar with no visible value fails the benchmark");
+check("revenue schedule bar carries a visible % recognised",
+  pageSrc.includes("% recognised"));
+check("sparkline caption only promises a trend with 2+ months of data",
+  pageSrc.includes("monthly net cash trend") && /cashFlow\.length >= 2/.test(pageSrc));
+{
+  const agingAt = pageSrc.indexOf("AR / AP aging");
+  const agingSeg = pageSrc.slice(agingAt, pageSrc.indexOf("</table>", agingAt));
+  check("Recon AR/AP aging table sits in a .table-responsive wrapper",
+    agingSeg.includes("table-responsive"), "unwrapped table overflowed 390px by 3px");
+  const t4At = pageSrc.indexOf("T4 preparation — year to date");
+  const t4Seg = pageSrc.slice(t4At, pageSrc.indexOf("</table>", t4At));
+  check("Reports T4 table sits in a .table-responsive wrapper",
+    t4Seg.includes("table-responsive"), "unwrapped table overflowed 390px by 11px");
+}
+{
+  const formStart = pageSrc.indexOf("function DetailsForm");
+  const formEnd = pageSrc.indexOf("function DocHeader", formStart);
+  const formSrc = pageSrc.slice(formStart, formEnd);
+  const stacked = (formSrc.match(/col-12 col-sm-6/g) || []).length;
+  const narrow = (formSrc.match(/className="col-6"/g) || []).length;
+  check("Setup paired fields stack on phones (12× col-12 col-sm-6, 0× col-6 in DetailsForm)",
+    stacked === 12 && narrow === 0, `stacked ${stacked}, narrow ${narrow}`);
+}
+check("tab sections fade in on switch (smooth transitions)",
+  cssSrc.includes(".container-fluid > section") && cssSrc.includes("animation: fade-in"),
+  "globals.css must fade sections in on mount");
+console.log("\nBookkeeping automation (lib/automation.ts):");
+const ofxSample = [
+  "OFXHEADER:100", "DATA:OFXSGML", "VERSION:102", "SECURITY:NONE",
+  "ENCODING:USASCII", "CHARSET:1252", "COMPRESSION:NONE",
+  "OLDFILEUID:NONE", "NEWFILEUID:NONE", "",
+  "<OFX>", "<BANKMSGSRSV1>", "<STMTTRNRS>", "<TRNUID>1",
+  "<STMTRS>", "<BANKACCTFROM>", "<BANKID>001</BANKACCTFROM>",
+  "<ACCTID>1234567</ACCTID>", "<ACCTTYPE>CHECKING</ACCTTYPE>",
+  "</BANKACCTFROM>", "<BANKTRANLIST>",
+  "<STMTTRN>", "<TRNTYPE>DEBIT</TRNTYPE>", "<DTPOSTED>20261115</DTPOSTED>",
+  "<TRNAMT>-42.50</TRNAMT>", "<FITID>1</FITID>", "<NAME>TIM HORTONS</NAME>",
+  "</STMTTRN>", "</BANKTRANLIST>", "</STMTRS>", "</STMTTRNRS>",
+  "</BANKMSGSRSV1>", "</OFX>",
+].join("\n");
+let ofxRows = [];
+try { ofxRows = automation.parseOfx(ofxSample); } catch { /* reported below */ }
+check("OFX sample parses to >= 1 row", ofxRows.length >= 1, `got ${ofxRows.length}`);
+check("OFX row carries the Tim Hortons payee/amount",
+  ofxRows.some((r) => /TIM HORTONS/i.test(r.description || r.payee || "") && Math.abs(Math.abs(r.amount || 0) - 42.5) < 0.01),
+  JSON.stringify(ofxRows[0] || null));
+const dupes = automation.findDuplicates(
+  [{ description: "Tim Hortons", amount: -42.5, date: "2026-11-15" }],
+  [{ description: "Tim Hortons", amount: -42.5, date: "2026-11-15" }]);
+check("duplicate flag fires on an identical imported line",
+  Array.isArray(dupes) && dupes.length >= 1, JSON.stringify(dupes).slice(0, 200));
+
+// ---- 3. Static shell checks (app/app/page.tsx wiring) ---------------------
+console.log("\nApp shell wiring (static — page.tsx cannot run in Node):");
+check("command palette wired (Cmd/Ctrl+K)",
+  has("app/app/page.tsx", "CommandPalette") && /Ctrl\+K|Cmd\/Ctrl\+K|⌘K/.test(readFileSync(join(repoRoot, "app/app/page.tsx"), "utf8")));
+check("guest persistence wired (IndexedDB, lib/idb)",
+  has("app/app/page.tsx", "idbPutGuest") && has("app/app/page.tsx", "idbGetGuest")
+  && existsSync(join(repoRoot, "lib/idb.ts")));
+check("backup download button present",
+  has("app/app/page.tsx", "Download a backup (.json)"));
+check("autosave indicator present",
+  /Autosav|autosav/i.test(readFileSync(join(repoRoot, "app/app/page.tsx"), "utf8")));
+check("fresh-open rule present (first page on fresh load)",
+  /fresh load ALWAYS opens the first page/i.test(readFileSync(join(repoRoot, "app/app/page.tsx"), "utf8")));
+check("invoice lifecycle actions present (Mark sent / Duplicate / Record payment)",
+  has("app/app/page.tsx", "Mark sent") && has("app/app/page.tsx", "Duplicate")
+  && has("app/app/page.tsx", "Record payment"));
+check("payroll estimate / CRA-PDOC confirm note present",
+  /PDOC|confirm against CRA/i.test(readFileSync(join(repoRoot, "app/app/page.tsx"), "utf8"))
+  || /PDOC|confirm against CRA/i.test(readFileSync(join(repoRoot, "lib/seed.ts"), "utf8")));
+check("QUALITY-BAR.md exists at repo root", existsSync(join(repoRoot, "QUALITY-BAR.md")));
+
+// ---- 3b. Landing page (QUALITY-BAR: Landing) --------------------------
+console.log("\nLanding page (static — app/page.tsx fronts /app):");
+const heroSrc = readFileSync(join(repoRoot, "app/page.tsx"), "utf8");
+const heroCss = readFileSync(join(repoRoot, "app/landing.module.css"), "utf8");
+const nextConfig = readFileSync(join(repoRoot, "next.config.ts"), "utf8");
+check("app lives at /app (app/app/page.tsx exists)",
+  existsSync(join(repoRoot, "app/app/page.tsx")));
+check("hero links to the app (Launch app -> /app)",
+  heroSrc.includes('href="/app"') && heroSrc.includes("Launch app"));
+check("hero states the free note (no paywall, no billing)",
+  /Free/.test(heroSrc) && /No paywall, no billing/.test(heroSrc));
+check("hero has how-it-works in 3 steps",
+  heroSrc.includes("How it works") && (heroSrc.match(/stepNum/g) || []).length >= 3);
+check("hero has a closing CTA",
+  heroSrc.includes("Open your books"));
+check("hero redirects bookmarked deep links (?tab= / ?invoice=) to /app",
+  nextConfig.includes('destination: "/app?tab=:tab&invoice=:invoice"')
+  && nextConfig.includes('destination: "/app?tab=:tab"')
+  && nextConfig.includes('destination: "/app?invoice=:invoice"'));
+check("hero entrance animation is disabled for reduced motion",
+  heroCss.includes("prefers-reduced-motion") && heroCss.includes("animation: none"));
+
+// ---- 4. Live smoke check ----------------------------------------------
+const LIVE_BASE = (process.env.LIVE_BASE_URL || "https://accounting-payroll.vercel.app").replace(/\/$/, "");
+console.log(`\nLive smoke check (${LIVE_BASE}):`);
+if (process.env.SKIP_LIVE === "1") {
+  console.log("  SKIP  live checks (SKIP_LIVE=1)");
+} else {
+  const urls = [
+    ["hero homepage", `${LIVE_BASE}/`],
+    ["app at /app", `${LIVE_BASE}/app`],
+    ["deep link /app?tab=sales&invoice=INV-1001",
+      `${LIVE_BASE}/app?tab=sales&invoice=INV-1001`],
+  ];
+  for (const [name, url] of urls) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      const body = await res.text();
+      check(`live ${name} returns HTTP 200`, res.status === 200, `got ${res.status}`);
+      check(`live ${name} returns a non-empty page`, body.length > 1000, `${body.length} chars`);
+    } catch (e) {
+      check(`live ${name} reachable`, false, String(e.message || e).slice(0, 200));
+    }
+  }
+  try {
+    const res = await fetch(
+      `${LIVE_BASE}/?tab=sales&invoice=INV-1001`,
+      { signal: AbortSignal.timeout(20000) });
+    await res.text();
+    check("live root deep link redirects to /app", res.url.includes("/app"),
+      `landed at ${res.url}`);
+  } catch (e) {
+    check("live root deep link redirects to /app", false, String(e.message || e).slice(0, 200));
+  }
+  try {
+    const res = await fetch(`${LIVE_BASE}/`,
+      { signal: AbortSignal.timeout(20000) });
+    const body = await res.text();
+    check("live hero renders (Launch app + How it works + Free on the page)",
+      body.includes("Launch app") && body.includes("How it works") && body.includes("Free"),
+      "hero copy missing from homepage HTML");
+  } catch (e) {
+    check("live hero renders", false, String(e.message || e).slice(0, 200));
+  }
+}
+
+// ---- Summary ------------------------------------------------------------
+console.log(`\n${pass} passed, ${fail} failed.`);
+if (fail > 0) {
+  console.log("Failing checks:");
+  for (const f of failures) console.log(`  - ${f}`);
+  console.log("Do not ship until the suite is green (QUALITY-BAR.md process rule).");
+  process.exit(1);
+}
+console.log("Regression suite green.");

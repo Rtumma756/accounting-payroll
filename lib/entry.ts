@@ -8,7 +8,8 @@
  * explicit state of its own — `enteredAs` — and every data path keys
  * off it, never off the mere presence of a stored session user:
  *
- *   enteredAs = "guest"   → sessionStorage only; the stored user is
+ *   enteredAs = "guest"   → guest books only (IndexedDB + session
+ *                           mirror, same guest key); the stored user is
  *                           ignored for data, save, sync, payroll
  *                           and Genie.
  *   enteredAs = "account" → that account's cloud books + a
@@ -16,6 +17,7 @@
  *   enteredAs = null      → still on the sign-in card; nothing loads.
  */
 import type { AppData, ProfileKey } from "./types";
+import { defaultAccounts } from "./seed";
 
 export type EnteredAs = "guest" | "account";
 export type AuthState = "loading" | "auth" | "ready";
@@ -38,7 +40,7 @@ export function legacyOwnerKey(profile: ProfileKey): string {
   return `ap-legacy-owner-${profile}-v1`;
 }
 
-/** Guest books live in sessionStorage, never localStorage. */
+/** Guest books key — IndexedDB store + sessionStorage mirror, never localStorage. */
 export function guestKey(profile: ProfileKey): string {
   return `ap-guest-${profile}-v1`;
 }
@@ -77,7 +79,7 @@ export type SaveTarget =
   | { kind: "local"; key: string }
   | null;
 
-/** Where a save may write. Guest → sessionStorage only (even with a
+/** Where a save may write. Guest → guest store only (IndexedDB + session mirror) (even with a
     stored session user); account → that account's scoped local copy;
     no entry / account without a user → nowhere. */
 export function saveTarget(
@@ -163,9 +165,15 @@ export function shouldOfferLegacyMigration(args: {
 export function hasLegacyBookRecords(data: AppData | null | undefined): boolean {
   if (!data) return false;
   const anyRows = (v: unknown): boolean => Array.isArray(v) && v.length > 0;
+  // The standard chart emptyData seeds is structure, not records:
+  // accounts count only when they differ from that default chart.
+  const defaultChart = new Set(defaultAccounts().map((a) => `${a.code}|${a.name}|${a.type}`));
+  const hasCustomAccounts =
+    Array.isArray(data.accounts) &&
+    data.accounts.some((a) => !defaultChart.has(`${a.code}|${a.name}|${a.type}`));
   if (
     anyRows(data.customers) || anyRows(data.vendors) || anyRows(data.products) ||
-    anyRows(data.accounts) || anyRows(data.employees) || anyRows(data.invoices) ||
+    hasCustomAccounts || anyRows(data.employees) || anyRows(data.invoices) ||
     anyRows(data.bills) || anyRows(data.expenses) || anyRows(data.transactions) ||
     anyRows(data.payRuns) || anyRows(data.ledger)
   ) {

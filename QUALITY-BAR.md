@@ -132,3 +132,331 @@ Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
 4. Storage owner-read policy in `supabase/schema.sql` must be applied
    to the live Supabase project (owner approval) — repo fix alone does
    not change live policies.
+
+---
+
+<!-- Merged Dec 20, 2026: master QUALITY-BAR (Dec 3–6 UAT/regression, 67 checks) preserved below; audit-branch bar above. Both gates must stay green: `npm test` + `npm run test:regression`. -->
+
+# Accounting & Payroll quality bar — the good aspects, kept
+
+This file is the permanent record of what is good about Accounting &
+Payroll and must never be lost to a new fix. The items are grouped the
+way the work landed: accounting core, payroll, tax, guest mode,
+navigation, mobile. Every item is covered by the regression suite in
+`tests/regression/`, and no fix or update ships unless the suite is
+green. Items that can only be proven on his phone are marked
+**phone test** — they are never claimed verified from a desktop check.
+Last updated: Dec 6, 2026.
+
+Live: https://accounting-payroll.vercel.app
+Repo: `~/workspace/accounting-payroll/repo` (origin `Rtumma756/accounting-payroll`,
+HEAD `e9ad8c2` at time of writing). Note: `~/workspace/accounting-payroll-vercel`
+is a stale clone — its HEAD (`1941a9e`) predates the Dec 3 Phases 1–3 work
+and does not contain it. Do not work there.
+
+## Quality benchmark (user, Dec 5, 2026 — standing, applies to ALL builds)
+
+The ChatGPT "Matter financial intelligence" dashboard (see
+`~/workspace/docketca/DOCKETCA-MATTER-PAGE-REVIEW.md` and
+`~/workspace/docketca/DOCKETCA-FINANCIAL-INTELLIGENCE.md`) is the quality
+bar for every screen, dashboard, report and transition in this app:
+
+1. **Clean typography and hierarchy, generous spacing, restrained
+   colour** — one accent + muted neutrals; colour is never the only
+   signal (status pills, variance and forecast flags always carry text
+   or a sign as well).
+2. **A visible value on every bar and segment** — a progress bar or
+   chart bar with no readable number next to it fails the bar.
+3. **Axes with units** — every chart axis is labelled with its unit
+   ($, %, hours); bare gridlines are not an axis.
+4. **Every label fully legible at 390px** — no truncated labels, no
+   dropped chart labels, no clipped pills, no clipped date placeholders,
+   no document overflow (0px at 390px on every tab).
+5. **Every figure computed live from the underlying data** — never a
+   hard-coded showcase number. Opening balances are starting balances,
+   not receipts: they are excluded from the cash-flow chart and the
+   Planning forecast (demo: Nov 2026 operating in $31,301.00 / out
+   $26,518.10; the $75,217.10 opening balance is not counted as income).
+6. **Negative money reads "-$1,229.00"** (sign before the $), never
+   "$-1,229.00".
+7. **Smooth transitions between screens and states** — tab sections
+   fade in on switch; modals and toasts keep their slide-in.
+
+Dec 5, 2026 audit gaps, fixed + live (see the regression suite section
+below for the checks that hold them): the cash-flow chart rendered its
+labels ~8px tall at 390px with the In/Out values colliding on the bars
+and no y-axis units (rewritten as a container-measured SVG with pixel
+fonts, $ tick labels, compact "$31K" bar labels with a halo, exact
+values in tooltips); the Overview and Revenue progress bars carried no
+visible value (each now shows its %); the Recon aging table overflowed
+390px by 3px and the Reports T4 table by 11px (both now wrapped in
+`.table-responsive`); the cash-balance card promised a "monthly net
+cash trend" the sparkline could not draw with one month of data
+(caption now conditional); the Setup date inputs clipped "YYYY-MM-DD"
+in narrow half-width pairs (pairs now stack on phones); the forecast
+projected the one-off opening balance as recurring monthly inflow
+(excluded, see item 5 above).
+
+## Accounting core (never drop)
+
+1. **Double-entry, always balanced.** Every journal must balance —
+   debits equal credits. Live click-through Dec 3, 01:08 (guest, Demo
+   Consulting Ltd.): trial balance debits = credits = $124,140.10,
+   diff $0.00. Seed ledger also balances in code (debits = credits =
+   $188,818.30, verified from `lib/seed.ts` Dec 3).
+2. **Demo books are dummy-only, and every seeded row is editable or
+   deletable.** Demo company "Demo Consulting Ltd.": 19 accounts,
+   6 invoices, 5 bills, 6 employees, 1 paid November pay run
+   (gross $26,000 / net $19,000), cash $80,000, HST collected $4,459 /
+   owing $3,305.90. "Reset demo data" restores the seed.
+3. **Guest mode never loads the demo automatically.** Demo data appears
+   only when the user explicitly chooses "Load demo data".
+4. **Sales works end to end.** Invoices with line items, payments post
+   to the ledger, customers, products/services; add / edit / delete.
+   Live click-through Dec 3, 01:08: Sales PASS.
+5. **Books works end to end.** General ledger, full chart of accounts,
+   quick "Add transaction". Live click-through Dec 3, 01:08: Books PASS.
+6. **Invoice lifecycle has no dead ends** (Phase 1, live Dec 3, 00:34):
+   draft invoices offer Edit, Mark sent, Duplicate, Record payment
+   (including partial), and Copy link. A draft you can't edit was the
+   review's single biggest drop-off point — it must not come back.
+7. **Reports balance and export.** P&L, balance-sheet snapshot (with
+   balance check), GST/HST net owing, T4-prep totals, custom report
+   builder with CSV and print/PDF export. Praised in the Dec 3, 00:13
+   guest-mode review.
+8. **Reconciliation matches and adds.** Match and Add-as-expense, plus
+   "Create rule from this" so the second time the same vendor appears
+   it categorises itself (Phase 2). **Phone / real-file test still
+   pending** — no statements exist in the demo books, so "create rule"
+   could not be exercised live Dec 3, 01:08.
+9. **One date format, everywhere.** "Nov 3, 2026" style; the mixed
+   "2026-09-24" / "September 24, 2026" formats from the review are
+   gone (Phase 2 quick win).
+10. **No "Invalid Date" anywhere.** Dec 3, 01:08 regression: "Next
+    remittance due Invalid Date" on Automation + Reconciliation (root
+    cause: hand-rolled date math producing 2026-13-15 for the December
+    pay run). Fixed Dec 3, 01:16 to use `remittanceDueDate`, rendering
+    "Jan 15, 2027"; re-verified live Dec 3, 01:17 on Automation,
+    Reconciliation (CPP/EI $7,000.00) and Overview. The suite asserts
+    `remittanceDueDate("2026-12-15") === "2027-01-15"`.
+
+## Payroll (never drop)
+
+1. **2026 CRA engine.** Pay runs calculate CPP, EI, federal + Ontario
+   tax from 2026 CRA tables (T4032-ON); employer share is CPP + CPP2
+   matched dollar for dollar, EI at 1.4x the employee premium.
+   Praised in the Dec 3, 00:13 review.
+2. **Guided pay-run wizard.** Period → Review & adjust → Preview &
+   approve, with register, pay stubs, and remittance summary
+   (done + live Dec 2 evening). **Phone test still pending** —
+   guided pay run end-to-end on his phone has not been run.
+3. **Draft → Review → Approve → Paid flow posts to the ledger.**
+   A paid run lands in the books; it must not silently stay out.
+4. **Payroll figures are labelled estimates.** Every payroll tax
+   figure carries the "estimates from 2026 CRA tables — confirm
+   against CRA tables / PDOC before remitting" note. Guest mode is
+   preview-only. Never present a payroll figure as a filed or
+   authoritative CRA amount.
+
+## Tax (never drop)
+
+1. **Province tax, not hardcoded Ontario.** Tax is per-invoice /
+   per-line, driven by the business province (`lib/tax.ts`, Phase 1):
+   ON HST 13%, AB GST 5%, BC GST 5% + PST 7% (12%), SK GST 5% + PST 6%
+   (11%), MB GST 5% + RST 7% (12%), QC GST 5% + QST 9.975% on the
+   GST-inclusive price (15.47375% combined), Atlantic HST 15%,
+   zero-rated and exempt lines at 0%. Territories included (GST 5%).
+   The old code charged every business Ontario HST 13%.
+2. **Quebec math is QST-on-GST-inclusive, not added rates.**
+   $100 taxable in QC = $15.47 tax ($5.00 GST + $10.47 QST), total
+   $115.47 — asserted in the suite.
+3. **HST filing + payroll remittance reminders exist** (Automation
+   reminders card, Phase 2). The remittance date on it must be a real
+   date (see item 10 under Accounting core).
+
+## Bookkeeping automation (never drop)
+
+1. **Auto-categorisation** — rules + learned rules (2+ hits) + vendor
+   defaults, in that priority order; suggestions are shown with a
+   reason and the user can change them. Nothing ever posts on its own
+   (done + live Dec 2 evening).
+2. **Meals maps to 5400 Travel & Meals, never to Salaries.**
+   Dec 3, 01:08 bug: the Meals category mapped to "5000 Salaries &
+   Wages". Fixed Dec 3, 01:16 (`accountForExpenseCategory`); typing
+   "Meals" in the expense form auto-selects "5400 Travel & Meals",
+   re-verified live Dec 3, 01:17. Asserted in the suite.
+3. **OFX/QFX + CSV + photo-OCR import.** Import copy names .ofx/.qfx
+   (Phase 2); OFX parsing, duplicate flags, and recurring detection
+   are wired in `lib/automation.ts`. The Dec 3 review's "CSV only"
+   claim was wrong — OFX/QFX was already wired; only saved column
+   mappings were missing, and those were added in Phase 2.
+4. **Saved column-mapping profiles.** A bank-statement mapping can be
+   saved and reused so the same bank file imports in one click every
+   month (Phase 2). **Still untested** — needs a real statement file;
+   the mapping step could not be exercised live Dec 3, 01:08.
+5. **Duplicate flags and recurring detection** — imported lines flag
+   duplicates against existing transactions, and recurring invoices /
+   expenses are detected (with "Create next invoice" for recurring
+   invoices).
+6. **Receipt → expense OCR queue** (Phase 2). The OCR review card is
+   interactive; only accessibility gaps remained at review time.
+
+## Guest mode & persistence (never drop)
+
+1. **Guest books persist in IndexedDB, across tabs and browser
+   restarts** (Phase 2, `lib/idb.ts`). Live click-through Dec 3,
+   01:08: a test expense survived reload; re-entering guest restored
+   the books. Guest data is tab-only no longer.
+2. **Autosave indicator + backup.** An autosave indicator sits in the
+   header next to the Guest badge, and "Download a backup (.json)"
+   exports the books (Phase 2). The sign-in pitch is about sync, not
+   about fear of losing work.
+3. **Guest starts empty but usable.** A brand-new guest profile gets
+   the standard 14-account Canadian chart of accounts
+   (1000 Chequing … 5140 Office Expenses) with empty books — no
+   hand-building a chart before double-entry works (Phase 1).
+   Asserted in the suite (`defaultAccounts()` returns 14).
+4. **Value before work.** "Explore with sample data" sits on the
+   dashboard and on wizard step 1, and the setup wizard is skippable
+   to 3 fields with the rest editable later (Phase 1). The 10-step
+   wizard before a single screen of the app was the review's
+   highest-impact fix — it must not come back.
+
+## Navigation & deep links (never drop)
+
+1. **Cmd/Ctrl+K command palette** (Phase 2, live Dec 3, 01:05).
+   Live click-through Dec 3, 01:08: palette PASS — quick jump to any
+   section without the 12-item sidebar.
+2. **Deep links work.** `?tab=sales` opens Sales; `?tab=sales&invoice=`
+   opens the invoice dialog. The link accepts the visible invoice
+   number (`INV-1001`) as well as the internal id, case-insensitive
+   (`resolveInvoiceRef`, fixed Dec 3, 01:16). Live re-verification
+   Dec 3, 01:17: `?tab=sales&invoice=INV-1001` opens the invoice
+   dialog (Northwind Traders, $9,605.00, Paid); internal-id form also
+   works. Asserted in the suite.
+   **Dec 6, 2026: the app moved to `/app` behind a landing page at `/`.**
+   Deep links now live at `/app?tab=…` — a root `?tab=` / `?invoice=`
+   URL redirects to `/app` with the same query string, so bookmarked
+   and shared invoice links keep working. The suite smoke-checks
+   both the `/app` deep link and the root redirect.
+3. **Fresh-open rule.** The app always opens on the first page on a
+   fresh load and never resumes the last view (requested Dec 2,
+   8:19 p.m.; done + live Dec 2; 5/5 live checks pass — reload from
+   the Automation tab returns to the first page). A stored Supabase
+   session is kept, with one-tap "Continue as <email>".
+   **Phone test still pending:** signed-in "Continue as" tap-through
+   on his phone (no real session was available to test it with).
+4. **Deep-link caveat, by design.** Pasting a deep link into an
+   active guest session reloads to the sign-in screen (fresh-open
+   rule); re-entering guest on the same URL opens the dialog.
+   That is intended behaviour, not a bug — do not "fix" it by
+   resuming the last view.
+
+## Mobile (never drop)
+
+1. **390px, 0px overflow, every view.** 390px UAT Dec 2 evening
+   FAILED at first (shell ~1161px wide, overflow ~770px; effectively
+   unusable on a phone). Fix done + live Dec 2 evening (2 CSS rules:
+   flex-child `min-width: 0`, scrolling nav strip); 7/7 views
+   0px overflow re-verified on the live site, and 0px overflow again
+   in the fresh-open 5/5 checks. **Phone test still pending** — the
+   live-browser checks could not resize to 390px, and his phone is
+   the only proof the fix holds on a real device.
+2. **Mobile-first shell.** Sidebar + topbar, responsive tables,
+   modal forms with inline validation and live totals, toast
+   confirmations, print-friendly invoices and pay stubs.
+
+## Landing page (front door, live Dec 6, 2026)
+
+Pattern W6 in `~/workspace/design-templates/TEMPLATES.md` (Framer picks
+Saasbright for SaaS, Clario for finance dashboards). The root URL `/`
+is the hero; the app lives one click away at `/app` ("Launch app").
+
+1. **Hero answers all three questions above the fold** — what it does
+   ("Books and payroll, in one place."), who it is for (Canadian small
+   business), what to do next ("Launch app").
+2. **Proof is real seed data, labelled as sample** — the dashboard
+   preview shows Cash $80,000, HST owing $3,305.90, Nov payroll
+   $26,000 gross (the demo seed figures, asserted in the suite),
+   captioned "Demo Consulting Ltd. — fictional sample data". No
+   invented stats.
+3. **Three feature cards, visuals over paragraphs** — Invoice & get
+   paid / Run payroll / Reports & reconciliation, each with an icon.
+4. **How it works in 3 steps** — Set up in minutes → Invoice, pay,
+   run payroll → See it all, remit on time.
+5. **Free note, twice** — "Free. No paywall, no billing." in the
+   closing band and "No card. No sign-up to try" under the hero CTA.
+6. **Closing CTA + minimal footer** — "Open your books" → `/app`;
+   footer carries the demo-data + CRA/PDOC estimates note.
+7. **Mobile-fit, animated entrance** — single-column at 390px, no
+   fixed widths; hero blocks fade/slide in staggered, disabled under
+   `prefers-reduced-motion`.
+8. **Deep links survive the move** — root `?tab=` / `?invoice=`
+   redirects to `/app` with the same query string via the
+   `redirects()` rules in `next.config.ts` (server-side 307, so it
+   works for any client, not just JS browsers — see Navigation #2).
+   The Supabase `emailRedirectTo` still points at the root URL —
+   deliberately unchanged (auth untouched); a returning sign-in lands
+   on the hero and is one "Launch app" tap from the app.
+
+## Accessibility & polish (never drop)
+
+1. **Distinct accessible names.** The 14 Delete buttons and icon-only
+   actions carry distinct aria-labels (Phase 2 quick win) — a screen
+   reader must not hear the same "Delete" dozens of times.
+2. **Modals reset on navigation.** Navigating away clears the modal
+   and its stale validation errors (Phase 2 quick win: `goTab`
+   clears modal + `setErr` on change). Inline errors must not persist
+   after navigating away and back.
+
+## Standing rules (user)
+
+- **Guest preview-only; figures are estimates.** Payroll tax figures
+  carry the CRA/PDOC confirm note; nothing in guest mode is a filing.
+- **Genie is Talk-only.** Voice, no typing — the same standing rule
+  as the other apps (Talk-only rollout, 8 of 9 apps pushed; this app
+  included). No typing fallback.
+- **Demo data is dummy-only.** Every name, company and figure in the
+  demo is fictional sample data.
+
+## Process rule (user, Dec 3)
+
+New fixes must never compromise the basics. Regression test cases run
+after EACH fix or any update to hold the good aspects above. The suite
+is the gate: no ship without green.
+
+Run it with:
+
+```bash
+npm run test:regression
+```
+
+It compiles the pure library modules (`lib/tax.ts`, `lib/deeplink.ts`,
+`lib/seed.ts`, `lib/automation.ts`) with the repo's own TypeScript and
+asserts the money math, the tax rates, the remittance date, the Meals
+mapping, the deep-link resolver, the 14-account guest chart and the
+balanced demo ledger; it statically checks the app shell still wires
+the palette, guest IndexedDB persistence, backup download and modal
+reset; it asserts the Dec 5 benchmark wiring — `fmt` negative form,
+operating cash-flow derivation excluding opening balances, the
+container-measured chart with $ axis labels, visible % on every
+progress bar, the two `.table-responsive` wraps, stacked Setup pairs
+and the section fade-in; it statically checks the landing page fronts
+the app at `/app` (Launch-app CTA, free note, 3 steps, closing CTA,
+`?tab=`/`?invoice=` redirect, reduced-motion rule); and it
+smoke-checks the live site (hero homepage 200 with hero copy, `/app`
+200, the `/app?tab=sales&invoice=INV-1001` deep link 200, and the
+root deep link redirecting to `/app`).
+`tests/regression/CHECKLIST.md`
+maps every item above to its automated check or its phone-test step.
+(86 offline checks as of Dec 6, 2026, plus 8 live checks.)
+
+## Still untested — do not claim verified
+
+- Saved column-mapping profiles (needs a real statement file).
+- Reconciliation "Create rule from this" (no statements in demo books).
+- 390px overflow on his phone (live-browser checks cannot resize).
+- Guided pay run end-to-end on his phone.
+- Signed-in "Continue as" tap-through on his phone.
+- Plaid/Flinks connect flow and an actual statement-file import
+  (open since the Nov 29 build).
