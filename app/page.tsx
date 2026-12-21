@@ -2180,7 +2180,7 @@ export default function Home() {
             </div>
             <div className="card mb-4">
               <div className="table-responsive">
-                <table className="table table-hover mb-0">
+                <table className="table table-hover mb-0 t-fit t-invoices">
                   <thead>
                     <tr>
                       <SortTh label="Invoice" k="number" sortKey={invSort.sortKey} sortDir={invSort.sortDir} onSort={invSort.toggleSort} className="col-phone-hide" />
@@ -2209,7 +2209,7 @@ export default function Home() {
                           </td>
                           <td>
                             {cust?.name ?? "—"}
-                            <small className="text-muted d-block d-md-none">{inv.number} · {dateLabel(inv.date)}</small>
+                            <small className="text-muted d-block d-lg-none">{inv.number} · {dateLabel(inv.date)}</small>
                           </td>
                           <td className="col-phone-hide">{dateLabel(inv.date)}</td>
                           <td className="col-phone-hide">{dateLabel(inv.dueDate)}</td>
@@ -2381,7 +2381,7 @@ export default function Home() {
             </div>
             <div className="card mb-4">
               <div className="table-responsive">
-                <table className="table table-hover mb-0">
+                <table className="table table-hover mb-0 t-fit t-invoices">
                   <thead>
                     <tr>
                       <SortTh label="Bill" k="number" sortKey={billSort.sortKey} sortDir={billSort.sortDir} onSort={billSort.toggleSort} className="col-phone-hide" />
@@ -2410,7 +2410,7 @@ export default function Home() {
                           </td>
                           <td>
                             {vend?.name ?? "—"}
-                            <small className="text-muted d-block d-md-none">{b.number} · {dateLabel(b.date)}{b.description ? ` · ${b.description}` : ""}</small>
+                            <small className="text-muted d-block d-lg-none">{b.number} · {dateLabel(b.date)}{b.description ? ` · ${b.description}` : ""}</small>
                           </td>
                           <td className="col-phone-hide">{dateLabel(b.date)}</td>
                           <td className="col-phone-hide">{b.description}</td>
@@ -2591,10 +2591,10 @@ export default function Home() {
             </div>
             <div className="card mb-4">
               <div className="table-responsive">
-                <table className="table table-hover mb-0">
+                <table className="table table-hover mb-0 t-fit t-chart">
                   <thead>
                     <tr>
-                      <th>Code</th>
+                      <th className="c-code">Code</th>
                       <th>Account</th>
                       <th className="col-phone-hide">Type</th>
                       <th className="text-end">Balance</th>
@@ -2638,7 +2638,7 @@ export default function Home() {
             </p>
             <div className="card">
               <div className="table-responsive">
-                <table className="table table-hover mb-0">
+                <table className="table table-hover mb-0 t-fit t-ledger">
                   <thead>
                     <tr>
                       <SortTh label="Date" k="date" sortKey={ledgerSort.sortKey} sortDir={ledgerSort.sortDir} onSort={ledgerSort.toggleSort} />
@@ -2655,7 +2655,7 @@ export default function Home() {
                           <td>{dateLabel(l.date)}</td>
                           <td>
                             {l.description}
-                            <small className="text-muted d-block d-md-none">{l.account}</small>
+                            <small className="text-muted d-block d-lg-none">{l.account}</small>
                           </td>
                           <td className="col-phone-hide">{l.account}</td>
                           <td className="text-end">{l.debit > 0 ? fmt(l.debit) : ""}</td>
@@ -2675,7 +2675,7 @@ export default function Home() {
             </p>
             <div className="card mb-4">
               <div className="table-responsive">
-                <table className="table table-hover mb-0">
+                <table className="table table-hover mb-0 t-fit t-trial">
                   <thead>
                     <tr>
                       <th>Account</th>
@@ -2689,6 +2689,7 @@ export default function Home() {
                       <tr key={r.account.id}>
                         <td>
                           {r.account.code} {r.account.name}
+                          <small className="text-muted d-block d-lg-none">{r.account.type}</small>
                         </td>
                         <td className="col-phone-hide">{r.account.type}</td>
                         <td className="text-end">{r.debit > 0 ? fmt(r.debit) : ""}</td>
@@ -2702,13 +2703,18 @@ export default function Home() {
                         </td>
                       </tr>
                     )}
+                    {/* No colSpan over the phone-hidden Type column:
+                        it spanned Account+Debit at 390px and squeezed
+                        the Credit total to 0px. */}
                     <tr className="fw-bold border-top">
-                      <td colSpan={2}>Totals</td>
+                      <td>Totals</td>
+                      <td className="col-phone-hide"></td>
                       <td className="text-end">{fmt(trialDebit)}</td>
                       <td className="text-end">{fmt(trialCredit)}</td>
                     </tr>
                     <tr>
-                      <td colSpan={2}>Difference (should be $0.00)</td>
+                      <td>Difference (should be $0.00)</td>
+                      <td className="col-phone-hide"></td>
                       <td colSpan={2} className={`text-end fw-bold ${round2(trialDebit - trialCredit) === 0 ? "text-success" : "text-danger"}`}>
                         {fmt(round2(trialDebit - trialCredit))}
                       </td>
@@ -2725,7 +2731,7 @@ export default function Home() {
             </p>
             <div className="card mb-4">
               <div className="table-responsive">
-                <table className="table table-hover mb-0">
+                <table className="table table-hover mb-0 t-fit t-journal">
                   <thead>
                     <tr>
                       <th className="col-phone-hide">Ref</th>
@@ -2743,7 +2749,7 @@ export default function Home() {
                         <td className="col-phone-hide">{dateLabel(g.date)}</td>
                         <td>
                           {g.description}
-                          <small className="text-muted d-block d-md-none">{g.ref} · {dateLabel(g.date)}</small>
+                          <small className="text-muted d-block d-lg-none">{g.ref} · {dateLabel(g.date)}</small>
                           <br />
                           <small className="text-muted">
                             {g.lines} lines
@@ -2862,24 +2868,24 @@ export default function Home() {
             </div>
             <div className="card mb-4">
               <div className="table-responsive">
-                <table className="table table-hover mb-0">
+                <table className="table table-hover mb-0 t-fit t-employees">
                   <thead>
                     <tr>
                       <th>Name</th>
                       <th className="col-phone-hide">Role</th>
                       <th className="col-phone-hide">Type</th>
-                      <th className="text-end">Pay (per period)</th>
+                      <th className="text-end">Pay<span className="d-none d-lg-inline"> (per period)</span><span className="d-lg-none"> / period</span></th>
                       <th className="col-action"></th>
                     </tr>
                   </thead>
                   <tbody>
                     {empRows.map((e) => (
                       <tr key={e.id}>
-                        <td>
+                        <td className="c-namecell">
                           {e.name}
                           <br />
-                          <small className="text-muted">{e.email}</small>
-                          <small className="text-muted d-block d-md-none">{e.role} · {e.type === "salary" ? "Salary" : e.type === "hourly" ? "Hourly" : "Contractor"}</small>
+                          <small className="text-muted c-email">{e.email}</small>
+                          <small className="text-muted d-block d-lg-none">{e.role} · {e.type === "salary" ? "Salary" : e.type === "hourly" ? "Hourly" : "Contractor"}</small>
                         </td>
                         <td className="col-phone-hide">{e.role}</td>
                         <td className="col-phone-hide">{e.type === "salary" ? "Salary" : e.type === "hourly" ? `Hourly (${e.hours}h × ${fmt(e.hourlyRate)})` : "Contractor"}{e.type !== "contractor" && (e.payPeriodsPerYear ?? 12) !== 12 ? <small className="text-muted d-block">{e.payPeriodsPerYear} pays/yr</small> : null}</td>
@@ -3133,7 +3139,7 @@ export default function Home() {
                     )}
                     {expanded && (
                       <div className="table-responsive mt-3">
-                        <table className="table table-sm mb-0">
+                        <table className="table table-sm mb-0 t-fit t-stubs">
                           <thead>
                             <tr>
                               <th>Employee</th>
@@ -3212,7 +3218,7 @@ export default function Home() {
                     for T4 preparation. All figures are estimates from the 2026 CRA tables (T4032-ON).
                   </p>
                   <div className="table-responsive">
-                    <table className="table table-sm mb-0">
+                    <table className="table table-sm mb-0 t-fit t-register">
                       <thead>
                         <tr>
                           <th>Period</th>
@@ -3224,7 +3230,7 @@ export default function Home() {
                           <th className="text-end col-phone-hide">Income tax</th>
                           <th className="text-end col-phone-hide">Employer share</th>
                           <th className="text-end">Total to remit</th>
-                          <th className="text-end">Due</th>
+                          <th className="text-end col-phone-hide">Due</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -3232,7 +3238,12 @@ export default function Home() {
                           const t = payRunTotals(r.stubs);
                           return (
                             <tr key={r.id}>
-                              <td>{r.period}</td>
+                              <td>
+                                {r.period}
+                                <small className="text-muted d-block d-lg-none">
+                                  {r.status} · Gross {fmt(t.gross)} · Due {r.remittanceDue ?? remittanceDueDate(r.date)}
+                                </small>
+                              </td>
                               <td className="col-phone-hide">{r.status}</td>
                               <td className="text-end col-phone-hide">{fmt(t.gross)}</td>
                               <td className="text-end">{fmt(t.net)}</td>
@@ -3241,7 +3252,7 @@ export default function Home() {
                               <td className="text-end col-phone-hide">{fmt(round2(t.fedTax + t.provTax))}</td>
                               <td className="text-end col-phone-hide">{fmt(round2(t.employerCpp + t.employerEi))}</td>
                               <td className="text-end fw-bold">{fmt(t.totalRemittance)}</td>
-                              <td className="text-end">{r.remittanceDue ?? remittanceDueDate(r.date)}</td>
+                              <td className="text-end col-phone-hide">{r.remittanceDue ?? remittanceDueDate(r.date)}</td>
                             </tr>
                           );
                         })}
@@ -3285,7 +3296,7 @@ export default function Home() {
                       }
                     />
                     <div className="table-responsive mt-3">
-                      <table className="table table-sm mb-0">
+                      <table className="table table-sm mb-0 t-fit t-budgets">
                         <thead>
                           <tr>
                             <th>Account</th>
@@ -3307,6 +3318,9 @@ export default function Home() {
                               <tr key={b.id}>
                                 <td>
                                   {acct ? `${acct.code} ${acct.name}` : b.accountCode}
+                                  <small className="text-muted d-block d-lg-none">
+                                    {b.period === "annual" ? `${b.year} (annual)` : `${monthName(b.month ?? 0)} ${b.year}`} · Actual {fmt(actual)}
+                                  </small>
                                 </td>
                                 <td className="col-phone-hide">
                                   {b.period === "annual" ? `${b.year} (annual)` : `${monthName(b.month ?? 0)} ${b.year}`}
@@ -3376,7 +3390,7 @@ export default function Home() {
                       </select>
                     </div>
                     <div className="table-responsive">
-                      <table className="table table-sm mb-0">
+                      <table className="table table-sm mb-0 t-fit t-forecast">
                         <thead>
                           <tr>
                             <th>Month</th>
@@ -3389,7 +3403,10 @@ export default function Home() {
                         <tbody>
                           {forecast.rows.map((r) => (
                             <tr key={r.month} className={r.cash < 0 ? "table-danger" : ""}>
-                              <td>{r.month}</td>
+                              <td>
+                                {r.month}
+                                <small className="text-muted d-block d-lg-none">In {fmt(r.inn)} · Out {fmt(r.out)}</small>
+                              </td>
                               <td className="text-end col-phone-hide">{fmt(r.inn)}</td>
                               <td className="text-end col-phone-hide">{fmt(r.out)}</td>
                               <td className={`text-end ${r.net >= 0 ? "text-success" : "text-danger"}`}>{fmt(r.net)}</td>
@@ -3434,7 +3451,7 @@ export default function Home() {
                   }
                 />
                 <div className="table-responsive mt-3">
-                  <table className="table table-sm mb-0">
+                  <table className="table table-sm mb-0 t-fit t-scenarios">
                     <thead>
                       <tr>
                         <th>Scenario</th>
@@ -3453,7 +3470,12 @@ export default function Home() {
                         const pNet = round2(pRev - pExp);
                         return (
                           <tr key={s.id}>
-                            <td>{s.name}</td>
+                            <td>
+                              {s.name}
+                              <small className="text-muted d-block d-lg-none">
+                                Rev {s.revenueChangePct > 0 ? "+" : ""}{s.revenueChangePct}% · Exp {s.expenseChangePct > 0 ? "+" : ""}{s.expenseChangePct}%
+                              </small>
+                            </td>
                             <td className="col-phone-hide">{s.revenueChangePct > 0 ? "+" : ""}{s.revenueChangePct}%</td>
                             <td className="col-phone-hide">{s.expenseChangePct > 0 ? "+" : ""}{s.expenseChangePct}%</td>
                             <td className="text-end col-phone-hide">{fmt(pRev)}</td>
@@ -3588,7 +3610,7 @@ export default function Home() {
                       </div>
                     </div>
                     <div className="table-responsive mt-3">
-                      <table className="table table-sm mb-0">
+                      <table className="table table-sm mb-0 t-fit t-rev">
                         <thead>
                           <tr>
                             <th>{s.method === "monthly" ? "Slice" : "Milestone"}</th>
@@ -3602,7 +3624,10 @@ export default function Home() {
                           {s.method === "monthly"
                             ? s.entries.map((e, i) => (
                                 <tr key={e.id}>
-                                  <td>Month {i + 1}</td>
+                                  <td>
+                                    Month {i + 1}
+                                    <small className="text-muted d-block d-lg-none">{dateLabel(e.date)}</small>
+                                  </td>
                                   <td className="col-phone-hide">{dateLabel(e.date)}</td>
                                   <td className="text-end">{fmt(e.amount)}</td>
                                   <td>
@@ -3640,7 +3665,10 @@ export default function Home() {
                               ))
                             : s.milestones.map((m) => (
                                 <tr key={m.id}>
-                                  <td>{m.label}</td>
+                                  <td>
+                                    {m.label}
+                                    <small className="text-muted d-block d-lg-none">{dateLabel(m.date)}</small>
+                                  </td>
                                   <td className="col-phone-hide">{dateLabel(m.date)}</td>
                                   <td className="text-end">{fmt(m.amount)}</td>
                                   <td>
@@ -4171,7 +4199,7 @@ export default function Home() {
                         {recStmt && (
                           <>
                             <div className="table-responsive" style={{ maxHeight: 320, overflowY: "auto" }}>
-                              <table className="table table-sm mb-0">
+                              <table className="table table-sm mb-0 t-fit t-reconlines">
                                 <thead>
                                   <tr>
                                     <th className="col-phone-hide">Date</th>
@@ -4191,7 +4219,7 @@ export default function Home() {
                                         <td className="col-phone-hide">{dateLabel(line.date)}</td>
                                         <td>
                                           {line.description}
-                                          <small className="text-muted d-block d-md-none">{dateLabel(line.date)}</small>
+                                          <small className="text-muted d-block d-lg-none">{dateLabel(line.date)}</small>
                                         </td>
                                         <td className={`text-end ${line.amount >= 0 ? "text-success" : "text-danger"}`}>{fmt(line.amount)}</td>
                                         <td>
@@ -4476,8 +4504,35 @@ export default function Home() {
                       </div>
                       <div className="col-md-6">
                         <h4 className="h6 small fw-bold">AR / AP aging</h4>
-                        <div className="table-responsive">
-                        <table className="table table-sm mb-0">
+                        {/* Phone/tablet: every bucket visible in two
+                            stacked rows — the 6-column table pushed
+                            61–90d and 90d+ off-screen at 390px. */}
+                        <div className="d-lg-none">
+                          {([
+                            ["Receivable", arAging],
+                            ["Payable", apAging],
+                          ] as const).map(([label, a]) => (
+                            <div key={label} className="aging-row">
+                              <div className="fw-bold small mb-1">{label}</div>
+                              <div className="aging-grid">
+                                {([
+                                  ["Current", a.current],
+                                  ["1–30d", a.d30],
+                                  ["31–60d", a.d60],
+                                  ["61–90d", a.d90],
+                                  ["90d+", a.over90],
+                                ] as const).map(([bucket, v]) => (
+                                  <span key={bucket} className="aging-cell">
+                                    <small className="text-muted d-block">{bucket}</small>
+                                    <strong>{fmt(v)}</strong>
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="table-responsive d-none d-lg-block">
+                        <table className="table table-sm mb-0 t-fit t-aging">
                           <thead>
                             <tr>
                               <th></th>
@@ -4518,7 +4573,7 @@ export default function Home() {
                           <p className="text-muted small mb-0">No budgets cover this period — set one in Planning.</p>
                         ) : (
                           <div className="table-responsive">
-                          <table className="table table-sm mb-0">
+                          <table className="table table-sm mb-0 t-fit t-budvar">
                             <thead>
                               <tr>
                                 <th>Account</th>
@@ -4539,7 +4594,10 @@ export default function Home() {
                                   const acct = data.accounts.find((a) => a.code === b.accountCode);
                                   return (
                                     <tr key={b.id}>
-                                      <td>{acct ? acct.name : b.accountCode}</td>
+                                      <td>
+                                        {acct ? acct.name : b.accountCode}
+                                        <small className="text-muted d-block d-lg-none">Actual {fmt(actual)}</small>
+                                      </td>
                                       <td className="text-end">{fmt(b.amount)}</td>
                                       <td className="text-end col-phone-hide">{fmt(actual)}</td>
                                       <td className="text-end">{fmt(round2(actual - b.amount))}</td>
@@ -4630,7 +4688,7 @@ export default function Home() {
                     })()}
                     {periodLocks.length > 0 && (
                       <div className="table-responsive mt-3">
-                        <table className="table table-sm mb-0">
+                        <table className="table table-sm mb-0 t-fit t-locks">
                           <thead>
                             <tr>
                               <th>Period</th>
@@ -4701,7 +4759,7 @@ export default function Home() {
                       Reconciliation status (this month): <ReconBadge status={reconStatusForPeriod(today.slice(0, 7))} />
                     </p>
                     <div className="table-responsive">
-                    <table className="table table-sm mb-0">
+                    <table className="table table-sm mb-0 t-fit t-report2">
                       <tbody>
                         {data.accounts
                           .filter((a) => a.type === "Income")
@@ -4746,7 +4804,7 @@ export default function Home() {
                       Reconciliation status (this month): <ReconBadge status={reconStatusForPeriod(today.slice(0, 7))} />
                     </p>
                     <div className="table-responsive">
-                    <table className="table table-sm mb-0">
+                    <table className="table table-sm mb-0 t-fit t-report2">
                       <tbody>
                         <tr>
                           <td colSpan={2} className="fw-bold">
@@ -4844,7 +4902,7 @@ export default function Home() {
                       Totals from paid pay runs only. Add pay runs to build the year.
                     </p>
                     <div className="table-responsive">
-                    <table className="table table-sm mb-0">
+                    <table className="table table-sm mb-0 t-fit t-t4">
                       <thead>
                         <tr>
                           <th>Employee</th>
@@ -4868,7 +4926,10 @@ export default function Home() {
                           );
                           return (
                             <tr key={e.id}>
-                              <td>{e.name}</td>
+                              <td>
+                                {e.name}
+                                <small className="text-muted d-block d-lg-none">CPP {fmt(cpp)} · EI {fmt(ei)}</small>
+                              </td>
                               <td className="text-end">{fmt(gross)}</td>
                               <td className="text-end col-phone-hide">{fmt(cpp)}</td>
                               <td className="text-end col-phone-hide">{fmt(ei)}</td>
@@ -6464,19 +6525,19 @@ function StatementImportModal({
             <div className="alert alert-info">{busy}</div>
           ) : (
             <div className="table-responsive" style={{ maxHeight: 420, overflowY: "auto" }}>
-              <table className="table table-sm align-middle">
+              <table className="table table-sm align-middle t-fit t-stmtimport">
                 <thead>
                   <tr>
-                    <th>
+                    <th className="c-check">
                       <input type="checkbox" checked={rows.length > 0 && rows.every((r) => r.selected)} onChange={(e) => setRows((rs) => rs.map((r) => ({ ...r, selected: e.target.checked })))} aria-label="Select all" />
                     </th>
-                    <th>Date</th>
+                    <th className="col-phone-hide">Date</th>
                     <th>Description</th>
                     <th className="text-end">Amount</th>
                     <th>Type</th>
                     <th>Account</th>
-                    <th>Suggested — why</th>
-                    <th></th>
+                    <th className="col-phone-hide">Suggested — why</th>
+                    <th className="c-flag"></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -6485,8 +6546,15 @@ function StatementImportModal({
                       <td>
                         <input type="checkbox" checked={r.selected} onChange={(e) => setRow(r.id, { selected: e.target.checked })} aria-label="Import this row" />
                       </td>
-                      <td><input type="date" className="form-control form-control-sm" value={r.date} onChange={(e) => setRow(r.id, { date: e.target.value })} /></td>
-                      <td><input className="form-control form-control-sm" value={r.description} onChange={(e) => setRow(r.id, { description: e.target.value })} /></td>
+                      <td className="col-phone-hide"><input type="date" className="form-control form-control-sm" value={r.date} onChange={(e) => setRow(r.id, { date: e.target.value })} /></td>
+                      <td>
+                        <input className="form-control form-control-sm" value={r.description} onChange={(e) => setRow(r.id, { description: e.target.value })} />
+                        <small className="text-muted d-block d-lg-none">
+                          {dateLabel(r.date)}
+                          {r.suggestion ? ` · ${r.suggestion.category} (${r.suggestion.confidence})` : ""}
+                          {r.duplicateOf ? " · Possible duplicate — unticked" : ""}
+                        </small>
+                      </td>
                       <td><input type="number" min="0" step="0.01" className="form-control form-control-sm text-end" value={r.amount} onChange={(e) => setRow(r.id, { amount: parseFloat(e.target.value) || 0 })} /></td>
                       <td>
                         <select
@@ -6508,7 +6576,7 @@ function StatementImportModal({
                           ))}
                         </select>
                       </td>
-                      <td className="small text-muted">
+                      <td className="small text-muted col-phone-hide">
                         {r.suggestion ? (
                           <span title={r.suggestion.reason}>
                             {r.suggestion.category} ·{" "}
@@ -6681,16 +6749,16 @@ function PayrollRunModal({
               Step 2 — adjust hours (hourly staff) or add a bonus for this run only. Deductions update live below.
             </p>
             <div className="table-responsive">
-              <table className="table table-sm align-middle">
+              <table className="table table-sm align-middle t-fit t-payadjust">
                 <thead>
                   <tr>
                     <th>Employee</th>
                     <th>Hours</th>
                     <th>Bonus</th>
                     <th className="text-end">Gross</th>
-                    <th className="text-end">CPP</th>
-                    <th className="text-end">EI</th>
-                    <th className="text-end">Tax</th>
+                    <th className="text-end col-phone-hide">CPP</th>
+                    <th className="text-end col-phone-hide">EI</th>
+                    <th className="text-end col-phone-hide">Tax</th>
                     <th className="text-end">Net</th>
                   </tr>
                 </thead>
@@ -6732,10 +6800,15 @@ function PayrollRunModal({
                           />
                         </td>
                         <td className="text-end">{fmt(s.gross)}</td>
-                        <td className="text-end">{fmt(s.cpp + (s.cpp2 ?? 0))}</td>
-                        <td className="text-end">{fmt(s.ei)}</td>
-                        <td className="text-end">{fmt(round2(s.fedTax + s.provTax))}</td>
-                        <td className="text-end fw-bold">{fmt(s.net)}</td>
+                        <td className="text-end col-phone-hide">{fmt(s.cpp + (s.cpp2 ?? 0))}</td>
+                        <td className="text-end col-phone-hide">{fmt(s.ei)}</td>
+                        <td className="text-end col-phone-hide">{fmt(round2(s.fedTax + s.provTax))}</td>
+                        <td className="text-end fw-bold">
+                          {fmt(s.net)}
+                          <small className="text-muted d-block d-lg-none fw-normal">
+                            CPP {fmt(s.cpp + (s.cpp2 ?? 0))} · EI {fmt(s.ei)} · Tax {fmt(round2(s.fedTax + s.provTax))}
+                          </small>
+                        </td>
                       </tr>
                     );
                   })}
@@ -6754,16 +6827,16 @@ function PayrollRunModal({
           <>
             <p className="text-muted small">Step 3 — check the gross-to-net preview and the remittance, then approve.</p>
             <div className="table-responsive">
-              <table className="table table-sm mb-3">
+              <table className="table table-sm mb-3 t-fit t-payreview">
                 <thead>
                   <tr>
                     <th>Employee</th>
                     <th className="text-end">Gross</th>
-                    <th className="text-end">CPP</th>
-                    {hasCpp2 && <th className="text-end">CPP2</th>}
-                    <th className="text-end">EI</th>
-                    <th className="text-end">Fed tax</th>
-                    <th className="text-end">ON tax</th>
+                    <th className="text-end col-phone-hide">CPP</th>
+                    {hasCpp2 && <th className="text-end col-phone-hide">CPP2</th>}
+                    <th className="text-end col-phone-hide">EI</th>
+                    <th className="text-end col-phone-hide">Fed tax</th>
+                    <th className="text-end col-phone-hide">ON tax</th>
                     <th className="text-end">Net</th>
                   </tr>
                 </thead>
@@ -6772,22 +6845,27 @@ function PayrollRunModal({
                     <tr key={s.employeeId}>
                       <td>{s.name}</td>
                       <td className="text-end">{fmt(s.gross)}</td>
-                      <td className="text-end">{fmt(s.cpp)}</td>
-                      {hasCpp2 && <td className="text-end">{fmt(s.cpp2 ?? 0)}</td>}
-                      <td className="text-end">{fmt(s.ei)}</td>
-                      <td className="text-end">{fmt(s.fedTax)}</td>
-                      <td className="text-end">{fmt(s.provTax)}</td>
-                      <td className="text-end fw-bold">{fmt(s.net)}</td>
+                      <td className="text-end col-phone-hide">{fmt(s.cpp)}</td>
+                      {hasCpp2 && <td className="text-end col-phone-hide">{fmt(s.cpp2 ?? 0)}</td>}
+                      <td className="text-end col-phone-hide">{fmt(s.ei)}</td>
+                      <td className="text-end col-phone-hide">{fmt(s.fedTax)}</td>
+                      <td className="text-end col-phone-hide">{fmt(s.provTax)}</td>
+                      <td className="text-end fw-bold">
+                        {fmt(s.net)}
+                        <small className="text-muted d-block d-lg-none fw-normal">
+                          CPP {fmt(s.cpp + (s.cpp2 ?? 0))} · EI {fmt(s.ei)} · Tax {fmt(round2(s.fedTax + s.provTax))}
+                        </small>
+                      </td>
                     </tr>
                   ))}
                   <tr className="fw-bold border-top">
                     <td>Total</td>
                     <td className="text-end">{fmt(totals.gross)}</td>
-                    <td className="text-end">{fmt(round2(totals.cpp - stubs.reduce((t, s) => t + (s.cpp2 ?? 0), 0)))}</td>
-                    {hasCpp2 && <td className="text-end">{fmt(stubs.reduce((t, s) => t + (s.cpp2 ?? 0), 0))}</td>}
-                    <td className="text-end">{fmt(totals.ei)}</td>
-                    <td className="text-end">{fmt(totals.fedTax)}</td>
-                    <td className="text-end">{fmt(totals.provTax)}</td>
+                    <td className="text-end col-phone-hide">{fmt(round2(totals.cpp - stubs.reduce((t, s) => t + (s.cpp2 ?? 0), 0)))}</td>
+                    {hasCpp2 && <td className="text-end col-phone-hide">{fmt(stubs.reduce((t, s) => t + (s.cpp2 ?? 0), 0))}</td>}
+                    <td className="text-end col-phone-hide">{fmt(totals.ei)}</td>
+                    <td className="text-end col-phone-hide">{fmt(totals.fedTax)}</td>
+                    <td className="text-end col-phone-hide">{fmt(totals.provTax)}</td>
                     <td className="text-end">{fmt(totals.net)}</td>
                   </tr>
                 </tbody>
@@ -7005,18 +7083,18 @@ function ImportRecordsModal({
             Imported records stay editable afterwards, exactly like manual ones.
           </p>
           <div className="table-responsive" style={{ maxHeight: 440, overflowY: "auto" }}>
-            <table className="table table-sm align-middle">
+            <table className="table table-sm align-middle t-fit t-recimport">
               <thead>
                 <tr>
-                  <th>
+                  <th className="c-check">
                     <input type="checkbox" checked={cands.length > 0 && cands.every((c) => c.selected)} onChange={(e) => setCands((cs) => cs.map((c) => ({ ...c, selected: e.target.checked })))} aria-label="Select all" />
                   </th>
                   <th>Type</th>
                   <th>Vendor / customer</th>
-                  <th>Date</th>
-                  <th>Number</th>
-                  <th>Description</th>
-                  <th className="text-end">Subtotal</th>
+                  <th className="col-phone-hide">Date</th>
+                  <th className="col-phone-hide">Number</th>
+                  <th className="col-phone-hide">Description</th>
+                  <th className="text-end col-phone-hide">Subtotal</th>
                   <th className="text-end">HST (will save)</th>
                   <th className="text-end">Total — will save</th>
                   <th>Flags</th>
@@ -7041,11 +7119,16 @@ function ImportRecordsModal({
                           <option value="payment">Payment</option>
                         </select>
                       </td>
-                      <td><input className="form-control form-control-sm" value={c.party} onChange={(e) => setCand(i, { party: e.target.value })} /></td>
-                      <td><input type="date" className="form-control form-control-sm" value={c.date} onChange={(e) => setCand(i, { date: e.target.value })} /></td>
-                      <td><input className="form-control form-control-sm" value={c.number} onChange={(e) => setCand(i, { number: e.target.value })} /></td>
-                      <td><input className="form-control form-control-sm" value={c.description} onChange={(e) => setCand(i, { description: e.target.value })} /></td>
                       <td>
+                        <input className="form-control form-control-sm" value={c.party} onChange={(e) => setCand(i, { party: e.target.value })} />
+                        <small className="text-muted d-block d-lg-none">
+                          {[dateLabel(c.date), c.number, c.description, c.kind === "payment" ? "" : `Subtotal ${fmt(sub)}`].filter(Boolean).join(" · ")}
+                        </small>
+                      </td>
+                      <td className="col-phone-hide"><input type="date" className="form-control form-control-sm" value={c.date} onChange={(e) => setCand(i, { date: e.target.value })} /></td>
+                      <td className="col-phone-hide"><input className="form-control form-control-sm" value={c.number} onChange={(e) => setCand(i, { number: e.target.value })} /></td>
+                      <td className="col-phone-hide"><input className="form-control form-control-sm" value={c.description} onChange={(e) => setCand(i, { description: e.target.value })} /></td>
+                      <td className="col-phone-hide">
                         {c.kind === "payment" ? (
                           <span className="text-muted">—</span>
                         ) : (
@@ -8130,11 +8213,14 @@ function CustomReportBuilder({
         </p>
         <div className="print-area">
           <div className="table-responsive" style={{ maxHeight: 380, overflowY: "auto" }}>
-            <table className="table table-sm mb-0">
+            <table className="table table-sm mb-0 t-fit t-builder">
               <thead>
                 <tr>
                   {shownColumns.map((c) => (
-                    <th key={c.key} className={c.key === "debit" || c.key === "credit" || c.key === "balance" ? "text-end" : ""}>
+                    <th
+                      key={c.key}
+                      className={`${c.key === "debit" || c.key === "credit" || c.key === "balance" ? "text-end" : ""}${c.key === "type" || c.key === "month" ? " col-phone-hide" : ""}${c.key === "account" ? " c-account" : ""}`}
+                    >
                       {c.label}
                     </th>
                   ))}
@@ -8144,8 +8230,16 @@ function CustomReportBuilder({
                 {sorted.map((r) => (
                   <tr key={r.key}>
                     {shownColumns.map((c) => (
-                      <td key={c.key} className={c.key === "debit" || c.key === "credit" || c.key === "balance" ? "text-end" : ""}>
+                      <td
+                        key={c.key}
+                        className={`${c.key === "debit" || c.key === "credit" || c.key === "balance" ? "text-end" : ""}${c.key === "type" || c.key === "month" ? " col-phone-hide" : ""}${c.key === "account" ? " c-account" : ""}`}
+                      >
                         {cell(r, c.key)}
+                        {c.key === "account" && (columns.includes("type") || columns.includes("month")) && (
+                          <small className="text-muted d-block d-lg-none">
+                            {[columns.includes("type") ? r.type : "", columns.includes("month") ? r.month : ""].filter(Boolean).join(" · ")}
+                          </small>
+                        )}
                       </td>
                     ))}
                   </tr>
@@ -8160,7 +8254,10 @@ function CustomReportBuilder({
                 {sorted.length > 0 && (
                   <tr className="fw-bold border-top">
                     {shownColumns.map((c) => (
-                      <td key={c.key} className={c.key === "debit" || c.key === "credit" || c.key === "balance" ? "text-end" : ""}>
+                      <td
+                        key={c.key}
+                        className={`${c.key === "debit" || c.key === "credit" || c.key === "balance" ? "text-end" : ""}${c.key === "type" || c.key === "month" ? " col-phone-hide" : ""}${c.key === "account" ? " c-account" : ""}`}
+                      >
                         {c.key === "account" ? "Totals" : c.key === "debit" ? fmt(totalDebit) : c.key === "credit" ? fmt(totalCredit) : c.key === "balance" ? fmt(totalBalance) : ""}
                       </td>
                     ))}
@@ -9352,7 +9449,7 @@ function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; custome
             {customer?.address ?? ""} · {customer?.email ?? ""}
           </small>
         </p>
-        <table className="table">
+        <table className="table t-fit t-doclines">
           <thead>
             <tr>
               <th>Description</th>
@@ -9424,7 +9521,7 @@ function BillDoc({ bill, vendor, details, onClose }: { bill: Bill; vendor?: Vend
           <br />
           <small className="text-muted">{vendor?.email ?? ""}</small>
         </p>
-        <table className="table">
+        <table className="table t-fit t-report2">
           <tbody>
             <tr>
               <td>Description</td>
@@ -9475,7 +9572,7 @@ function StubDoc({ run, stub, details, onClose }: { run: PayRun; stub: { name: s
             </small>
           </div>
         </div>
-        <table className="table">
+        <table className="table t-fit t-report2">
           <tbody>
             <tr>
               <td>Gross pay{stub.bonus ? ` (incl. ${fmt(stub.bonus)} bonus)` : ""}</td>

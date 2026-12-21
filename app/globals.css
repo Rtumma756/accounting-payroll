@@ -726,3 +726,159 @@ input[type="checkbox"].form-check-input { min-width: 20px; min-height: 20px; }
   .auth-card hr { margin: .7rem 0; }
   .auth-card .mt-3 { margin-top: .6rem !important; }
 }
+
+/* ================= QA fix round 2 (Dec 20, phone tables) =================
+   Loop flag, same class as round 1: decision columns still off-screen
+   or obscured at 390px (Reports builder Credit/Balance, Payroll Pay
+   under the sticky action column, Recon aging 61–90d/90d+, register
+   Due clipped). Root cause: auto table layout — a long unbreakable
+   cell (employee email) or nowrap header widened the table past its
+   card, and the sticky action column then painted over the decision
+   column. Fix is systemic, applied to EVERY table: fixed layout at
+   phone width with per-table column shares, wrapping headers, money
+   kept on one line, secondary columns stacked under the name cell
+   (JSX) instead of scrolling sideways. No table scrolls horizontally
+   at 390px; the sticky action column has nothing to obscure. */
+
+/* Aging stacked buckets (below lg): label + amount cells, 3 + 2. */
+.aging-row + .aging-row { margin-top: .85rem; }
+.aging-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .45rem; }
+.aging-cell {
+  background: var(--thead-bg); border: 1px solid var(--card-border);
+  border-radius: 12px; padding: .45rem .55rem; min-width: 0;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.aging-cell strong { font-size: .92rem; }
+
+@media (max-width: 991.98px) {
+  .col-phone-hide { display: none !important; }
+  /* Every fitted table exactly fills its card — never wider. */
+  .t-fit { table-layout: fixed; width: 100%; }
+  .t-fit th, .t-fit td { overflow-wrap: anywhere; }
+  .t-fit thead th { white-space: normal; line-height: 1.25; }
+  /* Money/date decision cells stay on one line inside their share. */
+  .t-fit td.text-end {
+    white-space: nowrap; overflow-wrap: normal;
+    font-variant-numeric: tabular-nums; font-size: .86rem;
+    letter-spacing: -0.02em; padding-inline: .3rem;
+  }
+  .t-fit th.text-end { font-variant-numeric: tabular-nums; }
+  .t-fit td.text-end small, .t-fit td small { white-space: normal; overflow-wrap: anywhere; }
+  .t-fit .badge { white-space: normal; overflow-wrap: anywhere; }
+  /* Action column: a real share of the width, buttons stacked full
+     width — never a 21px sliver (Planning/Journal) and never painted
+     over Pay/Total (table fits, so sticky has nothing to cover). */
+  .t-fit td.col-action, .t-fit th.col-action { width: 82px; max-width: 82px; }
+  .t-fit td.col-action .btn { display: block; width: 100%; margin: 0 0 .35rem; }
+  .t-fit td.col-action .btn:last-child { margin-bottom: 0; }
+  .t-fit td.col-action .form-select { max-width: 100% !important; }
+  /* Inputs inside fitted modal tables shrink to their column. */
+  .t-fit .form-control, .t-fit .form-select {
+    min-width: 0; width: 100%; padding-inline: .4rem; font-size: .85rem;
+  }
+  .t-fit .c-check { width: 30px; }
+  .t-fit .c-flag { width: 26px; }
+
+  /* Per-table shares: EVERY visible column gets a share summing to
+     100% — in fixed layout Chrome otherwise hands the leftover width
+     to display:none secondary columns, shrinking the decision
+     columns (Journal Debit/Credit were 40px, Planning action 21px). */
+  .t-invoices th:nth-child(2) { width: 31%; }          /* Customer/Vendor */
+  .t-invoices th:nth-child(7) { width: 23%; }          /* Total */
+  .t-invoices th:nth-child(8) { width: 24%; }          /* Status */
+  .t-invoices th.col-action { width: 22%; max-width: none; }
+  .t-chart .c-code { width: 15%; }
+  .t-chart th:nth-child(2) { width: 32%; }             /* Account */
+  .t-chart th:nth-child(4) { width: 31%; }             /* Balance */
+  .t-chart th.col-action { width: 22%; max-width: none; }
+  .t-ledger th:nth-child(1) { width: 21%; }            /* Date */
+  .t-ledger th:nth-child(2) { width: 35%; }            /* Description */
+  .t-ledger th:nth-child(4), .t-ledger th:nth-child(5) { width: 22%; }
+  .t-trial th:nth-child(1) { width: 36%; }             /* Account (+Type stacked) */
+  .t-trial th:nth-child(3), .t-trial th:nth-child(4) { width: 32%; }
+  .t-journal th:nth-child(3) { width: 34%; }           /* Description */
+  .t-journal th:nth-child(4), .t-journal th:nth-child(5) { width: 23%; }
+  .t-journal th.col-action { width: 20%; max-width: none; }
+  .t-employees th:nth-child(1) { width: 42%; }         /* Name/email narrow */
+  .t-employees th:nth-child(4) { width: 36%; }         /* Pay */
+  .t-employees th.col-action { width: 22%; max-width: none; }
+  .t-employees .c-email { overflow-wrap: anywhere; }
+  .t-stubs th:nth-child(1) { width: 32%; }
+  .t-stubs th:nth-child(2), .t-stubs th:nth-child(8) { width: 24%; }
+  .t-stubs th.col-action { width: 20%; max-width: none; }
+  .t-register th:nth-child(1) { width: 36%; }          /* Period (+Due stacked) */
+  .t-register th:nth-child(4), .t-register th:nth-child(9) { width: 32%; }
+  .t-budgets th:nth-child(1) { width: 34%; }
+  .t-budgets th:nth-child(3) { width: 22%; }           /* Budget */
+  .t-budgets th:nth-child(5) { width: 24%; }           /* Variance */
+  .t-budgets th.col-action { width: 20%; max-width: none; }
+  .t-budvar th:nth-child(1) { width: 36%; }
+  .t-budvar th:nth-child(2), .t-budvar th:nth-child(4) { width: 32%; }
+  .t-forecast th:nth-child(1) { width: 30%; }
+  .t-forecast th:nth-child(4), .t-forecast th:nth-child(5) { width: 35%; }
+  .t-scenarios th:nth-child(1) { width: 36%; }
+  .t-scenarios th:nth-child(6) { width: 44%; }         /* Projected net */
+  .t-scenarios th.col-action { width: 20%; max-width: none; }
+  .t-rev th:nth-child(1) { width: 28%; }
+  .t-rev th:nth-child(3) { width: 24%; }               /* Amount */
+  .t-rev th:nth-child(4) { width: 26%; }               /* Status */
+  .t-rev th.col-action { width: 22%; max-width: none; }
+  .t-reconlines th:nth-child(2) { width: 27%; }        /* Description */
+  .t-reconlines th:nth-child(3) { width: 20%; }        /* Amount */
+  .t-reconlines th:nth-child(4) { width: 24%; }        /* Status */
+  .t-reconlines th.col-action { width: 29%; max-width: none; }
+  .t-locks th:nth-child(1) { width: 21%; }
+  .t-locks th:nth-child(2), .t-locks th:nth-child(3) { width: 23%; }
+  .t-locks th:nth-child(4) { width: 33%; }             /* Unlock reasons */
+  .t-report2 td:first-child { width: 66%; }
+  .t-report2 td:last-child { width: 34%; }
+  .t-t4 th:nth-child(1) { width: 32%; }
+  .t-t4 th:nth-child(2), .t-t4 th:nth-child(5) { width: 34%; }
+  .t-builder .c-account { width: 28%; }                /* +Type/Month stacked */
+  .t-builder th.text-end { width: 24%; }               /* Debit/Credit/Balance */
+  .t-stmtimport .c-check { width: 8%; }
+  .t-stmtimport th:nth-child(3) { width: 24%; }        /* Description */
+  .t-stmtimport th:nth-child(4) { width: 18%; }        /* Amount */
+  .t-stmtimport th:nth-child(5) { width: 20%; }        /* Type */
+  .t-stmtimport th:nth-child(6) { width: 22%; }        /* Account */
+  .t-stmtimport .c-flag { width: 8%; }
+  .t-payadjust th:nth-child(1) { width: 25%; }
+  .t-payadjust th:nth-child(2), .t-payadjust th:nth-child(3) { width: 16%; }
+  .t-payadjust th:nth-child(4), .t-payadjust th:nth-child(8) { width: 21.5%; }
+  .t-payreview th:nth-child(1) { width: 38%; }
+  .t-payreview th:nth-child(2), .t-payreview th:last-child { width: 31%; }
+  .t-recimport .c-check { width: 8%; }
+  .t-recimport th:nth-child(2) { width: 17%; }         /* Type */
+  .t-recimport th:nth-child(3) { width: 24%; }         /* Vendor/customer */
+  .t-recimport th:nth-child(8) { width: 16%; }         /* HST */
+  .t-recimport th:nth-child(9) { width: 18%; }         /* Total — will save */
+  .t-recimport th:nth-child(10) { width: 17%; }        /* Flags */
+  .t-doclines th:nth-child(1) { width: 44%; }
+  .t-doclines th:nth-child(2) { width: 13%; }
+  .t-doclines th:nth-child(3), .t-doclines th:nth-child(4) { width: 21.5%; }
+
+  /* List rows (customers/vendors/products/expenses/saved reports):
+     name/email wraps instead of pushing Edit/Delete off-screen. */
+  .list-group-item > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+  .list-group-item .btn { padding: .3rem .5rem; font-size: .8rem; }
+}
+
+/* Print always shows every column, even when printed from a phone. */
+@media print {
+  .col-phone-hide { display: table-cell !important; }
+  .t-fit { table-layout: auto; }
+}
+
+@media (min-width: 992px) {
+  .t-fit { table-layout: fixed; width: 100%; }
+  .t-fit th, .t-fit td { padding: .6rem .4rem; overflow-wrap: anywhere; }
+  .t-fit thead th { white-space: normal; line-height: 1.25; }
+  .t-fit td.text-end {
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+    font-size: .9rem; letter-spacing: -0.01em;
+  }
+  .t-forecast th:first-child { width: 16%; }
+  .t-forecast th.text-end { width: 21%; }
+  .t-aging th:first-child { width: 18%; }
+  .t-aging th.text-end { width: 16.4%; }
+}
