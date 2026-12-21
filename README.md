@@ -16,11 +16,17 @@ before remitting.
   HST amount stored from import/OCR (e.g. a partial charge, or $0) is
   preserved on edit until an amount/line/taxable flag changes, when the
   normal 13% rule resumes.
-- **Expenses** — bills/vendors (HST-applies choice, ITC, same exact-HST
-  preservation on edit), expenses with optional HST-included ITC split, Pay action posts to the ledger, expense list.
-- **Import / OCR** — reviewed HST is honoured as read: a document showing
-  no HST starts unticked (no forced 13%), a non-13% HST is kept exactly,
-  and invoice lines start taxable only when the document shows HST.
+- **Expenses** — bills/vendors (tax-applies choice, ITC at the business
+  province's rate, exact-tax preservation on edit), expenses with
+  optional tax-included ITC split (province rate; exact ITC from a
+  receipt/record preserved on edit), Pay action posts to the ledger,
+  expense list. Payments post under their own ledger ref, so editing an
+  invoice after a partial payment never erases cash received, and an
+  invoice total can't be edited below the amount already paid.
+- **Import / OCR** — reviewed tax is honoured as read: a document showing
+  no tax starts unticked (no forced rate), a non-standard tax amount is
+  kept exactly (expense receipts carry it as the exact ITC), and invoice
+  lines start taxable only when the document shows tax.
 - **Books** — general ledger, full chart of accounts, quick "Add transaction".
 - **Payroll** — salary / hourly / contractor employees, pay frequency
   (12/24/26/52), TD1/TD1ON claims, opening YTD; pay runs calculate CPP/CPP2,

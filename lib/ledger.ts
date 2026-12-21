@@ -2,6 +2,27 @@ import type { LedgerEntry } from "./types";
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
+/** Ledger ref for payments against an invoice/bill — its OWN ref,
+    never the document number. Payments used to post under the
+    invoice number itself, so editing an invoice after a partial
+    payment netted the payment into the edit reversal and erased it
+    from the bank (amountPaid survived, the cash did not). With a
+    separate ref, an edit reverses only the document posting; a
+    delete reverses BOTH refs (see the delete handlers). */
+export function paymentRefFor(documentNumber: string): string {
+  return `${documentNumber}-PAY`;
+}
+
+/** Is this line a payment leg (invoice payment received / bill paid)?
+    Legacy books posted those legs under the document number, so an
+    edit reversal must exclude them by description or it erases a
+    legacy partial payment exactly like the original bug. New
+    payments carry paymentRefFor() and never reach the document
+    ref's net at all. */
+export function isPaymentLine(l: Pick<LedgerEntry, "description">): boolean {
+  return /^Payment received — /.test(l.description) || /^Bill paid — /.test(l.description);
+}
+
 /**
  * Reverse the CURRENT effective posting for `ref` — and only that.
  *
@@ -16,17 +37,25 @@ const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
  * reversals cancel). Post one reversal line per account with a
  * non-zero net. Reversing an already-fully-reversed ref is a no-op,
  * so delete-after-edit and double-reverse are safe too.
+ *
+ * `exclude` drops matching lines from the net entirely — an invoice
+ * EDIT passes isPaymentLine so a (legacy, same-ref) partial payment
+ * is neither reversed nor netted against the re-posted invoice.
+ * A DELETE passes no exclusion (and also reverses paymentRefFor),
+ * so the payment is reversed with the document.
  */
 export function reverseRefLines(
   ledger: LedgerEntry[],
   ref: string,
   date: string,
   note: string,
-  makeId: () => string
+  makeId: () => string,
+  exclude?: (l: LedgerEntry) => boolean
 ): LedgerEntry[] {
   const netByAccount = new Map<string, number>();
   for (const l of ledger) {
     if (l.ref !== ref && l.ref !== `${ref}-REV`) continue;
+    if (exclude && exclude(l)) continue;
     netByAccount.set(l.account, round2((netByAccount.get(l.account) ?? 0) + l.debit - l.credit));
   }
   const lines: LedgerEntry[] = [];

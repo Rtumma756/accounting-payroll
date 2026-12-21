@@ -8,7 +8,7 @@ import * as XLSX from "xlsx";
 import * as pdfjsLib from "pdfjs-dist";
 import mammoth from "mammoth";
 import { parseDateToken, parseInvoiceText, parseMoneyToken, parseStatementText, type Confidence } from "./extract";
-import { round2 } from "./types";
+import { isoLocalDate, round2 } from "./types";
 
 export type CandidateKind = "bill" | "invoice" | "payment";
 
@@ -90,7 +90,9 @@ function cellMoney(v: unknown): number {
 
 function cellDate(v: unknown): string {
   if (v instanceof Date && !isNaN(v.getTime())) {
-    return v.toISOString().slice(0, 10);
+    // Spreadsheet dates are local-midnight; UTC read-back shifts a
+    // day east of Greenwich.
+    return isoLocalDate(v);
   }
   if (typeof v === "number" && v > 20000 && v < 80000) {
     // Excel serial date.

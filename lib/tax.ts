@@ -103,16 +103,36 @@ export interface ExpenseSplit {
 }
 
 /** Split a paid expense into net expense + ITC. When the amount paid
-    includes 13% HST, the ITC is amount - amount/1.13 (e.g. $113.00
-    paid = $100.00 expense + $13.00 ITC). When it does not (no HST
-    charged, exempt purchase, or no receipt to support a claim), the
-    whole amount is the expense and the ITC is $0 — the split is
-    opt-in per expense, never assumed. */
-export function expenseSplit(amountPaid: number, hstIncluded: boolean): ExpenseSplit {
+    includes sales tax at `rate` (the business province's rate — the
+    old code always split at Ontario 13%, so an Alberta expense
+    claimed a 13% ITC on a 5% GST receipt), the ITC is
+    amount - amount/(1+rate) (e.g. $113.00 at 13% = $100.00 expense
+    + $13.00 ITC; $105.00 at 5% = $100.00 + $5.00). When it does not
+    (no tax charged, exempt purchase, or no receipt to support a
+    claim), the whole amount is the expense and the ITC is $0 — the
+    split is opt-in per expense, never assumed. */
+export function expenseSplit(amountPaid: number, hstIncluded: boolean, rate: number = HST_RATE): ExpenseSplit {
   const amount = safeAmount(amountPaid);
-  if (!hstIncluded || amount === 0) return { amount, net: amount, hst: 0 };
-  const net = round2(amount / (1 + HST_RATE));
+  const r = Number.isFinite(rate) && rate > 0 ? rate : 0;
+  if (!hstIncluded || amount === 0 || r === 0) return { amount, net: amount, hst: 0 };
+  const net = round2(amount / (1 + r));
   return { amount, net, hst: round2(amount - net) };
+}
+
+/** The split an expense form saves/previews: an exact ITC read from
+    the receipt (OCR) or already stored on the record wins over the
+    rate computation until the amount or the tax tick changes —
+    editing only the description must never rewrite a partial/exact
+    ITC to the province rate. `exactHst` null = compute at `rate`. */
+export function expenseFormSplit(
+  amountPaid: number,
+  hstIncluded: boolean,
+  exactHst: number | null,
+  rate: number = HST_RATE
+): ExpenseSplit {
+  if (!hstIncluded) return expenseSplit(amountPaid, false, rate);
+  if (exactHst !== null && exactHst !== undefined) return storedExpenseSplit(amountPaid, exactHst);
+  return expenseSplit(amountPaid, true, rate);
 }
 
 /** Re-derive the split for a stored expense (amount + optional ITC),

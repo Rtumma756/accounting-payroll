@@ -1,4 +1,4 @@
-import { uid } from "./types";
+import { isoLocalDate, uid } from "./types";
 
 /**
  * Client-side image handling for bill / invoice attachments.
@@ -140,6 +140,6 @@ export function makeAttachment(name: string, dataUrl: string) {
     id: uid("att"),
     name,
     dataUrl,
-    addedAt: new Date().toISOString().slice(0, 10),
+    addedAt: isoLocalDate(new Date()),
   };
 }

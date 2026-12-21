@@ -30,8 +30,8 @@ import type {
   Txn,
   Vendor,
 } from "@/lib/types";
-import { fmt, HST_RATE, round2, uid } from "@/lib/types";
-import { billTotals, calcTax, defaultTaxModeId, expenseSplit, hstFilingDue, invoiceTotals, ocrHstDefaults, safeAmount, storedExpenseSplit, storedHstOverride, taxModeById, TAX_MODES } from "@/lib/tax";
+import { fmt, HST_RATE, isoLocalDate, round2, uid } from "@/lib/types";
+import { billTotals, calcTax, defaultTaxModeId, expenseFormSplit, hstFilingDue, invoiceTotals, ocrHstDefaults, safeAmount, storedExpenseSplit, storedHstOverride, taxModeById, TAX_MODES } from "@/lib/tax";
 import { dataUrlBytes, formatBytes, makeAttachment, processImageFile } from "@/lib/attachments";
 import {
   parseBankCsv,
@@ -75,7 +75,7 @@ import {
   shouldOfferLegacyMigration,
   type EnteredAs,
 } from "@/lib/entry";
-import { reverseRefLines } from "@/lib/ledger";
+import { isPaymentLine, paymentRefFor, reverseRefLines } from "@/lib/ledger";
 import { emptyData } from "@/lib/seed";
 import { applyDraftDetails, applyOnboardingDraft, defaultDraft, isFreshBooks, localToday, BUSINESS_TYPES, PROVINCES } from "@/lib/onboarding";
 import {
@@ -102,6 +102,8 @@ import { grossFor, payRunTotals, refreshPayRun, remittanceDueDate, defaultAccoun
 import { resolveInvoiceRef } from "@/lib/deeplink";
 import {
   accountForExpenseCategory,
+  applyMappingProfile as applyMappingProfileToColumns,
+  mappingProfileEntries,
   detectRecurring,
   detectRecurringInvoices,
   findDuplicates,
@@ -892,6 +894,10 @@ export default function Home() {
   const enteredUserIdRef = useRef<string | null>(null);
   const profileRef = useRef<ProfileKey>(profile);
   const cloudTimer = useRef<number | null>(null);
+  /** Guest IndexedDB writes are serialised through this chain so a
+      save issued just before "Clear all data" cannot land after the
+      delete and resurrect the cleared books. */
+  const guestWriteRef = useRef<Promise<void>>(Promise.resolve());
   /* Which entry+profile the books were last loaded for, so token
      refreshes / re-renders never reload (and clobber edits), and a
      load sequence so a stale async load cannot land after the entry
@@ -1366,15 +1372,22 @@ export default function Home() {
       } else {
         // Guest entry (stored session ignored): wipe this profile's
         // guest books (IndexedDB + sessionStorage mirror) only — the
-        // account's cloud and browser copies are untouched.
+        // account's cloud and browser copies are untouched. AWAIT
+        // the delete (after any in-flight guest save) before
+        // claiming cleared: IndexedDB loads first, so a delete that
+        // had not landed — or silently failed — resurrected the old
+        // books on the next entry despite the wiped mirror. A failed
+        // delete now surfaces through the catch below instead.
+        const wipe = guestWriteRef.current
+          .catch(() => {})
+          .then(() => idbDeleteGuest(guestKey(profile)));
+        guestWriteRef.current = wipe.catch(() => {});
+        await wipe;
         try {
           sessionStorage.setItem(guestKey(profile), JSON.stringify(fresh));
         } catch {
           /* storage unavailable */
         }
-        void idbDeleteGuest(guestKey(profile)).catch(() => {
-          /* mirror already wiped above */
-        });
       }
       dataRef.current = fresh;
       setData(fresh);
@@ -1541,7 +1554,11 @@ export default function Home() {
     if (target?.kind === "session") {
       const raw = JSON.stringify(next);
       setGuestSaveStatus("saving");
-      void idbPutGuest(target.key, raw)
+      const write = guestWriteRef.current
+        .catch(() => {})
+        .then(() => idbPutGuest(target.key, raw));
+      guestWriteRef.current = write.catch(() => {});
+      void write
         .then(() => setGuestSaveStatus("saved"))
         .catch(() => {
           try {
@@ -1649,7 +1666,7 @@ export default function Home() {
       id: uid("inv"),
       number,
       date,
-      dueDate: due.toISOString().slice(0, 10),
+      dueDate: isoLocalDate(due),
       status: "Unpaid",
       sentAt: undefined,
       amountPaid: undefined,
@@ -1675,8 +1692,8 @@ export default function Home() {
     x.amountPaid = x.total;
     x.status = "Paid";
     postEntries(d2, [
-      { date: today, description: `Payment received — ${x.number}`, account: bankLabel(d2), debit: remaining, credit: 0, ref: x.number },
-      { date: today, description: `Payment received — ${x.number}`, account: receivablesLabel(d2), debit: 0, credit: remaining, ref: x.number },
+      { date: today, description: `Payment received — ${x.number}`, account: bankLabel(d2), debit: remaining, credit: 0, ref: paymentRefFor(x.number) },
+      { date: today, description: `Payment received — ${x.number}`, account: receivablesLabel(d2), debit: 0, credit: remaining, ref: paymentRefFor(x.number) },
     ]);
   };
   const openBills = useMemo(() => (data?.bills ?? []).filter((b) => b.status !== "Paid"), [data]);
@@ -1699,6 +1716,15 @@ export default function Home() {
       when Supabase is configured. Account entry (and local mode,
       where Supabase isn't configured) can save runs normally. */
   const payrollGuestBlocked = payrollGuestBlockedFor(enteredAs, supabaseConfigured);
+  /** Every pay-run mutation (Quick draft, advance, delete, guided
+      approve) goes through this gate — Quick draft and the list
+      Advance/Delete buttons used to bypass the guided modal's guest
+      block and save/advance/delete runs as a guest. */
+  const guardGuestPayroll = (): boolean => {
+    if (!payrollGuestBlocked) return false;
+    showToast("Guest mode can preview payroll as an estimate — sign in to save, advance or delete pay runs.", "info");
+    return true;
+  };
 
   const balanceByName = (name: string): number => balanceByNameLib(data?.accounts ?? [], ledger, name);
 
@@ -1903,8 +1929,21 @@ export default function Home() {
   // double-reversed on the second edit (invoice 100 -> 120 -> 130
   // left net AR 30). reverseRefLines nets ref + ref-REV per account
   // first — see lib/ledger.ts and tests/audit-fix.test.mjs.
-  const reverseRef = (d: AppData, ref: string, date: string, note: string) => {
-    d.ledger.push(...reverseRefLines(d.ledger, ref, date, note, () => uid("le")));
+  const reverseRef = (
+    d: AppData,
+    ref: string,
+    date: string,
+    note: string,
+    exclude?: (l: LedgerEntry) => boolean
+  ) => {
+    d.ledger.push(...reverseRefLines(d.ledger, ref, date, note, () => uid("le"), exclude));
+  };
+  /** Delete a document AND its payments: the document ref plus the
+      payment ref (legacy payments under the document number are
+      caught by the first reversal — no exclusion on delete). */
+  const reverseDocument = (d: AppData, number: string, date: string, note: string) => {
+    reverseRef(d, number, date, note);
+    reverseRef(d, paymentRefFor(number), date, note);
   };
 
   /** HST/GST return due dates (CRA rules, estimates): annual filers
@@ -2798,7 +2837,7 @@ export default function Home() {
                                 if (guardLocked(inv.date) || guardLocked(today)) return;
                                 update(
                                   (d2) => {
-                                    reverseRef(d2, inv.number, today, `delete invoice ${inv.number}`);
+                                    reverseDocument(d2, inv.number, today, `delete invoice ${inv.number}`);
                                     d2.invoices = d2.invoices.filter((i) => i.id !== inv.id);
                                   },
                                   `Invoice ${inv.number} deleted — ledger entries reversed.`,
@@ -2934,7 +2973,7 @@ export default function Home() {
                       <SortTh label="Date" k="date" sortKey={billSort.sortKey} sortDir={billSort.sortDir} onSort={billSort.toggleSort} className="col-phone-hide" />
                       <th className="col-phone-hide">Description</th>
                       <th className="text-end col-phone-hide">Subtotal</th>
-                      <th className="text-end col-phone-hide">HST 13%</th>
+                      <th className="text-end col-phone-hide">{provinceTaxMode.label}</th>
                       <SortTh label="Total" k="total" sortKey={billSort.sortKey} sortDir={billSort.sortDir} onSort={billSort.toggleSort} className="text-end" />
                       <th>Status</th>
                       <th className="col-action"></th>
@@ -2986,8 +3025,8 @@ export default function Home() {
                                       if (!x) return;
                                       x.status = "Paid";
                                       postEntries(d2, [
-                                        { date: today, description: `Bill paid — ${x.number}`, account: payablesLabel(d2), debit: x.total, credit: 0, ref: x.number },
-                                        { date: today, description: `Bill paid — ${x.number}`, account: bankLabel(d2), debit: 0, credit: x.total, ref: x.number },
+                                        { date: today, description: `Bill paid — ${x.number}`, account: payablesLabel(d2), debit: x.total, credit: 0, ref: paymentRefFor(x.number) },
+                                        { date: today, description: `Bill paid — ${x.number}`, account: bankLabel(d2), debit: 0, credit: x.total, ref: paymentRefFor(x.number) },
                                       ]);
                                     },
                                     `Bill ${b.number} paid — ${fmt(b.total)}.`
@@ -3005,7 +3044,7 @@ export default function Home() {
                                 if (guardLocked(b.date) || guardLocked(today)) return;
                                 update(
                                   (d2) => {
-                                    reverseRef(d2, b.number, today, `delete bill ${b.number}`);
+                                    reverseDocument(d2, b.number, today, `delete bill ${b.number}`);
                                     d2.bills = d2.bills.filter((i) => i.id !== b.id);
                                   },
                                   `Bill ${b.number} deleted — ledger entries reversed.`,
@@ -3085,7 +3124,7 @@ export default function Home() {
                           <br />
                           <small className="text-muted">
                             {dateLabel(e.date)} · {e.category} · {e.account}
-                            {(e.hst ?? 0) > 0 ? ` · incl. ${fmt(e.hst ?? 0)} HST (ITC)` : ""}
+                            {(e.hst ?? 0) > 0 ? ` · incl. ${fmt(e.hst ?? 0)} tax (ITC)` : ""}
                           </small>
                         </span>
                         <span className="text-nowrap">
@@ -3526,11 +3565,15 @@ export default function Home() {
                 <button
                   type="button"
                   className="btn btn-outline-secondary btn-sm"
-                  disabled={data.employees.length === 0}
-                  onClick={() =>
+                  disabled={data.employees.length === 0 || payrollGuestBlocked}
+                  onClick={() => {
+                    if (guardGuestPayroll()) return;
                     update((d2) => {
                       const n = d2.payRuns.length + 1;
-                      const stubs = d2.employees.map((e) => stubForAdjusted(e, {}, ytdForEmployee(e, d2.payRuns, today)));
+                      // One stub per employee id — duplicate employee
+                      // records must not double-withhold against caps.
+                      const uniqueEmployees = [...new Map(d2.employees.map((e) => [e.id, e])).values()];
+                      const stubs = uniqueEmployees.map((e) => stubForAdjusted(e, {}, ytdForEmployee(e, d2.payRuns, today)));
                       const gross = round2(stubs.reduce((s, x) => s + x.gross, 0));
                       const net = round2(stubs.reduce((s, x) => s + x.net, 0));
                       const totals = payRunTotals(stubs);
@@ -3547,13 +3590,16 @@ export default function Home() {
                         totalRemittance: totals.totalRemittance,
                         remittanceDue: remittanceDueDate(today),
                       });
-                    })
-                  }
+                    });
+                  }}
                 >
                   + Quick draft
                 </button>
                 {data.employees.length === 0 && (
                   <div className="text-muted small mt-1">Add an employee first to run payroll.</div>
+                )}
+                {payrollGuestBlocked && (
+                  <div className="text-muted small mt-1">Guest mode is preview-only for payroll — sign in to save, advance or delete pay runs.</div>
                 )}
               </div>
             </div>
@@ -3588,7 +3634,9 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-success"
+                            disabled={payrollGuestBlocked}
                             onClick={() => {
+                              if (guardGuestPayroll()) return;
                               // Period lock gates only the posting of a
                               // pay run dated in a locked period — the
                               // payroll calculation itself is untouched.
@@ -3711,8 +3759,12 @@ export default function Home() {
                           <button
                             type="button"
                             className="btn btn-sm btn-outline-danger"
+                            disabled={payrollGuestBlocked}
                             aria-label={`Delete pay run ${run.period}`}
-                            onClick={() => update((d2) => { d2.payRuns = d2.payRuns.filter((x) => x.id !== run.id); })}
+                            onClick={() => {
+                              if (guardGuestPayroll()) return;
+                              update((d2) => { d2.payRuns = d2.payRuns.filter((x) => x.id !== run.id); });
+                            }}
                           >
                             Delete
                           </button>
@@ -4492,7 +4544,7 @@ export default function Home() {
                                   update((d2) => {
                                     const template = d2.invoices.find((i) => i.id === r.templateInvoiceId);
                                     if (template) createInvoiceFromTemplate(d2, template, r.nextDate);
-                                  }, `Invoice ${number} created for ${r.customerName} — ${fmt(r.amount)}, due ${dateLabel(due.toISOString().slice(0, 10))}.`);
+                                  }, `Invoice ${number} created for ${r.customerName} — ${fmt(r.amount)}, due ${dateLabel(isoLocalDate(due))}.`);
                                 }}
                               >
                                 Create next invoice
@@ -5832,13 +5884,33 @@ export default function Home() {
             if (modal.id) {
               const old = data.invoices.find((i) => i.id === modal.id);
               if (old && guardLocked(old.date)) return;
+              // Never edit a partially-paid invoice below what was
+              // already received — the payment is real cash in the
+              // bank; a smaller total would strand it.
+              if (old && (old.amountPaid ?? 0) > vals.total + 0.005) {
+                showToast(
+                  `${old.number} already has ${fmt(old.amountPaid ?? 0)} paid against it — its total can't go below that.`,
+                  "danger"
+                );
+                return;
+              }
             }
             update((d2) => {
               if (modal.id) {
                 const old = d2.invoices.find((i) => i.id === modal.id);
                 if (!old) return;
-                reverseRef(d2, old.number, today, `edit invoice ${old.number}`);
-                const next: Invoice = { ...old, ...vals };
+                // Exclude payment legs: payments carry their own ref
+                // now, and legacy same-ref payments are excluded by
+                // description — an edit must never erase cash received.
+                reverseRef(d2, old.number, today, `edit invoice ${old.number}`, isPaymentLine);
+                const next: Invoice = {
+                  ...old,
+                  ...vals,
+                  status:
+                    (old.amountPaid ?? 0) > 0 && (old.amountPaid ?? 0) >= vals.total - 0.005
+                      ? "Paid"
+                      : "Unpaid",
+                };
                 d2.invoices = d2.invoices.map((i) => (i.id === modal.id ? next : i));
                 const custName = d2.customers.find((c) => c.id === next.customerId)?.name ?? "";
                 postEntries(d2, [
@@ -5881,8 +5953,8 @@ export default function Home() {
                     x.amountPaid = paid;
                     if (paid >= x.total - 0.005) x.status = "Paid";
                     postEntries(d2, [
-                      { date: payDate, description: `Payment received — ${x.number}`, account: bankLabel(d2), debit: amount, credit: 0, ref: x.number },
-                      { date: payDate, description: `Payment received — ${x.number}`, account: receivablesLabel(d2), debit: 0, credit: amount, ref: x.number },
+                      { date: payDate, description: `Payment received — ${x.number}`, account: bankLabel(d2), debit: amount, credit: 0, ref: paymentRefFor(x.number) },
+                      { date: payDate, description: `Payment received — ${x.number}`, account: receivablesLabel(d2), debit: 0, credit: amount, ref: paymentRefFor(x.number) },
                     ]);
                   },
                   `Payment of ${fmt(amount)} recorded against ${payInvoice.number}.`
@@ -5916,7 +5988,7 @@ export default function Home() {
               if (modal.id) {
                 const old = d2.bills.find((b) => b.id === modal.id);
                 if (!old) return;
-                reverseRef(d2, old.number, today, `edit bill ${old.number}`);
+                reverseRef(d2, old.number, today, `edit bill ${old.number}`, isPaymentLine);
                 const next: Bill = { ...old, ...vals };
                 d2.bills = d2.bills.map((b) => (b.id === modal.id ? next : b));
                 const vendName = d2.vendors.find((v) => v.id === next.vendorId)?.name ?? "";
@@ -6202,6 +6274,7 @@ export default function Home() {
         guestBlocked={payrollGuestBlocked}
         onClose={() => setModal(null)}
         onApprove={(stubsIn, period, date) => {
+          if (guardGuestPayroll()) return;
           // Same stale gate as list runs: recompute against the
           // current Approved/Paid YTD before saving as Approved.
           const refresh = refreshPayRun(
@@ -6290,8 +6363,8 @@ export default function Home() {
                 ]);
                 if (c.status === "Paid") {
                   postEntries(d2, [
-                    { date: next.date, description: `Payment received — ${next.number}`, account: bankLabel(d2), debit: next.total, credit: 0, ref: next.number },
-                    { date: next.date, description: `Payment received — ${next.number}`, account: receivablesLabel(d2), debit: 0, credit: next.total, ref: next.number },
+                    { date: next.date, description: `Payment received — ${next.number}`, account: bankLabel(d2), debit: next.total, credit: 0, ref: paymentRefFor(next.number) },
+                    { date: next.date, description: `Payment received — ${next.number}`, account: receivablesLabel(d2), debit: 0, credit: next.total, ref: paymentRefFor(next.number) },
                   ]);
                 }
               } else if (c.kind === "bill") {
@@ -6317,8 +6390,8 @@ export default function Home() {
                 ]);
                 if (c.status === "Paid") {
                   postEntries(d2, [
-                    { date: next.date, description: `Bill paid — ${next.number}`, account: payablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
-                    { date: next.date, description: `Bill paid — ${next.number}`, account: bankLabel(d2), debit: 0, credit: next.total, ref: next.number },
+                    { date: next.date, description: `Bill paid — ${next.number}`, account: payablesLabel(d2), debit: next.total, credit: 0, ref: paymentRefFor(next.number) },
+                    { date: next.date, description: `Bill paid — ${next.number}`, account: bankLabel(d2), debit: 0, credit: next.total, ref: paymentRefFor(next.number) },
                   ]);
                 }
               } else {
@@ -6950,13 +7023,15 @@ function OcrReviewModal({
   const taxRate = defaultTaxRate ?? HST_RATE;
   const lineTotals = invoiceTotals(lines, null, taxRate);
   const effSubtotal = isBill ? parseFloat(subtotalStr) || 0 : lineTotals.subtotal;
-  /* Expense receipts: saved at the receipt total, no tax split here
-     (the expense form's opt-in ITC split decides afterwards).
-     Bills/invoices: exact document tax when kept as an override,
-     else the province rate on taxable lines / when HST applies —
-     a document showing no tax never gains a forced charge. */
+  /* Expense receipts: saved at the receipt total, with the tax the
+     receipt actually shows carried as the exact ITC (the checkbox
+     below opts out; editing the total recalculates at the province
+     rate). This used to hard-code $0, silently dropping the OCR'd
+     HST. Bills/invoices: exact document tax when kept as an
+     override, else the province rate on taxable lines / when tax
+     applies — a document showing no tax never gains a forced charge. */
   const hstCalc = isExpense
-    ? 0
+    ? expenseFormSplit(parseFloat(subtotalStr) || 0, hstApplies, hstOverride, taxRate).hst
     : isBill
       ? billTotals(effSubtotal, hstApplies, hstOverride, taxRate).hst
       : invoiceTotals(lines, hstOverride, taxRate).hst;
@@ -7067,16 +7142,24 @@ function OcrReviewModal({
                   <label className="form-label" htmlFor="ocr-subtotal">Subtotal (before tax) <ConfBadge c={parsed.subtotal.confidence} /></label>
                   <input id="ocr-subtotal" type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => { setSubtotalStr(e.target.value); setHstOverride(null); }} />
                 </div>
+                <div className="col-md-6 d-flex align-items-end">
+                  <div className="form-check mb-2">
+                    <input type="checkbox" className="form-check-input" id="ocr-tax-applies" checked={hstApplies} onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); }} />
+                    <label className="form-check-label" htmlFor="ocr-tax-applies">Tax applies ({defaultTaxLabel ?? "HST 13%"}) — untick if none was charged</label>
+                  </div>
+                </div>
+                </>
               ) : isExpense ? (
+                <>
                 <div className="col-md-6">
                   <label className="form-label" htmlFor="ocr-total">Total on the receipt <ConfBadge c={parsed.total.confidence} /></label>
-                  <input id="ocr-total" type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => setSubtotalStr(e.target.value)} />
-                  <small className="text-muted">The full amount paid — saved as the expense, no tax split.</small>
+                  <input id="ocr-total" type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => { setSubtotalStr(e.target.value); setHstOverride(null); }} />
+                  <small className="text-muted">The full amount paid — saved as the expense total, with the tax below split out as its input tax credit.</small>
                 </div>
                 <div className="col-md-6 d-flex align-items-end">
                   <div className="form-check mb-2">
-                    <input type="checkbox" className="form-check-input" id="ocr-bill-hst" checked={hstApplies} onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); }} />
-                    <label className="form-check-label" htmlFor="ocr-bill-hst">HST applies (13%) — untick if none was charged</label>
+                    <input type="checkbox" className="form-check-input" id="ocr-tax-applies" checked={hstApplies} onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); }} />
+                    <label className="form-check-label" htmlFor="ocr-tax-applies">Amount includes tax ({defaultTaxLabel ?? "HST 13%"}) — untick if none was charged</label>
                   </div>
                 </div>
                 </>
@@ -7123,12 +7206,10 @@ function OcrReviewModal({
             <div className="card mt-3">
               <div className="card-body py-2">
                 {!isExpense && <div className="d-flex justify-content-between"><span>Subtotal</span><strong>{fmt(effSubtotal)}</strong></div>}
-                {!isExpense && (
-                  <div className="d-flex justify-content-between">
-                    <span>{hstOverride !== null ? "Tax (exact amount from the document)" : isBill ? `Tax (${defaultTaxLabel ?? "HST 13%"} if it applies)` : `Tax (${defaultTaxLabel ?? "HST 13%"} on taxable lines only)`}</span>
-                    <strong>{fmt(hstCalc)}</strong>
-                  </div>
-                )}
+                <div className="d-flex justify-content-between">
+                  <span>{hstOverride !== null ? "Tax (exact amount from the document)" : isExpense ? `Tax included above (${defaultTaxLabel ?? "HST 13%"}, input tax credit)` : isBill ? `Tax (${defaultTaxLabel ?? "HST 13%"} if it applies)` : `Tax (${defaultTaxLabel ?? "HST 13%"} on taxable lines only)`}</span>
+                  <strong>{fmt(hstCalc)}</strong>
+                </div>
                 <div className="d-flex justify-content-between border-top pt-1"><span>{isExpense ? "Total on the receipt — this is what will be saved" : "Total — this is what will be saved"}</span><strong>{fmt(totalCalc)}</strong></div>
                 {parsed.total.value > 0 && (
                   <small className={ocrTotalMismatch ? "text-warning d-block" : "text-muted d-block"}>
@@ -7139,7 +7220,7 @@ function OcrReviewModal({
                 )}
                 {hstOverride !== null && (
                   <small className="text-muted d-block">
-                    Keeping the document&apos;s exact HST of {fmt(hstOverride)} (not a flat 13%). Changing an amount, quantity or HST tick recalculates at 13%.
+                    Keeping the document&apos;s exact tax of {fmt(hstOverride)}. Changing an amount, quantity or tax tick recalculates at {defaultTaxLabel ?? "HST 13%"}.
                   </small>
                 )}
                 {parsed.hst.value <= 0 && (
@@ -7332,22 +7413,15 @@ function StatementImportModal({
     setRows(toEditRows(bankCsvRowsWithMapping(rawCsv, next, delimiter, hasHeader)));
   };
 
-  /** Saved column-mapping profiles: apply one by header name (the
-      same bank exports the same headers every month), or save the
-      current mapping under a name for next time. A role claimed by
-      two headers keeps the first and ignores the second, the same
-      rule the per-column picker enforces. */
+  /** Saved column-mapping profiles: apply one by header name AND
+      occurrence (the same bank exports the same headers every
+      month — including duplicate headers like two "Amount"
+      columns), or save the current mapping under a name for next
+      time. See lib/automation.ts mappingProfileEntries /
+      applyMappingProfile. */
   const [profileName, setProfileName] = useState("");
   const applyMappingProfile = (profile: ColumnMappingProfile) => {
-    const byHeader = new Map(profile.mapping.map((m) => [m.header.trim().toLowerCase(), m.role]));
-    const seen = new Set<CsvColumn["role"]>();
-    const next = columns.map((c) => {
-      const role = byHeader.get(c.header.trim().toLowerCase());
-      if (!role) return c;
-      if (role === "ignore" || seen.has(role)) return { ...c, role: "ignore" as const };
-      seen.add(role);
-      return { ...c, role };
-    });
+    const next = applyMappingProfileToColumns(columns, profile);
     setColumns(next);
     setRows(toEditRows(bankCsvRowsWithMapping(rawCsv, next, delimiter, hasHeader)));
   };
@@ -7356,7 +7430,7 @@ function StatementImportModal({
     onSaveMappingProfile({
       id: uid("cmp"),
       name,
-      mapping: columns.map((c) => ({ header: c.header, role: c.role })),
+      mapping: mappingProfileEntries(columns),
     });
     setProfileName("");
   };
@@ -7627,17 +7701,23 @@ function PayrollRunModal({
   onClose: () => void;
   onApprove: (stubs: PayStub[], period: string, date: string) => void;
 }) {
+  // One stub per employee id — duplicate employee records must not
+  // create duplicate stubs double-withholding against the caps.
+  const uniqueEmployees = useMemo(
+    () => [...new Map(employees.map((e) => [e.id, e])).values()],
+    [employees]
+  );
   const [step, setStep] = useState<0 | 1 | 2>(0);
   const [period, setPeriod] = useState(() => new Date().toLocaleDateString("en-CA", { month: "long", year: "numeric" }));
   const [payDate, setPayDate] = useState(today);
-  const [included, setIncluded] = useState<string[]>(() => employees.map((e) => e.id));
+  const [included, setIncluded] = useState<string[]>(() => uniqueEmployees.map((e) => e.id));
   const [adj, setAdj] = useState<Record<string, { hours: number; bonus: number }>>(() =>
-    Object.fromEntries(employees.map((e) => [e.id, { hours: e.hours, bonus: 0 }]))
+    Object.fromEntries(uniqueEmployees.map((e) => [e.id, { hours: e.hours, bonus: 0 }]))
   );
   const setOne = (id: string, patch: Partial<{ hours: number; bonus: number }>) =>
     setAdj((a) => ({ ...a, [id]: { ...a[id], ...patch } }));
 
-  const chosen = employees.filter((e) => included.includes(e.id));
+  const chosen = uniqueEmployees.filter((e) => included.includes(e.id));
   const stubs = useMemo(
     () =>
       chosen.map((e) =>
@@ -7678,7 +7758,7 @@ function PayrollRunModal({
               </div>
             </div>
             <div className="list-group">
-              {employees.map((e) => (
+              {uniqueEmployees.map((e) => (
                 <label key={e.id} className="list-group-item d-flex justify-content-between align-items-center">
                   <span>
                     <input
@@ -9571,6 +9651,12 @@ function InvoiceForm({
       setErr("Every line needs a description, quantity and rate.");
       return;
     }
+    if ((initial?.amountPaid ?? 0) > total + 0.005) {
+      setErr(
+        `Already paid ${fmt(initial?.amountPaid ?? 0)} against this invoice — its total can't go below that. Raise the total, or delete the invoice to reverse it and the payment.`
+      );
+      return;
+    }
     const d = date || localToday();
     onSave({ customerId, date: d, dueDate: dueDate || d, lines, subtotal, hst, total, taxMode: taxMode.id, taxLabel: taxMode.label, taxRate: taxMode.totalRate, attachments });
   };
@@ -9594,6 +9680,12 @@ function InvoiceForm({
       {locked && (
         <div className="alert alert-warning">
           This invoice is already paid, so its amounts are locked. Delete it to reverse it, then create a new one.
+        </div>
+      )}
+      {!locked && (initial?.amountPaid ?? 0) > 0 && (
+        <div className="alert alert-info">
+          {fmt(initial?.amountPaid ?? 0)} has already been paid against this invoice. Editing keeps that
+          payment in the bank — the total just can&apos;t go below the amount paid.
         </div>
       )}
       <div className="row">
@@ -9687,7 +9779,7 @@ function InvoiceForm({
                 type="checkbox"
                 className="form-check-input"
                 id={`inv-line-hst-${i}`}
-                checked={l.taxable !== false}
+                checked={l.taxable !== false && (l.tax ?? "taxable") === "taxable"}
                 onChange={(e) => setLine(i, { taxable: e.target.checked })}
                 disabled={locked}
               />
@@ -9885,7 +9977,8 @@ function BillForm({
   initial?: Bill;
   vendors: Vendor[];
   expenseAccounts: string[];
-  /** Business province — the OCR review's tax recalculation defaults from it. */
+  /** Business province — the bill's ITC rate and the OCR review's
+      tax recalculation default from it (was hardcoded Ontario 13%). */
   province?: string;
   onSave: (v: Omit<Bill, "id" | "number" | "status">) => void;
   onClose: () => void;
@@ -9897,11 +9990,13 @@ function BillForm({
   const [description, setDescription] = useState(initial?.description ?? "");
   const [subtotal, setSubtotal] = useState(initial ? String(initial.subtotal) : "");
   const [hstApplies, setHstApplies] = useState(initial ? initial.hst > 0 : true);
-  // Exact HST from the source document/record (OCR/import) — wins
-  // over 13% until the amount or HST-applies choice changes. Seeded
-  // from the stored bill so editing a partial-HST bill keeps it.
+  const taxMode = taxModeById(defaultTaxModeId(province));
+  // Exact tax from the source document/record (OCR/import) — wins
+  // over the province rate until the amount or tax-applies choice
+  // changes. Seeded from the stored bill so editing a partial-tax
+  // bill keeps its exact ITC.
   const [hstOverride, setHstOverride] = useState<number | null>(
-    initial ? storedHstOverride(initial.hst, billTotals(initial.subtotal, initial.hst > 0).hst) : null
+    initial ? storedHstOverride(initial.hst, billTotals(initial.subtotal, initial.hst > 0, null, taxMode.totalRate).hst) : null
   );
   const [expenseAccount, setExpenseAccount] = useState(initial?.expenseAccount ?? expenseAccounts[0] ?? "");
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
@@ -9940,13 +10035,13 @@ function BillForm({
     setDescription(apply.description);
     setSubtotal(String(apply.subtotal));
     setHstApplies(apply.hst > 0);
-    setHstOverride(storedHstOverride(apply.hst, billTotals(apply.subtotal, apply.hst > 0).hst));
+    setHstOverride(storedHstOverride(apply.hst, billTotals(apply.subtotal, apply.hst > 0, null, taxMode.totalRate).hst));
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
   };
   const locked = initial?.status === "Paid";
   const sub = parseFloat(subtotal) || 0;
-  const hst = billTotals(sub, hstApplies, hstOverride).hst;
+  const hst = billTotals(sub, hstApplies, hstOverride, taxMode.totalRate).hst;
   const total = round2(sub + hst);
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -10023,7 +10118,7 @@ function BillForm({
       <F label="Description *">
         <input className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} disabled={locked} />
       </F>
-      <F label="Amount before HST (CAD)">
+      <F label="Amount before tax (CAD)">
         <input type="number" min="0" step="0.01" className="form-control" value={subtotal} onChange={(e) => { setSubtotal(e.target.value); setHstOverride(null); }} disabled={locked} />
       </F>
       <div className="form-check mb-3">
@@ -10036,13 +10131,13 @@ function BillForm({
           disabled={locked}
         />
         <label className="form-check-label" htmlFor="bill-hst-applies">
-          HST was charged (13%) — untick for a zero-rated/exempt purchase (no ITC)
+          Tax was charged ({taxMode.label}) — untick for a zero-rated/exempt purchase (no ITC)
         </label>
       </div>
       <div className="card mb-3">
         <div className="card-body py-2">
           <div className="d-flex justify-content-between">
-            <span>HST {hstOverride !== null ? "(exact amount from the source record, input tax credit)" : hstApplies ? "(13%, input tax credit)" : "(none charged)"}</span>
+            <span>Tax {hstOverride !== null ? "(exact amount from the source record, input tax credit)" : hstApplies ? `(${taxMode.label}, input tax credit)` : "(none charged)"}</span>
             <strong>{fmt(hst)}</strong>
           </div>
           <div className="d-flex justify-content-between border-top pt-1">
@@ -10051,7 +10146,7 @@ function BillForm({
           </div>
           {hstOverride !== null && (
             <small className="text-muted">
-              Keeping the stored exact HST of {fmt(hstOverride)} from the imported/OCR record. Changing the amount or the HST tick recalculates at 13%.
+              Keeping the stored exact tax of {fmt(hstOverride)} from the imported/OCR record. Changing the amount or the tax tick recalculates at {taxMode.label}.
             </small>
           )}
         </div>
@@ -10093,7 +10188,8 @@ function ExpenseForm({
   /** Vendors — the receipt's vendor fills the description and, when
       the vendor has a default account, the account and category. */
   vendors: Vendor[];
-  /** Business province — the OCR review's tax recalculation defaults from it. */
+  /** Business province — the ITC split rate and the OCR review's
+      tax recalculation default from it (was hardcoded Ontario 13%). */
   province?: string;
   onSave: (v: Omit<Expense, "id">) => void;
   onClose: () => void;
@@ -10104,6 +10200,13 @@ function ExpenseForm({
   const [category, setCategory] = useState(initial?.category ?? "");
   const [amount, setAmount] = useState(initial ? String(initial.amount) : "");
   const [hstIncluded, setHstIncluded] = useState((initial?.hst ?? 0) > 0);
+  const taxMode = taxModeById(defaultTaxModeId(province));
+  // Exact ITC already stored on the record (or read by OCR) — kept
+  // until the amount or the tax tick changes, so editing only the
+  // description never rewrites a partial/exact ITC at the rate.
+  const [exactHst, setExactHst] = useState<number | null>(
+    initial && (initial.hst ?? 0) > 0 ? initial.hst ?? null : null
+  );
   const [account, setAccount] = useState(initial?.account ?? expenseAccounts[0] ?? "");
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
@@ -10164,6 +10267,10 @@ function ExpenseForm({
     setDate(apply.date);
     setDescription(apply.description);
     setAmount(String(apply.total));
+    // Carry the receipt's tax as the exact ITC — OCR used to drop
+    // it here, so the split was lost (or recomputed at 13%).
+    setHstIncluded(apply.hst > 0);
+    setExactHst(apply.hst > 0 ? apply.hst : null);
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
   };
@@ -10179,13 +10286,13 @@ function ExpenseForm({
       return;
     }
     const d = date || localToday();
-    const split = expenseSplit(amt, hstIncluded);
+    const split = expenseFormSplit(amt, hstIncluded, exactHst, taxMode.totalRate);
     onSave({
       date: d, description: description.trim(), category: category.trim(),
       amount: split.amount, account, hst: split.hst > 0 ? split.hst : undefined, attachments,
     });
   };
-  const splitPreview = expenseSplit(parseFloat(amount) || 0, hstIncluded);
+  const splitPreview = expenseFormSplit(parseFloat(amount) || 0, hstIncluded, exactHst, taxMode.totalRate);
   return (
     <>
     <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
@@ -10200,7 +10307,7 @@ function ExpenseForm({
         </div>
         <div className="col-md-6">
           <F label="Amount paid (CAD, total)">
-            <input type="number" min="0" step="0.01" className="form-control" value={amount} onChange={(e) => setAmount(e.target.value)} />
+            <input type="number" min="0" step="0.01" className="form-control" value={amount} onChange={(e) => { setAmount(e.target.value); setExactHst(null); }} />
           </F>
         </div>
       </div>
@@ -10223,15 +10330,15 @@ function ExpenseForm({
         </div>
       </div>
       <div className="form-check mb-2">
-        <input type="checkbox" className="form-check-input" id="exp-hst-included" checked={hstIncluded} onChange={(e) => setHstIncluded(e.target.checked)} />
+        <input type="checkbox" className="form-check-input" id="exp-hst-included" checked={hstIncluded} onChange={(e) => { setHstIncluded(e.target.checked); setExactHst(null); }} />
         <label className="form-check-label" htmlFor="exp-hst-included">
-          Amount includes HST (13%) — split out the input tax credit
+          Amount includes tax ({taxMode.label}) — split out the input tax credit
         </label>
       </div>
       {hstIncluded && splitPreview.amount > 0 && (
         <p className="text-muted small">
-          {fmt(splitPreview.amount)} paid = {fmt(splitPreview.net)} expense + {fmt(splitPreview.hst)} HST
-          receivable (ITC). Only tick this when the receipt shows HST you can claim.
+          {fmt(splitPreview.amount)} paid = {fmt(splitPreview.net)} expense + {fmt(splitPreview.hst)} tax
+          receivable (ITC){exactHst !== null ? " — the exact tax from the receipt/record" : ""}. Only tick this when the receipt shows tax you can claim.
         </p>
       )}
       <p className="text-muted small mb-2">Attach a receipt photo — the app reads the date, vendor and total for you, and the photo stays with the expense.</p>

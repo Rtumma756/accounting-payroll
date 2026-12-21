@@ -26,9 +26,23 @@ never claimed verified from a desktop check.
 
 ## Proven-good (regression-covered)
 Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
-+ `tests/guest-rpc.test.mjs` + `tests/tax-payroll.test.mjs`:
++ `tests/guest-rpc.test.mjs` + `tests/tax-payroll.test.mjs`
++ `tests/qa-fix-round.test.mjs`:
 - Ledger edit-twice: invoice 100 → 120 → 130 nets AR 130 (no
   double-reversal); delete-after-edit zeroes; re-reverse is a no-op.
+- QA fix round (Dec 20): payments post under their own `…-PAY` ref and
+  edit reversals exclude payment legs (incl. legacy same-ref), so
+  editing after a partial payment never erases cash received; delete
+  reverses document + payment; an invoice total can't be edited below
+  amountPaid. Guest payroll gate covers Quick draft, every advance and
+  delete (not just the guided modal). Bill/expense ITC splits at the
+  business province's rate; exact ITC from OCR/records is preserved on
+  edit; OCR expense tax is carried as the exact ITC (never dropped to
+  $0). suggestCategory is kind-aware (income never gets an expense
+  account/category). Saved bank mappings match duplicate headers by
+  occurrence. Guest clear awaits the IndexedDB delete (writes
+  serialised); duplicate stubs share CPP/EI caps; date-only values are
+  timezone-safe; a zero-rated line's Tax-applies box reads unchecked.
 - Cloud pagination: loads past PostgREST's 1,000-row cap; refuses an
   incomplete copy (exact-count mismatch) so a save can't delete rows.
 - Seed HST identity: ledger HST Payable = Σ invoice HST, ITC = Σ bill

@@ -245,7 +245,16 @@ export interface LearnedRule {
 export interface ColumnMappingProfile {
   id: string;
   name: string;
-  mapping: { header: string; role: "date" | "description" | "amount" | "debit" | "credit" | "ignore" }[];
+  mapping: {
+    header: string;
+    role: "date" | "description" | "amount" | "debit" | "credit" | "ignore";
+    /** Which occurrence of this header (0-based) the role belongs to —
+        a bank file can carry two "Amount" columns (debit + credit);
+        header name alone cannot tell them apart. Undefined on profiles
+        saved before this field: occurrence is then derived from the
+        entry's order among same-header entries. */
+    occurrence?: number;
+  }[];
 }
 
 export interface Customer {
@@ -634,6 +643,15 @@ export function fmt(n: number): string {
   const v = round2(n);
   const sign = v < 0 ? "-" : "";
   return sign + "$" + Math.abs(v).toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/** YYYY-MM-DD in the USER's local timezone. `toISOString()` is UTC:
+    a local-midnight date (due date +30 days, remittance 15th) read
+    back through UTC lands a day early east of Greenwich and "today"
+    lands a day late in the evening west of it. Every date-only
+    value in the books goes through here (or localToday). */
+export function isoLocalDate(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 export function uid(prefix: string): string {

@@ -11,7 +11,7 @@ import type {
   OnboardingDraft,
   ProfileKey,
 } from "@/lib/types";
-import { uid } from "@/lib/types";
+import { isoLocalDate, uid } from "@/lib/types";
 import {
   ASSET_TYPES,
   BUSINESS_TYPES,
@@ -548,7 +548,7 @@ export function IncorporationDocsEditor({
         const doc: IncorporationDoc = {
           id: uid("doc"),
           name: file.name,
-          addedAt: new Date().toISOString().slice(0, 10),
+          addedAt: isoLocalDate(new Date()),
         };
         if (userId && supabase) {
           doc.storagePath = await uploadProfileDoc(supabase, userId, "company", doc, dataUrl);

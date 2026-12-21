@@ -15,6 +15,7 @@ import type {
   Vendor,
 } from "./types";
 import { HST_RATE, round2, uid } from "./types";
+import { paymentRefFor } from "./ledger";
 import { assignChartCodes, buildChartPicks, qbTypeFor } from "./onboarding";
 
 /* ---------- Canadian payroll estimates (2026, CRA T4032-ON) ----------
@@ -255,8 +256,12 @@ export function employerShare(stub: Pick<PayStub, "cpp" | "cpp2" | "ei">): { emp
     own remitter type — quarterly and accelerated thresholds differ). */
 export function remittanceDueDate(payDate: string): string {
   const [y, m] = payDate.split("-").map(Number);
-  const d = new Date(y, m, 15); // month m (0-based) = the month after
-  return d.toISOString().slice(0, 10);
+  // Pure calendar math on the ISO parts — a local-midnight Date read
+  // back through toISOString() (UTC) lands on the 14th east of
+  // Greenwich. The 15th is the 15th in every timezone.
+  const ny = m === 12 ? y + 1 : y;
+  const nm = m === 12 ? 1 : m + 1;
+  return `${ny}-${String(nm).padStart(2, "0")}-15`;
 }
 
 /** Totals for a set of stubs: employee deductions, employer share, and
@@ -451,12 +456,27 @@ export function refreshPayRun(run: PayRun, employees: Employee[], payRuns: PayRu
   const changed: PayRunRefreshChange[] = [];
   const breaches: string[] = [];
   const year = (run.date || "").slice(0, 4);
+  // Duplicate stubs for one employee in the SAME run (duplicate
+  // employee records / a legacy run) must share the annual caps:
+  // each stub used to recompute against the same prior YTD, so two
+  // stubs could each withhold up to the full CPP/EI maximum.
+  // Accumulate within-run YTD per employee as stubs are refreshed.
+  const withinRun = new Map<string, { ytdGross: number; ytdCpp: number; ytdCpp2: number; ytdEi: number }>();
   const stubs = (run.stubs ?? []).map((stub) => {
     const emp = (employees ?? []).find((e) => e.id === stub.employeeId);
     let ytd: { ytdGross: number; ytdCpp: number; ytdCpp2: number; ytdEi: number };
     let after: PayStub;
+    const priorInRun = withinRun.get(stub.employeeId);
     if (emp) {
       ytd = ytdForEmployee(emp, payRuns, run.date, { excludeRunId: run.id, allYear: true });
+      if (priorInRun) {
+        ytd = {
+          ytdGross: round2(ytd.ytdGross + priorInRun.ytdGross),
+          ytdCpp: round2(ytd.ytdCpp + priorInRun.ytdCpp),
+          ytdCpp2: round2(ytd.ytdCpp2 + priorInRun.ytdCpp2),
+          ytdEi: round2(ytd.ytdEi + priorInRun.ytdEi),
+        };
+      }
       after = stubForGross(emp, stub.gross, { hours: stub.hoursWorked, bonus: stub.bonus }, ytd);
     } else {
       // Employee deleted since drafting: no settings to recompute
@@ -474,6 +494,12 @@ export function refreshPayRun(run: PayRun, employees: Employee[], payRuns: PayRu
           ytd.ytdCpp2 += clean(s.cpp2);
           ytd.ytdEi += clean(s.ei);
         }
+      }
+      if (priorInRun) {
+        ytd.ytdGross = round2(ytd.ytdGross + priorInRun.ytdGross);
+        ytd.ytdCpp = round2(ytd.ytdCpp + priorInRun.ytdCpp);
+        ytd.ytdCpp2 = round2(ytd.ytdCpp2 + priorInRun.ytdCpp2);
+        ytd.ytdEi = round2(ytd.ytdEi + priorInRun.ytdEi);
       }
       const cpp = round2(Math.min(clean(stub.cpp), Math.max(0, CPP_MAX - ytd.ytdCpp)));
       const cpp2 = round2(Math.min(clean(stub.cpp2), Math.max(0, CPP2_MAX - ytd.ytdCpp2)));
@@ -509,6 +535,12 @@ export function refreshPayRun(run: PayRun, employees: Employee[], payRuns: PayRu
         );
       }
     }
+    withinRun.set(stub.employeeId, {
+      ytdGross: round2((priorInRun?.ytdGross ?? 0) + clean(after.gross)),
+      ytdCpp: round2((priorInRun?.ytdCpp ?? 0) + clean(after.cpp)),
+      ytdCpp2: round2((priorInRun?.ytdCpp2 ?? 0) + clean(after.cpp2)),
+      ytdEi: round2((priorInRun?.ytdEi ?? 0) + clean(after.ei)),
+    });
     const moved = (["cpp", "ei", "fedTax", "provTax", "net"] as const).some(
       (k) => Math.abs(clean(after[k]) - clean(stub[k])) > 0.005
     ) || Math.abs(clean(after.cpp2) - clean(stub.cpp2)) > 0.005;
@@ -730,8 +762,8 @@ export function seedCompany(): AppData {
     post(i.date, `Invoice ${i.number} — ${cust}`, revAcct, 0, i.subtotal, i.number);
     post(i.date, `Invoice ${i.number} — ${cust}`, "2100 HST Payable", 0, i.hst, i.number);
     if (i.status === "Paid") {
-      post(i.date, `Payment received — ${i.number}`, "1000 Cash — Bank", i.total, 0, i.number);
-      post(i.date, `Payment received — ${i.number}`, "1100 Accounts Receivable", 0, i.total, i.number);
+      post(i.date, `Payment received — ${i.number}`, "1000 Cash — Bank", i.total, 0, paymentRefFor(i.number));
+      post(i.date, `Payment received — ${i.number}`, "1100 Accounts Receivable", 0, i.total, paymentRefFor(i.number));
     }
   }
   for (const b of bills) {
@@ -740,8 +772,8 @@ export function seedCompany(): AppData {
     post(b.date, `Bill ${b.number} — ${vend}`, "1200 HST Receivable (ITC)", b.hst, 0, b.number);
     post(b.date, `Bill ${b.number} — ${vend}`, "2000 Accounts Payable", 0, b.total, b.number);
     if (b.status === "Paid") {
-      post(b.date, `Bill paid — ${b.number}`, "2000 Accounts Payable", b.total, 0, b.number);
-      post(b.date, `Bill paid — ${b.number}`, "1000 Cash — Bank", 0, b.total, b.number);
+      post(b.date, `Bill paid — ${b.number}`, "2000 Accounts Payable", b.total, 0, paymentRefFor(b.number));
+      post(b.date, `Bill paid — ${b.number}`, "1000 Cash — Bank", 0, b.total, paymentRefFor(b.number));
     }
   }
   for (const e of expenses) {

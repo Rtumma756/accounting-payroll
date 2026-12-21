@@ -18,7 +18,7 @@
  *    lower — the user still confirms the match).
  */
 import { parseDateToken, type ParsedStatementRow } from "./extract";
-import { round2, type Account, type Invoice, type LearnedRule, type Vendor } from "./types";
+import { isoLocalDate, round2, type Account, type ColumnMappingProfile, type Invoice, type LearnedRule, type Vendor } from "./types";
 
 /* ---------------- shared text helpers ---------------- */
 
@@ -110,6 +110,12 @@ export interface CategorySuggestion {
 }
 
 interface Rule {
+  /** Which direction this rule may suggest for. The keyword rules
+      were kind-blind: a credit (money in) from Rogers was suggested
+      as "Telecom" against the first income account, and a learned /
+      vendor EXPENSE account was offered for income lines (posting
+      income to an expense account). Rules now declare their kind. */
+  kind: "income" | "expense";
   match: RegExp;
   /** Substrings to look for in the live chart (first hit wins). */
   accountHints: string[];
@@ -121,19 +127,22 @@ interface Rule {
     matched against the user's LIVE chart, and when nothing matches the
     suggestion falls back to the first account of the right type. */
 const RULES: Rule[] = [
-  { match: /rogers|bell|telus|shaw|fido|koodo|freedom mobile|videotron/i, accountHints: ["Phone", "Internet", "Software"], category: "Telecom", reason: "Telecom provider name" },
-  { match: /hydro|toronto hydro|enbridge|union gas|water bill|aoda|electric/i, accountHints: ["Utilities", "Office"], category: "Utilities", reason: "Utility provider name" },
-  { match: /rent|landlord|property management|storage mart|public storage/i, accountHints: ["Rent", "Office"], category: "Rent", reason: "Rent / property wording" },
-  { match: /shell|petro.?canada|esso|imperial oil|canadian tire gas|ulp|fuel|gas station/i, accountHints: ["Travel", "Vehicle", "Office"], category: "Fuel", reason: "Fuel / gas station name" },
-  { match: /tim hortons|starbucks|mcdonald|uber eats|doordash|skip.?the.?dishes|restaurant|cafe|coffee|pizza|subway/i, accountHints: ["Travel", "Meals", "Office"], category: "Meals", reason: "Restaurant / food vendor" },
-  { match: /netflix|spotify|adobe|microsoft|google|zoom|slack|dropbox|github|aws|amazon web|openai|anthropic|notion|figma|canva/i, accountHints: ["Software", "Subscriptions"], category: "Software", reason: "Software / subscription vendor" },
-  { match: /amazon\.ca|amazon|walmart|costco|staples|office depot|best buy|canadian tire|home depot|ikea/i, accountHints: ["Office", "Supplies"], category: "Office supplies", reason: "Retail / office supplier" },
-  { match: /insurance|intact|aviva|td insurance|desjardins/i, accountHints: ["Insurance", "Office"], category: "Insurance", reason: "Insurer name" },
-  { match: /bank fee|service charge|monthly fee|overdraft|interest charge|nsf/i, accountHints: ["Bank", "Fees", "Office"], category: "Bank fees", reason: "Bank fee wording" },
-  { match: /payroll|salary|wages|ceridian|adp|dayforce/i, accountHints: ["Salaries", "Payroll"], category: "Payroll", reason: "Payroll wording" },
-  { match: /cra|canada revenue|tax|hst|gst|remittance/i, accountHints: ["Tax", "HST"], category: "Tax", reason: "Tax authority wording" },
-  { match: /air canada|westjet|porter|via rail|uber|lyft|taxi|hotel|airbnb|booking\.com|expedia/i, accountHints: ["Travel"], category: "Travel", reason: "Travel vendor" },
-  { match: /lawyer|legal|law firm|accountant|bookkeep|consulting fee/i, accountHints: ["Professional", "Legal", "Office"], category: "Professional fees", reason: "Professional-services wording" },
+  { kind: "income", match: /sales|revenue|client payment|customer payment|invoice paid/i, accountHints: ["Sales", "Revenue", "Service", "Consulting"], category: "Sales", reason: "Sales / customer-payment wording" },
+  { kind: "income", match: /interest (earned|income|credit)/i, accountHints: ["Interest", "Other Income"], category: "Interest income", reason: "Interest-earned wording" },
+  { kind: "income", match: /refund|rebate|grant|subsidy/i, accountHints: ["Other Income", "Revenue"], category: "Other income", reason: "Refund / grant wording" },
+  { kind: "expense", match: /rogers|bell|telus|shaw|fido|koodo|freedom mobile|videotron/i, accountHints: ["Phone", "Internet", "Software"], category: "Telecom", reason: "Telecom provider name" },
+  { kind: "expense", match: /hydro|toronto hydro|enbridge|union gas|water bill|aoda|electric/i, accountHints: ["Utilities", "Office"], category: "Utilities", reason: "Utility provider name" },
+  { kind: "expense", match: /rent|landlord|property management|storage mart|public storage/i, accountHints: ["Rent", "Office"], category: "Rent", reason: "Rent / property wording" },
+  { kind: "expense", match: /shell|petro.?canada|esso|imperial oil|canadian tire gas|ulp|fuel|gas station/i, accountHints: ["Travel", "Vehicle", "Office"], category: "Fuel", reason: "Fuel / gas station name" },
+  { kind: "expense", match: /tim hortons|starbucks|mcdonald|uber eats|doordash|skip.?the.?dishes|restaurant|cafe|coffee|pizza|subway/i, accountHints: ["Travel", "Meals", "Office"], category: "Meals", reason: "Restaurant / food vendor" },
+  { kind: "expense", match: /netflix|spotify|adobe|microsoft|google|zoom|slack|dropbox|github|aws|amazon web|openai|anthropic|notion|figma|canva/i, accountHints: ["Software", "Subscriptions"], category: "Software", reason: "Software / subscription vendor" },
+  { kind: "expense", match: /amazon\.ca|amazon|walmart|costco|staples|office depot|best buy|canadian tire|home depot|ikea/i, accountHints: ["Office", "Supplies"], category: "Office supplies", reason: "Retail / office supplier" },
+  { kind: "expense", match: /insurance|intact|aviva|td insurance|desjardins/i, accountHints: ["Insurance", "Office"], category: "Insurance", reason: "Insurer name" },
+  { kind: "expense", match: /bank fee|service charge|monthly fee|overdraft|interest charge|nsf/i, accountHints: ["Bank", "Fees", "Office"], category: "Bank fees", reason: "Bank fee wording" },
+  { kind: "expense", match: /payroll|salary|wages|ceridian|adp|dayforce/i, accountHints: ["Salaries", "Payroll"], category: "Payroll", reason: "Payroll wording" },
+  { kind: "expense", match: /cra|canada revenue|tax|hst|gst|remittance/i, accountHints: ["Tax", "HST"], category: "Tax", reason: "Tax authority wording" },
+  { kind: "expense", match: /air canada|westjet|porter|via rail|uber|lyft|taxi|hotel|airbnb|booking\.com|expedia/i, accountHints: ["Travel"], category: "Travel", reason: "Travel vendor" },
+  { kind: "expense", match: /lawyer|legal|law firm|accountant|bookkeep|consulting fee/i, accountHints: ["Professional", "Legal", "Office"], category: "Professional fees", reason: "Professional-services wording" },
 ];
 
 function resolveAccount(accounts: Account[], hints: string[], type: "Income" | "Expense"): string {
@@ -204,7 +213,16 @@ export function suggestCategory(
 ): CategorySuggestion {
   const type: "Income" | "Expense" = kind === "income" ? "Income" : "Expense";
   const key = payeeKey(description);
-  const learnedHit = learned.find((r) => r.hits >= 2 && key !== "" && (key === r.payee || key.startsWith(r.payee) || r.payee.startsWith(key)));
+  // A learned/vendor account only counts when it is the right TYPE
+  // for this line's direction — an expense account learned from
+  // money-out lines must never be suggested for money in (and the
+  // reverse). Unknown labels (account deleted/renamed) don't count.
+  const accountIsType = (label: string) =>
+    accounts.some((a) => a.type === type && `${a.code} ${a.name}` === label);
+  const learnedHit = learned.find(
+    (r) => r.hits >= 2 && key !== "" && accountIsType(r.account) &&
+      (key === r.payee || key.startsWith(r.payee) || r.payee.startsWith(key))
+  );
   if (learnedHit && learnedHit.account) {
     return {
       account: learnedHit.account,
@@ -221,7 +239,7 @@ export function suggestCategory(
   if (key !== "") {
     const descNorm = normalizePayee(description);
     const vHit = vendors.find((v) => {
-      if (!v.defaultAccount) return false;
+      if (!v.defaultAccount || !accountIsType(v.defaultAccount)) return false;
       const vKey = payeeKey(v.name);
       if (!vKey) return false;
       const vFirst = normalizePayee(v.name).split(" ").filter(Boolean)[0] ?? "";
@@ -243,7 +261,7 @@ export function suggestCategory(
     }
   }
   for (const rule of RULES) {
-    if (rule.match.test(description)) {
+    if (rule.kind === kind && rule.match.test(description)) {
       return {
         account: resolveAccount(accounts, rule.accountHints, type),
         category: rule.category,
@@ -285,7 +303,7 @@ export function learnRulesFromHistory(
   for (const [payee, accounts] of byPayee) {
     const best = [...accounts.values()].sort((a, b) => b.hits - a.hits)[0];
     if (best.hits >= 2) {
-      out.push({ id: `lr-${payee.replace(/[^a-z0-9]/g, "-")}`, payee, account: best.account, category: best.category, hits: best.hits, lastUsed: new Date().toISOString().slice(0, 10) });
+      out.push({ id: `lr-${payee.replace(/[^a-z0-9]/g, "-")}`, payee, account: best.account, category: best.category, hits: best.hits, lastUsed: isoLocalDate(new Date()) });
     }
   }
   return out.sort((a, b) => b.hits - a.hits);
@@ -308,6 +326,64 @@ export function mergeLearnedRules(existing: LearnedRule[], fresh: LearnedRule[])
     }
   }
   return [...map.values()].sort((a, b) => b.hits - a.hits);
+}
+
+/* ---------------- saved column-mapping profiles ---------------- */
+
+export type MappingRole = ColumnMappingProfile["mapping"][number]["role"];
+
+/** Snapshot the current column mapping for saving as a profile.
+    Each entry records WHICH occurrence of its header it is (0-based,
+    case-insensitive): a bank file with two "Amount" columns (debit
+    and credit) saved by header name alone collapsed to one role on
+    re-apply, and the second column was forced to Ignore. */
+export function mappingProfileEntries(
+  columns: { header: string; role: MappingRole }[]
+): ColumnMappingProfile["mapping"] {
+  const seen = new Map<string, number>();
+  return columns.map((c) => {
+    const key = c.header.trim().toLowerCase();
+    const occurrence = seen.get(key) ?? 0;
+    seen.set(key, occurrence + 1);
+    return { header: c.header, role: c.role, occurrence };
+  });
+}
+
+/** Apply a saved mapping profile to a file's columns, matching each
+    column to the profile entry for the same header occurrence.
+    Profiles saved before occurrence existed derive it from entry
+    order among same-header entries, so an old two-"Amount" profile
+    still maps debit/credit to the right columns. A role claimed by
+    two columns keeps the first and ignores the second (the rule the
+    per-column picker enforces); columns the profile doesn't name
+    keep their guessed role. */
+export function applyMappingProfile<C extends { header: string; role: MappingRole }>(
+  columns: C[],
+  profile: ColumnMappingProfile
+): C[] {
+  const byOccurrence = new Map<string, MappingRole>();
+  const profileSeen = new Map<string, number>();
+  for (const m of profile.mapping) {
+    const key = m.header.trim().toLowerCase();
+    const derived = profileSeen.get(key) ?? 0;
+    profileSeen.set(key, derived + 1);
+    byOccurrence.set(`${key}#${m.occurrence ?? derived}`, m.role);
+  }
+  const seenRoles = new Set<MappingRole>();
+  const columnSeen = new Map<string, number>();
+  return columns.map((c) => {
+    const key = c.header.trim().toLowerCase();
+    const occurrence = columnSeen.get(key) ?? 0;
+    columnSeen.set(key, occurrence + 1);
+    const role = byOccurrence.get(`${key}#${occurrence}`);
+    if (!role) {
+      if (c.role !== "ignore") seenRoles.add(c.role);
+      return c;
+    }
+    if (role === "ignore" || seenRoles.has(role)) return { ...c, role: "ignore" as const };
+    seenRoles.add(role);
+    return { ...c, role };
+  });
 }
 
 /* ---------------- duplicate detection ---------------- */
@@ -403,7 +479,7 @@ export function detectRecurring(
       frequency,
       occurrences: sorted.length,
       lastDate: last.date,
-      nextDate: next.toISOString().slice(0, 10),
+      nextDate: isoLocalDate(next),
       medianGapDays: medianGap,
     });
   }
@@ -471,7 +547,7 @@ export function detectRecurringInvoices(
       frequency,
       occurrences: sorted.length,
       lastDate: last.date,
-      nextDate: next.toISOString().slice(0, 10),
+      nextDate: isoLocalDate(next),
       medianGapDays: medianGap,
       templateInvoiceId: last.id,
     });
