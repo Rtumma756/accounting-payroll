@@ -1,4 +1,5 @@
 import { NextResponse, connection } from "next/server";
+import { isSameOriginRequest, readJsonBodyCapped } from "../../../lib/request-guard";
 
 /**
  * POST /api/genie-tts — cloud voice for Genie Talk replies
@@ -56,12 +57,19 @@ function findAudio(data: unknown): string | null {
 
 export async function POST(req: Request): Promise<NextResponse> {
   await connection();
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "bad_request", reason: "invalid_json" }, { status: 400 });
+  // CSRF/abuse guard + body cap (Dec 21 audit): text is capped at 3000
+  // chars below, so 16 KiB of JSON is generous; refuse the rest early.
+  if (!isSameOriginRequest(req)) {
+    return NextResponse.json({ error: "forbidden", reason: "cross_site" }, { status: 403 });
   }
+  const parsed = await readJsonBodyCapped(req, 16 * 1024);
+  if (!parsed.ok) {
+    return NextResponse.json(
+      { error: parsed.error, reason: parsed.reason },
+      { status: parsed.status },
+    );
+  }
+  const body: unknown = parsed.body;
   const text =
     body && typeof body === "object" && "text" in body
       ? (body as { text?: unknown }).text

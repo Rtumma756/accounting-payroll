@@ -1,4 +1,5 @@
 import { NextResponse, connection } from "next/server";
+import { declaredBodyTooLarge, isSameOriginRequest } from "../../../lib/request-guard";
 
 /**
  * POST /api/genie-live-token — mint a short-lived ephemeral token for
@@ -55,8 +56,19 @@ function isoIn(minutes: number): string {
   return new Date(Date.now() + minutes * 60 * 1000).toISOString();
 }
 
-export async function POST(): Promise<NextResponse> {
+export async function POST(req: Request): Promise<NextResponse> {
   await connection();
+  // CSRF/abuse guard (Dec 21 audit): cross-site pages must not mint
+  // tokens against the free tier; this route takes no body.
+  if (!isSameOriginRequest(req)) {
+    return NextResponse.json({ error: "forbidden", reason: "cross_site" }, { status: 403 });
+  }
+  if (declaredBodyTooLarge(req, 1024)) {
+    return NextResponse.json(
+      { error: "payload_too_large", reason: "body_too_large" },
+      { status: 413 },
+    );
+  }
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return NextResponse.json(

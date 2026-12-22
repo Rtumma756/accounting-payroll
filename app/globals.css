@@ -889,3 +889,19 @@ input[type="checkbox"].form-check-input { min-width: 20px; min-height: 20px; }
   .t-aging th:first-child { width: 18%; }
   .t-aging th.text-end { width: 16.4%; }
 }
+
+/* ================= Audit fix (Dec 21, 2026) =================
+   44px touch targets + page-level overflow guard at 390/768/1280.
+   `clip` (not hidden) so sticky topbar/sidebar keep working. */
+html, body { overflow-x: clip; max-width: 100%; }
+img, svg, video, canvas { max-width: 100%; }
+.btn, .btn-sm { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; }
+.form-control-sm, .form-select-sm { min-height: 44px; }
+.topbar .btn { min-height: 44px; }
+.mobile-nav .nav-link { min-height: 44px; display: inline-flex; align-items: center; }
+.genie-fab { min-height: 44px; }
+.genie-live-more { min-height: 44px; padding: .5rem .25rem; }
+@media (max-width: 767.98px) {
+  td.col-action .btn { min-height: 44px; }
+  .topbar .pill { min-height: 44px; }
+}

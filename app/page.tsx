@@ -3,9 +3,9 @@ import Link from "next/link";
 import styles from "./landing.module.css";
 
 export const metadata: Metadata = {
-  title: "Accounting & Payroll — Free Canadian bookkeeping & payroll",
+  title: "Accounting & Payroll (Beta) — Free Canadian bookkeeping & payroll",
   description:
-    "Invoices, HST, bills, ledger and payroll for your Canadian small business — right in your browser. Free, no paywall.",
+    "Beta: invoices, HST, bills, ledger and payroll for your Canadian small business — right in your browser. Free, no paywall. Demo data is fictional.",
 };
 
 /**
@@ -169,7 +169,7 @@ export default function LandingPage() {
               <article className={styles.step}>
                 <span className={styles.stepNum} aria-hidden="true">2</span>
                 <h3>Invoice, pay, run payroll</h3>
-                <p>Send invoices, record bills, run a guided pay run. Everything lands in the ledger.</p>
+                <p>Create invoices, record bills, run a guided pay run. Everything lands in the ledger.</p>
               </article>
             </li>
             <li className="col-12 col-md-4">
@@ -197,7 +197,7 @@ export default function LandingPage() {
 
       <footer className={`${styles.footer} container`}>
         <p>
-          Accounting &amp; Payroll — demo data is fictional sample data.
+          Accounting &amp; Payroll (Beta) — demo data is fictional sample data.
           Payroll figures are estimates from 2026 CRA tables; confirm against
           CRA tables / PDOC before remitting.
         </p>
