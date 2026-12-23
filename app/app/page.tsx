@@ -59,6 +59,7 @@ import {
 import { supabase, supabaseConfigured } from "@/lib/supabase";
 import { idbDeleteGuest, idbGetGuest, idbPutGuest } from "@/lib/idb";
 import { clearCloudData, cloudUsedLegacyFallback, loadCloudData, saveCloudData } from "@/lib/cloud";
+import { DebouncedSyncScheduler } from "@/lib/sync-scheduler";
 import {
   accountLocalKey,
   canLoadBooks,
@@ -893,7 +894,23 @@ export default function Home() {
      instead of silently switching books. */
   const enteredUserIdRef = useRef<string | null>(null);
   const profileRef = useRef<ProfileKey>(profile);
-  const cloudTimer = useRef<number | null>(null);
+  /* Debounced cloud sync, keyed by user+profile (lib/sync-scheduler):
+     an edit in one profile must never cancel the other profile's
+     pending sync. The runner ref breaks the definition-order cycle
+     with syncCloud below. */
+  type PendingCloudSync = { snapshot: AppData; profile: ProfileKey; userId: string };
+  const syncCloudRunnerRef = useRef<(job: PendingCloudSync) => Promise<void>>(async () => {});
+  const cloudSchedulerRef = useRef<DebouncedSyncScheduler<PendingCloudSync> | null>(null);
+  const cloudScheduler = () => {
+    if (!cloudSchedulerRef.current) {
+      cloudSchedulerRef.current = new DebouncedSyncScheduler<PendingCloudSync>(
+        (_key, job) => syncCloudRunnerRef.current(job),
+        1200
+      );
+    }
+    return cloudSchedulerRef.current;
+  };
+  const cloudSyncKey = (userId: string, p: ProfileKey) => `${userId}:${p}`;
   /** Guest IndexedDB writes are serialised through this chain so a
       save issued just before "Clear all data" cannot land after the
       delete and resurrect the cleared books. */
@@ -936,11 +953,19 @@ export default function Home() {
      entry even when a stored session user exists. */
   const accountUser = enteredAs === "account" ? user : null;
 
-  const cancelCloudTimer = () => {
-    if (cloudTimer.current) {
-      window.clearTimeout(cloudTimer.current);
-      cloudTimer.current = null;
-    }
+  /* Cancel pending debounced syncs: one user+profile, or all when
+     leaving to the sign-in card. Cancelling one profile never
+     touches the other's pending edit. */
+  const cancelCloudTimer = (userId?: string, p?: ProfileKey) => {
+    if (userId && p) cloudScheduler().cancel(cloudSyncKey(userId, p));
+    else cloudScheduler().cancelAll();
+  };
+  /* Run pending syncs now: one user+profile before its cloud books
+     are (re)loaded, or all before sign-out — an edit inside the
+     debounce window must reach the cloud before either happens. */
+  const flushCloudSync = async (userId?: string, p?: ProfileKey) => {
+    if (userId && p) await cloudScheduler().flush(cloudSyncKey(userId, p));
+    else await cloudScheduler().flushAll();
   };
 
   /* Back to the sign-in card with nothing loaded: entry cleared,
@@ -1099,6 +1124,12 @@ export default function Home() {
     if (!u || !supabase) return;
     enteredUserIdRef.current = u.id;
     try {
+      // Flush this profile's pending debounced sync first (rapid
+      // profile switch away and back): loading the older cloud copy
+      // over a not-yet-synced edit would lose it on screen and let
+      // the next save clobber it in the cloud.
+      await flushCloudSync(u.id, p);
+      if (!stillCurrent()) return;
       const cloud = await loadCloudData(supabase, u.id, p);
       if (!stillCurrent()) return;
       if (cloud) {
@@ -1162,7 +1193,7 @@ export default function Home() {
       // sync back over the cloud books we failed to load. Edits save
       // in this browser only until a load succeeds (reload) or the
       // user explicitly clears/starts fresh.
-      cancelCloudTimer();
+      cancelCloudTimer(u.id, p);
       setSyncBlockedFor(u.id, p, true);
       showToast(
         e instanceof Error
@@ -1235,8 +1266,18 @@ export default function Home() {
     }
   };
 
+  // The debounced scheduler runs syncCloud through this ref
+  // (assigned in an effect — refs must not be written during render;
+  // the scheduler only fires after a user edit, long after mount).
+  useEffect(() => {
+    syncCloudRunnerRef.current = (job) => syncCloud(job.snapshot, job.profile, job.userId);
+  });
+
   const migrateLocal = async () => {
     if (!migration || !accountUser || !supabase) return;
+    // Explicit save supersedes any pending debounced snapshot for
+    // this profile, which must not fire afterwards and overwrite it.
+    cancelCloudTimer(accountUser.id, profile);
     setCloudStatus("saving");
     try {
       const updated = await saveCloudData(supabase, accountUser.id, profile, migration);
@@ -1263,6 +1304,7 @@ export default function Home() {
     // legacy migration removes those browser records so they are not
     // offered to the next fresh account on this browser.
     const fresh = emptyData(profile);
+    cancelCloudTimer(accountUser.id, profile);
     setCloudStatus("saving");
     try {
       await saveCloudData(supabase, accountUser.id, profile, fresh);
@@ -1282,7 +1324,10 @@ export default function Home() {
   };
 
   const signOut = async () => {
-    cancelCloudTimer();
+    // Flush pending debounced syncs while the session still exists —
+    // cancelling them lost any edit made inside the debounce window
+    // (the next sign-in load overwrote the browser copy).
+    await flushCloudSync();
     if (supabase) await supabase.auth.signOut();
     setUser(null);
     leaveToAuth();
@@ -1355,8 +1400,13 @@ export default function Home() {
   const [wizardReset, setWizardReset] = useState(0);
   const clearAllData = async () => {
     // A sync debounced from an edit made just before Clear must not
-    // fire afterwards and resurrect the old books.
-    cancelCloudTimer();
+    // fire afterwards and resurrect the old books — cancel THIS
+    // profile's pending sync only; the other profile's pending edit
+    // still syncs (flushed now so Clear cannot strand it).
+    if (accountUser) {
+      cancelCloudTimer(accountUser.id, profile);
+      await flushCloudSync();
+    }
     const fresh = emptyData(profile);
     setCloudStatus("saving");
     try {
@@ -1589,18 +1639,17 @@ export default function Home() {
     // Account entry only — a guest never syncs to a stored session.
     if (supabase && enteredAs === "account" && user && isSyncBlockedFor(user.id, profile)) {
       // Load failed earlier: keep the edit in this browser only.
-      cancelCloudTimer();
+      cancelCloudTimer(user.id, profile);
       setCloudStatus("error");
-    } else if (supabase && canSyncCloud(enteredAs, user?.id ?? null)) {
+    } else if (supabase && canSyncCloud(enteredAs, user?.id ?? null) && user) {
       setCloudStatus("saving");
-      cancelCloudTimer();
-      const snapshot = next;
-      const profileAtSave = profile;
-      const userIdAtSave = user?.id;
-      cloudTimer.current = window.setTimeout(
-        () => void syncCloud(snapshot, profileAtSave, userIdAtSave),
-        1200
-      );
+      // Per user+profile debounce: this edit supersedes only this
+      // profile's pending snapshot, never the other profile's.
+      cloudScheduler().schedule(cloudSyncKey(user.id, profile), {
+        snapshot: next,
+        profile,
+        userId: user.id,
+      });
     }
   };
 

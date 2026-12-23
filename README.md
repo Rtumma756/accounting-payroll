@@ -91,7 +91,9 @@ same query string. Account mode needs `NEXT_PUBLIC_SUPABASE_URL` and
 `NEXT_PUBLIC_SUPABASE_ANON_KEY`); without them the app runs in
 local/guest mode. Optional Genie voice uses a server-side
 `GEMINI_API_KEY`. Database schema lives in `supabase/schema.sql`;
-`supabase/migrations/0002_transactional_sync.sql` is authored but NOT
-applied to the live project — applying it (or any schema change) needs
-explicit owner approval. Preview deployments are not production;
+`supabase/migrations/0002_transactional_sync.sql` (transactional
+`save_books`/`clear_books` sync) is applied to the live project —
+verified Dec 23, 2026 by anonymous probe (both RPCs and
+`books_versions` exist; anon is permission-denied). Any further
+schema change still needs explicit owner approval. Preview deployments are not production;
 promotion needs independent-tester pass + separate owner approval.

@@ -110,7 +110,27 @@ Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
   `search_path = public` (no pg_temp), profile check, backup
   snapshot, authenticated-only grants, `notify pgrst` reload.
   Migration executed twice + 17 scenario checks in embedded
-  Postgres (PGlite, stubbed auth/storage) — still NOT live-applied.
+  Postgres (PGlite, stubbed auth/storage). Live status verified
+  Dec 23, 2026 by anonymous probe (public publishable key, no
+  session, no write possible): `books_versions` and both RPCs exist
+  on the live project (42501 permission-denied for anon, not
+  missing-table/function errors) — migration 0002 IS applied; the
+  legacy path is now only a flagged fallback if the RPCs vanish.
+- Signed-in round-trip fidelity: every UI-set field with no table
+  column (vendor defaultAccount, invoice taxMode/taxLabel/taxRate/
+  sentAt/amountPaid, pay-run employer/remittance fields, expense
+  receipt photos as Storage file + details metadata, employee
+  payroll settings, expense ITC) survives create -> save -> reopen
+  on BOTH the RPC and legacy paths; payload/legacy rows carry only
+  real columns; cleared fields never resurrect from a stale details
+  sidecar (sidecars are transport-only, stripped on normalize).
+  Covered by tests/cloud-sync-roundtrip.test.mjs (fake Supabase with
+  PostgREST-style unknown-column rejection).
+- Debounced sync is per user+profile (lib/sync-scheduler.ts): an
+  edit in one profile never cancels the other's pending sync;
+  pending sync flushes before that profile's cloud load and before
+  sign-out; explicit migrate/start-fresh/clear cancels only its own
+  profile's pending snapshot.
 - Legacy offer: claim recorded on the offer path before the dialog;
   `hasLegacyBookRecords` counts every entity type + feature data +
   filled details (empty copy does not count).
@@ -128,14 +148,15 @@ Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
 - Real-device sign-in + cloud sync round-trip.
 
 ## Known residuals (ranked, not yet fixed)
-1. Migration 0002 (`save_books`/`clear_books` RPC) is AUTHORED, NOT
-   applied to the live Supabase project — owner approval required.
-   Until applied, saves use the flagged legacy replace-per-table path
-   (a crash mid-save can leave mixed tables; write mutex prevents
-   interleave, not partial failure). SQL has static tests + an
-   embedded-Postgres (PGlite) execution run; it has NOT been
-   executed against the live Supabase project. Apply only together
-   with/after the client sending `p_expected_user_id`.
+1. Signed-in sync has not yet been exercised end-to-end against the
+   live project with a real account session (migration 0002 itself
+   IS applied — verified Dec 23, 2026, see above). Round-trip,
+   version-conflict and legacy-fallback behaviour are proven against
+   a fake Supabase + embedded Postgres; live Auth/RLS/Storage-policy
+   behaviour and a second-device reopen remain for the independent
+   tester with a synthetic account. An edit inside the 1.2s debounce
+   window is also lost if the tab closes before it fires (browser
+   copy holds it, but the next cloud load overwrites that copy).
 2. Payroll remains an estimate: no RRSP/union/other credits or
    deductions, no taxable benefits, no CPP age/exemption rules,
    one-off bonuses annualised like regular pay, Ontario only.

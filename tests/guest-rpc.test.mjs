@@ -414,6 +414,6 @@ test("migration 0002: invoker, lock, version, backup, forced uid, grants", () =>
   assert.match(sql, /revoke all on function public\.clear_books\(text, bigint, uuid\) from public, anon/);
   assert.match(sql, /alter table public\.books_versions enable row level security/);
   assert.match(sql, /alter table public\.books_backups enable row level security/);
-  // Honesty: authored, not applied.
-  assert.match(sql, /NOT APPLIED/);
+  // Honesty: applied live (verified Dec 23, 2026 anon probe).
+  assert.match(sql, /STATUS: APPLIED/);
 });

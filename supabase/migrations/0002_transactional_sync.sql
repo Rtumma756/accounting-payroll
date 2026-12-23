@@ -1,11 +1,13 @@
 -- =====================================================================
 -- Migration 0002 — transactional cloud sync (save_books / clear_books)
 -- ---------------------------------------------------------------------
--- STATUS: AUTHORED, NOT APPLIED. Applying this to the live Supabase
--- project needs the account owner's explicit approval (schema changes
--- are never applied without it). Until it is applied, the client
--- detects the missing functions and uses the flagged legacy
--- replace-per-table path (lib/cloud.ts: cloudUsedLegacyFallback()).
+-- STATUS: APPLIED to the live Supabase project (verified Dec 23,
+-- 2026 by anonymous probe: books_versions + save_books/clear_books
+-- exist and are permission-denied for anon, not missing). The
+-- client still detects missing functions and falls back to the
+-- flagged legacy replace-per-table path if they ever vanish
+-- (lib/cloud.ts: cloudUsedLegacyFallback()). Re-running this file
+-- is idempotent; any schema change needs owner approval first.
 --
 -- WHAT IT DOES
 --   * books_versions: one row per user x profile, optimistic-

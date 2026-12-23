@@ -198,6 +198,54 @@ export interface ProfileDetails {
   employeePayroll?: Record<string, EmployeePayrollSettings>;
   /** HST (ITC) portion per expense id, same details-JSONB reason. */
   expenseTax?: Record<string, { hst: number }>;
+  /* ---- no-column record fields (same details-JSONB packing, see
+      lib/cloud.ts packedDetails/normalizeAppData). These sidecars are
+      transport only: normalizeAppData unpacks them onto the records
+      and strips them from the in-memory details, and packedDetails
+      rebuilds them from the records on every save — so a field the
+      user cleared can never resurrect from a stale sidecar. ---- */
+  /** Vendor default expense account per vendor id (vendors table has
+      no column for it). */
+  vendorDefaults?: Record<string, { defaultAccount: string }>;
+  /** Invoice tax mode/label/rate, sent date and partial-payment
+      amount per invoice id (invoices table has no columns for them;
+      losing amountPaid would let a part-paid invoice be paid twice). */
+  invoiceExtras?: Record<
+    string,
+    {
+      taxMode?: string;
+      taxLabel?: string;
+      taxRate?: number;
+      sentAt?: string;
+      amountPaid?: number;
+    }
+  >;
+  /** Employer CPP/EI, total remittance and remittance due date per
+      pay-run id (pay_runs table has no columns for them). */
+  payRunExtras?: Record<
+    string,
+    {
+      employerCpp?: number;
+      employerEi?: number;
+      totalRemittance?: number;
+      remittanceDue?: string;
+    }
+  >;
+  /** Expense receipt-photo metadata per expense id. The attachments
+      table only allows owner_type invoice/bill, so expense photos
+      ride here as metadata + Storage path (never image bytes); the
+      file itself is uploaded to the private bucket like invoice/bill
+      attachments. */
+  expenseAttachments?: Record<
+    string,
+    {
+      id: string;
+      name: string;
+      storagePath?: string;
+      addedAt: string;
+      ocrText?: string;
+    }[]
+  >;
   /** Saved bank-statement column-mapping profiles: a named mapping of
       CSV column headers to roles, so the same bank's file maps itself
       next month instead of re-mapping columns on every import. */

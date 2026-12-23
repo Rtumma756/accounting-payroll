@@ -164,12 +164,19 @@ const PAYROLL_SETTING_KEYS = [
   "openingYtdCpp2", "openingYtdEi",
 ] as const;
 
-/** Details as stored in profiles.details JSONB: employee payroll
-    settings and expense ITC splits have no table columns (no live
-    schema change authorised), so they ride in details keyed by id —
-    the same pattern as budgets/learnedRules. The in-memory objects
-    are the source of truth; stale map entries for deleted records
-    are dropped here. */
+/** Details as stored in profiles.details JSONB: record fields with
+    no table column (no live schema change authorised) ride in
+    details keyed by id — employee payroll settings, expense ITC
+    splits, vendor default accounts, invoice tax/sent/partial-payment
+    fields, pay-run remittance fields and expense receipt-photo
+    metadata. The in-memory objects are the source of truth; the
+    sidecars are rebuilt from them on every save, so stale entries
+    for deleted records — or fields the user cleared — are dropped
+    here. normalizeAppData unpacks and strips the sidecars, so they
+    never linger in the in-memory/browser copy to resurrect a
+    cleared field. Attachment image bytes are NEVER packed: expense
+    photos keep only metadata + Storage path (the file is uploaded
+    to the bucket before this runs). */
 export function packedDetails(d: AppData): ProfileDetails {
   const employeePayroll: Record<string, EmployeePayrollSettings> = {};
   for (const e of d.employees ?? []) {
@@ -183,7 +190,49 @@ export function packedDetails(d: AppData): ProfileDetails {
   for (const e of d.expenses ?? []) {
     if (e.hst !== undefined && e.hst > 0) expenseTax[e.id] = { hst: e.hst };
   }
-  return { ...d.details, employeePayroll, expenseTax };
+  const vendorDefaults: NonNullable<ProfileDetails["vendorDefaults"]> = {};
+  for (const v of d.vendors ?? []) {
+    if (v.defaultAccount) vendorDefaults[v.id] = { defaultAccount: v.defaultAccount };
+  }
+  const invoiceExtras: NonNullable<ProfileDetails["invoiceExtras"]> = {};
+  for (const i of d.invoices ?? []) {
+    const extra: NonNullable<ProfileDetails["invoiceExtras"]>[string] = {};
+    if (i.taxMode !== undefined) extra.taxMode = i.taxMode;
+    if (i.taxLabel !== undefined) extra.taxLabel = i.taxLabel;
+    if (i.taxRate !== undefined) extra.taxRate = i.taxRate;
+    if (i.sentAt !== undefined) extra.sentAt = i.sentAt;
+    if (i.amountPaid !== undefined) extra.amountPaid = i.amountPaid;
+    if (Object.keys(extra).length > 0) invoiceExtras[i.id] = extra;
+  }
+  const payRunExtras: NonNullable<ProfileDetails["payRunExtras"]> = {};
+  for (const r of d.payRuns ?? []) {
+    const extra: NonNullable<ProfileDetails["payRunExtras"]>[string] = {};
+    if (r.employerCpp !== undefined) extra.employerCpp = r.employerCpp;
+    if (r.employerEi !== undefined) extra.employerEi = r.employerEi;
+    if (r.totalRemittance !== undefined) extra.totalRemittance = r.totalRemittance;
+    if (r.remittanceDue !== undefined) extra.remittanceDue = r.remittanceDue;
+    if (Object.keys(extra).length > 0) payRunExtras[r.id] = extra;
+  }
+  const expenseAttachments: NonNullable<ProfileDetails["expenseAttachments"]> = {};
+  for (const e of d.expenses ?? []) {
+    const atts = (e.attachments ?? []).map((a) => ({
+      id: a.id,
+      name: a.name,
+      storagePath: a.storagePath ?? undefined,
+      addedAt: a.addedAt,
+      ocrText: a.ocrText ?? undefined,
+    }));
+    if (atts.length > 0) expenseAttachments[e.id] = atts;
+  }
+  return {
+    ...(d.details ?? {}),
+    employeePayroll,
+    expenseTax,
+    vendorDefaults,
+    invoiceExtras,
+    payRunExtras,
+    expenseAttachments,
+  } as ProfileDetails;
 }
 
 /**
@@ -195,12 +244,24 @@ export function packedDetails(d: AppData): ProfileDetails {
  */
 export function buildBooksPayload(data: AppData): Record<string, unknown> {
   const d = normalizeAppData(data);
+  // Explicit columns only, every table: spreading the in-memory
+  // object would carry no-column fields (e.g. vendor.defaultAccount)
+  // into the insert — PostgREST rejects unknown columns, which used
+  // to kill the whole legacy save after the vendors delete.
   return {
     details: packedDetails(d),
-    customers: d.customers.map((c) => ({ ...c })),
-    vendors: d.vendors.map((v) => ({ ...v })),
-    products: d.products.map((p) => ({ ...p })),
-    accounts: d.accounts.map((a) => ({ ...a })),
+    customers: d.customers.map((c) => ({
+      id: c.id, name: c.name, email: c.email, phone: c.phone, address: c.address,
+    })),
+    vendors: d.vendors.map((v) => ({
+      id: v.id, name: v.name, email: v.email, phone: v.phone, category: v.category,
+    })),
+    products: d.products.map((p) => ({
+      id: p.id, name: p.name, description: p.description, price: p.price, taxable: p.taxable,
+    })),
+    accounts: d.accounts.map((a) => ({
+      id: a.id, code: a.code, name: a.name, type: a.type,
+    })),
     employees: d.employees.map((e) => ({
       id: e.id, name: e.name, email: e.email, role: e.role, type: e.type,
       salary: e.salary, hourly_rate: e.hourlyRate, hours: e.hours,
@@ -221,12 +282,18 @@ export function buildBooksPayload(data: AppData): Record<string, unknown> {
       id: e.id, date: e.date, description: e.description,
       category: e.category, amount: e.amount, account: e.account,
     })),
-    transactions: d.transactions.map((t) => ({ ...t, source: t.source ?? null })),
+    transactions: d.transactions.map((t) => ({
+      id: t.id, date: t.date, account: t.account, description: t.description,
+      amount: t.amount, kind: t.kind, category: t.category, source: t.source ?? null,
+    })),
     pay_runs: d.payRuns.map((r) => ({
       id: r.id, period: r.period, date: r.date, status: r.status, stubs: r.stubs,
       gross: r.gross, net: r.net,
     })),
-    ledger_entries: d.ledger.map((l) => ({ ...l })),
+    ledger_entries: d.ledger.map((l) => ({
+      id: l.id, date: l.date, description: l.description, account: l.account,
+      debit: l.debit, credit: l.credit, ref: l.ref,
+    })),
     attachments: [
       ...d.invoices.flatMap((i) =>
         (i.attachments ?? []).map((a) => ({
@@ -256,43 +323,80 @@ export function buildBooksPayload(data: AppData): Record<string, unknown> {
  */
 export function normalizeAppData(d: AppData): AppData {
   const arr = <T,>(v: T[] | undefined | null): T[] => (Array.isArray(v) ? v : []);
+  // A copy with no details object at all (very old / hand-edited)
+  // must repair to empty details, not throw and kill the sync.
+  const rawDetails = (d.details ?? {}) as ProfileDetails;
   // Feature data lives in details (see types.ts): older copies predate
   // it, so default every new array to [] here — the same repair rule
   // as invoices/bills above.
   const details = {
-    ...d.details,
-    budgets: arr(d.details.budgets),
-    scenarios: arr(d.details.scenarios),
-    revSchedules: arr(d.details.revSchedules),
-    bankStatements: arr(d.details.bankStatements),
-    reconRecords: arr(d.details.reconRecords),
-    periodLocks: arr(d.details.periodLocks),
-    savedReports: arr(d.details.savedReports),
-    learnedRules: arr(d.details.learnedRules),
+    ...rawDetails,
+    budgets: arr(rawDetails.budgets),
+    scenarios: arr(rawDetails.scenarios),
+    revSchedules: arr(rawDetails.revSchedules),
+    bankStatements: arr(rawDetails.bankStatements),
+    reconRecords: arr(rawDetails.reconRecords),
+    periodLocks: arr(rawDetails.periodLocks),
+    savedReports: arr(rawDetails.savedReports),
+    learnedRules: arr(rawDetails.learnedRules),
   };
   // Unpack details-JSONB sidecars (cloud load / older local copies):
-  // object fields already present win over the packed copy.
-  const employeePayroll = d.details.employeePayroll ?? {};
-  const expenseTax = d.details.expenseTax ?? {};
+  // object fields already present win over the packed copy. The
+  // sidecars are then STRIPPED from the in-memory details — they are
+  // transport only, rebuilt by packedDetails on save. Keeping them
+  // would resurrect a field the user cleared (the object field goes
+  // undefined, the stale sidecar would refill it on the next save).
+  const employeePayroll = rawDetails.employeePayroll ?? {};
+  const expenseTax = rawDetails.expenseTax ?? {};
+  const vendorDefaults = rawDetails.vendorDefaults ?? {};
+  const invoiceExtras = rawDetails.invoiceExtras ?? {};
+  const payRunExtras = rawDetails.payRunExtras ?? {};
+  const expenseAttachments = rawDetails.expenseAttachments ?? {};
+  delete details.employeePayroll;
+  delete details.expenseTax;
+  delete details.vendorDefaults;
+  delete details.invoiceExtras;
+  delete details.payRunExtras;
+  delete details.expenseAttachments;
   return {
     ...d,
     details,
     customers: arr(d.customers),
-    vendors: arr(d.vendors),
+    vendors: arr(d.vendors).map((v) => ({ ...(vendorDefaults[v.id] ?? {}), ...v })),
     products: arr(d.products),
     accounts: arr(d.accounts),
     employees: arr(d.employees).map((e) => ({ ...(employeePayroll[e.id] ?? {}), ...e })),
     invoices: arr(d.invoices).map((i) => ({
+      ...(invoiceExtras[i.id] ?? {}),
       ...i,
       lines: arr(i.lines),
       attachments: arr(i.attachments),
     })),
     bills: arr(d.bills).map((b) => ({ ...b, attachments: arr(b.attachments) })),
-    expenses: arr(d.expenses).map((e) =>
-      e.hst === undefined && expenseTax[e.id] ? { ...e, hst: expenseTax[e.id].hst } : e
-    ),
+    expenses: arr(d.expenses).map((e) => ({
+      ...e,
+      ...(e.hst === undefined && expenseTax[e.id] ? { hst: expenseTax[e.id].hst } : {}),
+      attachments:
+        e.attachments !== undefined
+          ? arr(e.attachments)
+          : (expenseAttachments[e.id] ?? []).map((a) => ({
+              id: a.id,
+              name: a.name,
+              // Signed URL is filled in by loadCloudData; a local
+              // copy that only has the sidecar has no bytes to show
+              // until then.
+              dataUrl: "",
+              addedAt: a.addedAt,
+              ocrText: a.ocrText ?? undefined,
+              storagePath: a.storagePath ?? undefined,
+            })),
+    })),
     transactions: arr(d.transactions),
-    payRuns: arr(d.payRuns).map((r) => ({ ...r, stubs: arr(r.stubs) })),
+    payRuns: arr(d.payRuns).map((r) => ({
+      ...(payRunExtras[r.id] ?? {}),
+      ...r,
+      stubs: arr(r.stubs),
+    })),
     ledger: arr(d.ledger),
   };
 }
@@ -334,7 +438,7 @@ export async function uploadAttachmentImage(
   db: Db,
   userId: string,
   profile: ProfileKey,
-  ownerType: "invoice" | "bill",
+  ownerType: "invoice" | "bill" | "expense",
   ownerId: string,
   att: Attachment
 ): Promise<string> {
@@ -457,8 +561,26 @@ export async function loadCloudData(db: Db, userId: string, profile: ProfileKey)
     payRuns: payRuns.map((r) => ({ id: r.id, period: r.period, date: r.date, status: r.status, stubs: (r.stubs as never) ?? [], gross: r.gross, net: r.net })),
     ledger: ledger.map((l) => ({ id: l.id, date: l.date, description: l.description, account: l.account, debit: l.debit, credit: l.credit, ref: l.ref ?? "" })),
   };
-  // Unpack details sidecars (employee payroll settings, expense ITC).
-  return normalizeAppData(data);
+  // Unpack details sidecars (employee payroll, expense ITC, vendor
+  // defaults, invoice extras, pay-run extras, expense photos).
+  const normalized = normalizeAppData(data);
+  // Expense receipt photos live in Storage with metadata in the
+  // details sidecar (attachments table is invoice/bill only) — fill
+  // in signed URLs the same way invoice/bill attachments get them.
+  const expenseUrlJobs: Promise<void>[] = [];
+  for (const e of normalized.expenses) {
+    for (const a of e.attachments ?? []) {
+      if (a.storagePath && !a.dataUrl) {
+        expenseUrlJobs.push(
+          attachmentSignedUrl(db, a.storagePath).then((u) => {
+            a.dataUrl = u;
+          })
+        );
+      }
+    }
+  }
+  await Promise.all(expenseUrlJobs);
+  return normalized;
 }
 
 /**
@@ -479,8 +601,11 @@ async function saveCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey
   // bill without an `attachments` array would otherwise throw
   // "e.attachments is not iterable" halfway through the save.
   const raw = normalizeAppData(data);
-  // 1. Upload pending images.
-  const uploads: { att: Attachment; ownerType: "invoice" | "bill"; ownerId: string }[] = [];
+  // 1. Upload pending images (invoice, bill AND expense receipts —
+  // expense photos used to be dropped here entirely, so a signed-in
+  // user's receipt vanished on reopen despite the UI promising it
+  // stays with the expense).
+  const uploads: { att: Attachment; ownerType: "invoice" | "bill" | "expense"; ownerId: string }[] = [];
   for (const inv of raw.invoices) {
     for (const a of inv.attachments ?? []) {
       if (!a.storagePath && a.dataUrl && isDataUrl(a.dataUrl)) uploads.push({ att: a, ownerType: "invoice", ownerId: inv.id });
@@ -491,13 +616,20 @@ async function saveCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey
       if (!a.storagePath && a.dataUrl && isDataUrl(a.dataUrl)) uploads.push({ att: a, ownerType: "bill", ownerId: b.id });
     }
   }
+  for (const e of raw.expenses) {
+    for (const a of e.attachments ?? []) {
+      if (!a.storagePath && a.dataUrl && isDataUrl(a.dataUrl)) uploads.push({ att: a, ownerType: "expense", ownerId: e.id });
+    }
+  }
   const next: AppData = JSON.parse(JSON.stringify(raw));
   for (const u of uploads) {
     const path = await uploadAttachmentImage(db, userId, profile, u.ownerType, u.ownerId, u.att);
     const list =
       u.ownerType === "invoice"
         ? next.invoices.find((i) => i.id === u.ownerId)?.attachments
-        : next.bills.find((b) => b.id === u.ownerId)?.attachments;
+        : u.ownerType === "bill"
+          ? next.bills.find((b) => b.id === u.ownerId)?.attachments
+          : next.expenses.find((e) => e.id === u.ownerId)?.attachments;
     const target = list?.find((a) => a.id === u.att.id);
     if (target) {
       target.storagePath = path;
@@ -548,53 +680,26 @@ async function saveCloudDataUnlocked(db: Db, userId: string, profile: ProfileKey
  * fallback until the save_books RPC is applied.
  */
 async function saveLegacyTables(db: Db, userId: string, profile: ProfileKey, next: AppData): Promise<void> {
+  // Same rows the save_books RPC would write (buildBooksPayload:
+  // explicit columns only, no-column fields packed into details) —
+  // one mapping for both paths, so legacy and RPC can never drift
+  // apart or carry an unknown column into an insert.
+  const payload = buildBooksPayload(next);
   // 2. Upsert the profile row (details).
-  const prof = await db.from("profiles").upsert({ ...rowBase(userId, profile), details: packedDetails(next), updated_at: new Date().toISOString() });
+  const prof = await db.from("profiles").upsert({ ...rowBase(userId, profile), details: payload.details, updated_at: new Date().toISOString() });
   if (prof.error) throw new Error(`Could not save profile: ${prof.error.message}`);
 
   // 3. Replace each child table.
   const base = rowBase(userId, profile);
-  await replaceTable(db, "customers", userId, profile, next.customers.map((c) => ({ ...base, ...c })));
-  await replaceTable(db, "vendors", userId, profile, next.vendors.map((v) => ({ ...base, ...v })));
-  await replaceTable(db, "products", userId, profile, next.products.map((p) => ({ ...base, ...p })));
-  await replaceTable(db, "accounts", userId, profile, next.accounts.map((a) => ({ ...base, ...a })));
-  await replaceTable(db, "employees", userId, profile, next.employees.map((e) => ({
-    ...base, id: e.id, name: e.name, email: e.email, role: e.role, type: e.type,
-    salary: e.salary, hourly_rate: e.hourlyRate, hours: e.hours,
-  })));
-  await replaceTable(db, "invoices", userId, profile, next.invoices.map((i) => ({
-    ...base, id: i.id, number: i.number, customer_id: i.customerId, date: i.date, due_date: i.dueDate,
-    lines: i.lines, subtotal: i.subtotal, hst: i.hst, total: i.total, status: i.status, source: i.source ?? null,
-  })));
-  await replaceTable(db, "bills", userId, profile, next.bills.map((b) => ({
-    ...base, id: b.id, number: b.number, vendor_id: b.vendorId, date: b.date, due_date: b.dueDate,
-    description: b.description, subtotal: b.subtotal, hst: b.hst, total: b.total, status: b.status,
-    expense_account: b.expenseAccount, source: b.source ?? null,
-  })));
-  await replaceTable(db, "expenses", userId, profile, next.expenses.map((e) => ({
-    ...base, id: e.id, date: e.date, description: e.description,
-    category: e.category, amount: e.amount, account: e.account,
-  })));
-  await replaceTable(db, "transactions", userId, profile, next.transactions.map((t) => ({ ...base, ...t })));
-  await replaceTable(db, "pay_runs", userId, profile, next.payRuns.map((r) => ({
-    ...base, id: r.id, period: r.period, date: r.date, status: r.status, stubs: r.stubs, gross: r.gross, net: r.net,
-  })));
-  await replaceTable(db, "ledger_entries", userId, profile, next.ledger.map((l) => ({ ...base, ...l })));
-  const attRows = [
-    ...next.invoices.flatMap((i) =>
-      (i.attachments ?? []).map((a) => ({
-        ...base, id: a.id, owner_type: "invoice", owner_id: i.id, name: a.name,
-        storage_path: a.storagePath ?? null, size_bytes: null, added_at: a.addedAt, ocr_text: a.ocrText ?? null,
-      }))
-    ),
-    ...next.bills.flatMap((b) =>
-      (b.attachments ?? []).map((a) => ({
-        ...base, id: a.id, owner_type: "bill", owner_id: b.id, name: a.name,
-        storage_path: a.storagePath ?? null, size_bytes: null, added_at: a.addedAt, ocr_text: a.ocrText ?? null,
-      }))
-    ),
-  ];
-  await replaceTable(db, "attachments", userId, profile, attRows);
+  const childTables = [
+    "customers", "vendors", "products", "accounts", "employees",
+    "invoices", "bills", "expenses", "transactions", "pay_runs",
+    "ledger_entries", "attachments",
+  ] as const;
+  for (const table of childTables) {
+    const rows = (payload[table] as Record<string, unknown>[]).map((r) => ({ ...base, ...r }));
+    await replaceTable(db, table, userId, profile, rows);
+  }
 }
 
 /** Does the cloud already hold data for this profile? */
@@ -604,10 +709,14 @@ export async function hasCloudData(db: Db, userId: string, profile: ProfileKey):
   return res.data !== null;
 }
 
+/* Legacy clear order: child tables first, profiles LAST (same as
+   clear_books). Deleting profiles first meant a crash mid-clear
+   left orphaned child rows behind a "no cloud books" load, which
+   the fresh-account path would then treat as a blank account. */
 const CLOUD_TABLES = [
-  "profiles", "customers", "vendors", "products", "accounts", "employees",
-  "invoices", "bills", "expenses", "transactions", "pay_runs",
-  "ledger_entries", "attachments",
+  "attachments", "ledger_entries", "pay_runs", "transactions",
+  "expenses", "bills", "invoices", "employees", "accounts",
+  "products", "vendors", "customers", "profiles",
 ] as const;
 
 /**

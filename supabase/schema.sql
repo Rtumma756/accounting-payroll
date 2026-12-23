@@ -314,7 +314,7 @@ alter default privileges in schema public
 --   supabase/migrations/0001_grants.sql          (grants; also above)
 --   supabase/migrations/0002_transactional_sync.sql
 --     (books_versions + books_backups + save_books/clear_books RPC;
---      AUTHORED, NOT APPLIED — owner approval required before running
---      it on the live project. The client falls back to legacy
---      replace-per-table sync, flagged, until it is applied.)
+--      APPLIED to the live project, verified Dec 23, 2026. The
+--      client falls back to flagged legacy replace-per-table sync
+--      only if the functions ever go missing.)
 -- =====================================================================
