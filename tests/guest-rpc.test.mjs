@@ -414,6 +414,8 @@ test("migration 0002: invoker, lock, version, backup, forced uid, grants", () =>
   assert.match(sql, /revoke all on function public\.clear_books\(text, bigint, uuid\) from public, anon/);
   assert.match(sql, /alter table public\.books_versions enable row level security/);
   assert.match(sql, /alter table public\.books_backups enable row level security/);
-  // Honesty: applied live (verified Dec 23, 2026 anon probe).
-  assert.match(sql, /STATUS: APPLIED/);
+  // Honesty: objects exist live and deny anon (verified Dec 23,
+  // 2026 anon probe); exact live SQL is unproven — never claim more.
+  assert.match(sql, /STATUS: objects exist on the live Supabase project and deny anon/);
+  assert.doesNotMatch(sql, /STATUS: APPLIED/);
 });

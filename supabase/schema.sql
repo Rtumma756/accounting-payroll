@@ -248,7 +248,10 @@ end $$;
 
 -- =====================================================================
 -- Storage: `attachments` bucket (PRIVATE).
--- Files are stored at <user-id>/<profile>/<invoice|bill>/<record-id>/<attachment-id>.jpg
+-- Files are stored at <user-id>/<profile>/<invoice|bill|expense>/<record-id>/<attachment-id>.jpg
+-- (expense receipt photos use the same bucket/path shape; their
+-- metadata rides in profiles.details, as the attachments table
+-- above only allows owner_type invoice/bill.)
 -- The app reads them back through time-limited signed URLs (7 days).
 -- Reads AND writes are restricted to the signed-in owner of the path
 -- prefix (<user-id>/...): no authenticated user can read another
@@ -314,7 +317,8 @@ alter default privileges in schema public
 --   supabase/migrations/0001_grants.sql          (grants; also above)
 --   supabase/migrations/0002_transactional_sync.sql
 --     (books_versions + books_backups + save_books/clear_books RPC;
---      APPLIED to the live project, verified Dec 23, 2026. The
---      client falls back to flagged legacy replace-per-table sync
---      only if the functions ever go missing.)
+--      objects exist on the live project and deny anon, verified
+--      Dec 23, 2026 by anonymous probe — exact live SQL unproven.
+--      The client falls back to flagged legacy replace-per-table
+--      sync only if the functions ever go missing.)
 -- =====================================================================

@@ -1,9 +1,11 @@
 -- =====================================================================
 -- Migration 0002 — transactional cloud sync (save_books / clear_books)
 -- ---------------------------------------------------------------------
--- STATUS: APPLIED to the live Supabase project (verified Dec 23,
--- 2026 by anonymous probe: books_versions + save_books/clear_books
--- exist and are permission-denied for anon, not missing). The
+-- STATUS: objects exist on the live Supabase project and deny anon
+-- (verified Dec 23, 2026 by anonymous probe: books_versions +
+-- save_books/clear_books present, permission-denied for anon, not
+-- missing; the probe cannot prove the live SQL matches this file
+-- exactly). The
 -- client still detects missing functions and falls back to the
 -- flagged legacy replace-per-table path if they ever vanish
 -- (lib/cloud.ts: cloudUsedLegacyFallback()). Re-running this file

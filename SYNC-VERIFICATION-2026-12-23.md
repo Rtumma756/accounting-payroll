@@ -5,7 +5,7 @@
   no sending/contacting, no spending, no GST/PST decision.**
 - Production https://accounting-payroll.vercel.app untouched.
 
-## Migration 0002 live status — APPLIED (docs were stale)
+## Migration 0002 live status — objects exist, deny anon (docs were stale)
 
 Anonymous probe Dec 23, 2026 (public publishable key from the
 production bundle, no session, no write possible):
@@ -18,8 +18,11 @@ production bundle, no session, no write possible):
   revoked from anon; missing functions return PGRST202).
 - Control `GET /rest/v1/profiles` → HTTP 200 `[]` (RLS, no rows anon).
 
-So transactional sync is live; QUALITY-BAR/README/schema/migration
-header said "authored, not applied" and are corrected in this branch.
+So the 0002 objects exist on the live project and deny anon;
+QUALITY-BAR/README/schema/migration header said "authored, not
+applied" and are corrected in this branch. The anonymous probe
+cannot prove the live SQL matches the migration file exactly —
+that needs the signed-in round-trip below.
 The flagged legacy replace-per-table path remains only as a fallback
 if the RPCs ever go missing.
 

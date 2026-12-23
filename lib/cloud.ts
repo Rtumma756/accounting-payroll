@@ -215,13 +215,19 @@ export function packedDetails(d: AppData): ProfileDetails {
   }
   const expenseAttachments: NonNullable<ProfileDetails["expenseAttachments"]> = {};
   for (const e of d.expenses ?? []) {
-    const atts = (e.attachments ?? []).map((a) => ({
-      id: a.id,
-      name: a.name,
-      storagePath: a.storagePath ?? undefined,
-      addedAt: a.addedAt,
-      ocrText: a.ocrText ?? undefined,
-    }));
+    // Only photos whose file actually reached Storage are packed:
+    // metadata without a path would reopen as a broken empty photo
+    // (the bytes are never packed). saveCloudData uploads first, so
+    // a pathless photo here was never uploaded and must not sync.
+    const atts = (e.attachments ?? [])
+      .filter((a) => a.storagePath)
+      .map((a) => ({
+        id: a.id,
+        name: a.name,
+        storagePath: a.storagePath,
+        addedAt: a.addedAt,
+        ocrText: a.ocrText ?? undefined,
+      }));
     if (atts.length > 0) expenseAttachments[e.id] = atts;
   }
   return {
@@ -379,17 +385,21 @@ export function normalizeAppData(d: AppData): AppData {
       attachments:
         e.attachments !== undefined
           ? arr(e.attachments)
-          : (expenseAttachments[e.id] ?? []).map((a) => ({
-              id: a.id,
-              name: a.name,
-              // Signed URL is filled in by loadCloudData; a local
-              // copy that only has the sidecar has no bytes to show
-              // until then.
-              dataUrl: "",
-              addedAt: a.addedAt,
-              ocrText: a.ocrText ?? undefined,
-              storagePath: a.storagePath ?? undefined,
-            })),
+          : (expenseAttachments[e.id] ?? [])
+              // A sidecar entry with no Storage path has no file to
+              // show — drop it rather than resurrect a broken photo.
+              .filter((a) => a.storagePath)
+              .map((a) => ({
+                id: a.id,
+                name: a.name,
+                // Signed URL is filled in by loadCloudData; a local
+                // copy that only has the sidecar has no bytes to show
+                // until then.
+                dataUrl: "",
+                addedAt: a.addedAt,
+                ocrText: a.ocrText ?? undefined,
+                storagePath: a.storagePath ?? undefined,
+              })),
     })),
     transactions: arr(d.transactions),
     payRuns: arr(d.payRuns).map((r) => ({

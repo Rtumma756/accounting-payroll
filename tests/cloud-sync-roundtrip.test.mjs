@@ -346,6 +346,68 @@ test("scheduler: same key supersedes, cancel/flush are per-key", async () => {
   assert.deepEqual(ran.slice(1).sort(), [["u:company", "a"], ["u:personal", "b"]]);
 });
 
+test("scheduler: flush awaits a timer-fired in-flight save, then a newer edit", async () => {
+  const ran = [];
+  const gates = [];
+  const sched = new DebouncedSyncScheduler((key, v) => {
+    ran.push([key, v]);
+    return new Promise((resolve) => gates.push(resolve));
+  }, 5);
+  sched.schedule("u:company", "timer-fired");
+  await new Promise((r) => setTimeout(r, 25)); // timer fires; save now in flight
+  assert.deepEqual(ran, [["u:company", "timer-fired"]]);
+  assert.equal(sched.has("u:company"), false); // no longer pending…
+  let flushed = false;
+  const flushing = sched.flush("u:company").then(() => { flushed = true; });
+  sched.schedule("u:company", "newer-edit"); // scheduled during the flush
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(flushed, false); // …but flush still waits for the in-flight save
+  gates.shift()(); // release the timer-fired save
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(ran, [["u:company", "timer-fired"], ["u:company", "newer-edit"]]);
+  assert.equal(flushed, false); // and for the newer edit it picked up
+  gates.shift()();
+  await flushing;
+  assert.equal(flushed, true);
+});
+
+test("scheduler: concurrent flush/flushAll run each save once; edits during flushAll flush too", async () => {
+  const counts = new Map();
+  const sched = new DebouncedSyncScheduler(async (key, v) => {
+    counts.set(v, (counts.get(v) ?? 0) + 1);
+    await new Promise((r) => setTimeout(r, 20));
+  }, 5);
+  sched.schedule("u:company", "a");
+  sched.schedule("u:personal", "b");
+  const all = Promise.all([sched.flushAll(), sched.flushAll(), sched.flush("u:company")]);
+  await new Promise((r) => setTimeout(r, 5));
+  sched.schedule("u:personal", "c"); // edit made while flushAll is running
+  await all;
+  assert.deepEqual([...counts.entries()].sort(), [["a", 1], ["b", 1], ["c", 1]]);
+  assert.equal(sched.has("u:company"), false);
+  assert.equal(sched.has("u:personal"), false);
+});
+
+test("expense photo without a Storage path is never packed or resurrected", () => {
+  const data = emptyData("company");
+  data.expenses = [{
+    id: "exp-1", date: "2026-12-01", description: "Fuel", category: "Travel",
+    amount: 50, account: "Travel",
+    attachments: [
+      { id: "att-local", name: "local.jpg", dataUrl: "data:image/jpeg;base64,AAAA", addedAt: "2026-12-01" },
+      { id: "att-cloud", name: "cloud.jpg", dataUrl: "", addedAt: "2026-12-01", storagePath: "u/company/expense/exp-1/att-cloud.jpg" },
+    ],
+  }];
+  const packed = packedDetails(data);
+  assert.deepEqual(packed.expenseAttachments["exp-1"].map((a) => a.id), ["att-cloud"]);
+  // A stale sidecar entry with no path unpacks to nothing, not a
+  // broken empty photo.
+  const stale = emptyData("company");
+  stale.expenses = [{ id: "exp-1", date: "2026-12-01", description: "Fuel", category: "Travel", amount: 50, account: "Travel" }];
+  stale.details = { ...stale.details, expenseAttachments: { "exp-1": [{ id: "att-x", name: "x.jpg", addedAt: "2026-12-01" }] } };
+  assert.deepEqual(normalizeAppData(stale).expenses[0].attachments, []);
+});
+
 test("page wiring: per-profile debounced sync, flush before load/sign-out", () => {
   const page = readFileSync(new URL("../app/app/page.tsx", import.meta.url), "utf8");
   // One shared timer used to let an edit in the other profile cancel

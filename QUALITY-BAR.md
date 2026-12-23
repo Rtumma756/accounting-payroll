@@ -114,8 +114,10 @@ Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
   Dec 23, 2026 by anonymous probe (public publishable key, no
   session, no write possible): `books_versions` and both RPCs exist
   on the live project (42501 permission-denied for anon, not
-  missing-table/function errors) — migration 0002 IS applied; the
-  legacy path is now only a flagged fallback if the RPCs vanish.
+  missing-table/function errors) — the 0002 objects exist live and
+  deny anon (the probe cannot prove the live SQL matches the file
+  exactly); the legacy path is now only a flagged fallback if the
+  RPCs vanish.
 - Signed-in round-trip fidelity: every UI-set field with no table
   column (vendor defaultAccount, invoice taxMode/taxLabel/taxRate/
   sentAt/amountPaid, pay-run employer/remittance fields, expense
@@ -129,8 +131,12 @@ Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
 - Debounced sync is per user+profile (lib/sync-scheduler.ts): an
   edit in one profile never cancels the other's pending sync;
   pending sync flushes before that profile's cloud load and before
-  sign-out; explicit migrate/start-fresh/clear cancels only its own
-  profile's pending snapshot.
+  sign-out; flush/flushAll also await a timer-fired in-flight save
+  (tracked per key) and flush edits scheduled during the flush;
+  concurrent flushes run each save once; explicit
+  migrate/start-fresh/clear cancels only its own profile's pending
+  snapshot. Expense-photo metadata without a Storage path is never
+  packed or resurrected.
 - Legacy offer: claim recorded on the offer path before the dialog;
   `hasLegacyBookRecords` counts every entity type + feature data +
   filled details (empty copy does not count).
@@ -149,8 +155,9 @@ Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
 
 ## Known residuals (ranked, not yet fixed)
 1. Signed-in sync has not yet been exercised end-to-end against the
-   live project with a real account session (migration 0002 itself
-   IS applied — verified Dec 23, 2026, see above). Round-trip,
+   live project with a real account session (the 0002 objects
+   exist live and deny anon — verified Dec 23, 2026, see above;
+   exact live SQL unproven until that signed-in round-trip). Round-trip,
    version-conflict and legacy-fallback behaviour are proven against
    a fake Supabase + embedded Postgres; live Auth/RLS/Storage-policy
    behaviour and a second-device reopen remain for the independent
