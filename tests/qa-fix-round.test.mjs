@@ -143,7 +143,9 @@ test("D3: exact ITC is preserved on edit/OCR until amount or tick changes", () =
   // expense tax splits when it matches the mode, else stays exact.
   assert.match(pageSrc, /billTaxComponents\(sub, hstApplies, hstOverride, taxMode\)/);
   assert.match(pageSrc, /expenseComponentSplit\(amt, hstIncluded, exactHst, taxMode\)/);
-  assert.match(pageSrc, /expenseComponentSplit\(apply\.total, true, null, taxMode\)\.hst - apply\.hst/);
+  // Exact to the cent (no ±$0.01 tolerance): a receipt tax 1¢ off
+  // the mode split stays unsplit-exact via storedHstOverride.
+  assert.match(pageSrc, /storedHstOverride\(apply\.hst, expenseComponentSplit\(apply\.total, true, null, taxMode\)\.hst\)/);
   assert.match(pageSrc, /expenseFormSplit\(parseFloat\(subtotalStr\) \|\| 0, hstApplies, hstOverride, taxRate\)/);
 });
 

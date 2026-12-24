@@ -94,9 +94,15 @@ Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
   split stays one unsplit component in the legacy HST Payable /
   HST Receivable (ITC) accounts — never an invented split. Legacy
   records derive components on load only when their known mode
-  reproduces the stored tax (±$0.01; old QC $15.47 and modeless
-  bills/expenses stay unsplit legacy); derived components are
-  display-only and never packed to cloud. Reports/dashboard/Genie
+  reproduces the stored tax EXACTLY to the cent (no ±$0.01
+  tolerance anywhere — derivation, posting, duplicate/recurring
+  and sidecar packing all enforce hst = Σ components via
+  exactTaxComponents; legacy BC $11.46 with stored tax $1.38 vs
+  GST $0.57 + PST $0.80 = $1.37 stays unsplit-exact so a
+  duplicate posts AR $12.84 = $11.46 + $1.38 balanced, never
+  1¢ out; old QC $15.47 and modeless bills/expenses likewise
+  stay unsplit legacy); derived components are display-only and
+  never packed to cloud. Reports/dashboard/Genie
   show per-authority rows (CRA GST/HST−ITC, PST/RST to province,
   Revenu Québec QST−ITR, legacy combined line) tying to ledger
   balances. Rates: NS HST 14% (Apr 2025), NB/NL/PEI 15%, QC GST 5%

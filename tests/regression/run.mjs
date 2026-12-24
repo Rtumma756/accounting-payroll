@@ -198,6 +198,45 @@ check("legacy BC invoice derives GST+PST components (display only)",
 check("legacy QC invoice at old $15.47 stays unsplit legacy",
   tax.isUnsplitComponents(
     tax.deriveInvoiceComponents({ lines: [{ qty: 1, rate: 100 }], hst: 15.47, taxMode: "qc" })));
+// Tester Medium Dec 24: legacy BC $11.46 stored tax $1.38 vs split
+// GST $0.57 + PST $0.80 = $1.37 — no ±$0.01 tolerance anywhere:
+// derivation, duplicate and posting stay unsplit-exact and balanced.
+{
+  const derived = tax.deriveInvoiceComponents(
+    { lines: [{ qty: 1, rate: 11.46 }], hst: 1.38, taxMode: "bc" });
+  check("legacy BC $11.46/$1.38 derives unsplit-exact (Σ = hst), not the $1.37 split",
+    tax.isUnsplitComponents(derived) && eq(tax.componentsTotal(derived), 1.38),
+    JSON.stringify(derived));
+  const dup = tax.exactTaxComponents(derived.map((c) => ({ ...c, derived: undefined })), 1.38);
+  const d = { accounts: [], ledger: [] };
+  const base = { date: "2026-12-24", description: "Invoice INV-2", ref: "INV-2" };
+  const lines = [
+    { ...base, account: "1100 Accounts Receivable", debit: 12.84, credit: 0 },
+    { ...base, account: "4000 Consulting Revenue", debit: 0, credit: 11.46 },
+    ...require(join(outDir, "accounts.js")).invoiceTaxLines(d, base, dup, 1.38),
+  ];
+  check("duplicate of legacy BC $11.46 balances (AR $12.84 = $11.46 + $1.38 legacy)",
+    eq(lines.reduce((s, l) => s + l.debit - l.credit, 0), 0)
+    && lines.some((l) => /HST Payable/.test(l.account) && eq(l.credit, 1.38)),
+    JSON.stringify(lines));
+  // Sweep: multi-component modes, cent bases $0.01–$50, legacy
+  // combined-rate stored tax — derived Σ always equals hst.
+  let sweepOk = true;
+  let sweepMismatches = 0;
+  for (const modeId of ["bc", "sk", "mb", "qc"]) {
+    const mode = tax.taxModeById(modeId);
+    for (let cents = 1; cents <= 5000 && sweepOk; cents++) {
+      const baseAmt = cents / 100;
+      const storedTax = Math.round(baseAmt * mode.totalRate * 100) / 100;
+      if (tax.calcTax([{ qty: 1, rate: baseAmt }], mode).tax !== storedTax) sweepMismatches++;
+      const comps = tax.deriveInvoiceComponents(
+        { lines: [{ qty: 1, rate: baseAmt }], hst: storedTax, taxMode: modeId });
+      if (tax.componentsTotal(comps) !== storedTax) sweepOk = false;
+    }
+  }
+  check("sweep bc/sk/mb/qc $0.01–$50: derived Σ = stored hst (incl. 1¢ rounding cases)",
+    sweepOk && sweepMismatches > 0, `mismatches hit: ${sweepMismatches}`);
+}
 const mixed = tax.calcTax(
   [{ qty: 1, rate: 100 }, { qty: 1, rate: 50, tax: "zero" }],
   tax.taxModeById("on-hst"));

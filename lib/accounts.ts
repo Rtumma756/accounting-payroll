@@ -13,7 +13,7 @@
  */
 import { qbTypeFor } from "./onboarding";
 import { round2, uid, type Account, type AppData, type LedgerEntry, type TaxComponent } from "./types";
-import { componentsTotal, recoverableTotal, unsplitComponent } from "./tax";
+import { componentsTotal, exactTaxComponents, recoverableTotal } from "./tax";
 
 export function accountByName(d: AppData, name: string): Account | undefined {
   return d.accounts.find((a) => a.name.trim().toLowerCase() === name.trim().toLowerCase());
@@ -127,19 +127,16 @@ export function taxReceivableLabelFor(d: AppData, c: TaxComponent): string {
 export type PostingLine = Omit<LedgerEntry, "id">;
 
 /** Components usable for posting: the saved split when it sums to
-    the record's combined tax (±$0.01), else one unsplit legacy
-    component for the combined amount — never an invented split,
-    never an unbalanced journal. */
+    the record's combined tax EXACTLY, else one unsplit legacy
+    component for the exact combined amount — never an invented
+    split, never an unbalanced journal. (A ±$0.01 tolerance here
+    posted duplicate/recurring legacy invoices 1¢ out of balance:
+    AR $12.84 vs revenue + GST/PST credits $12.83.) */
 export function postingComponents(
   components: TaxComponent[] | undefined,
   combinedTax: number
 ): TaxComponent[] {
-  const tax = round2(Math.max(0, Number.isFinite(combinedTax) ? combinedTax : 0));
-  if (tax === 0) return [];
-  if (components && components.length > 0 && Math.abs(componentsTotal(components) - tax) <= 0.01) {
-    return components;
-  }
-  return unsplitComponent(tax, { legacy: true });
+  return exactTaxComponents(components, combinedTax);
 }
 
 /** Credit lines for tax collected on an invoice — one per component

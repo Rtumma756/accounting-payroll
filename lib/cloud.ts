@@ -29,6 +29,7 @@ import {
   deriveBillComponents,
   deriveExpenseComponents,
   deriveInvoiceComponents,
+  exactTaxComponents,
   sanitizeTaxComponents,
 } from "./tax";
 
@@ -195,15 +196,21 @@ export function packedDetails(d: AppData): ProfileDetails {
   }
   // Tax components ride the sidecars (Option B split, no migration).
   // Derived-on-load components are display-only and are NEVER packed:
-  // loading pre-split books must not rewrite their storage.
-  const packComponents = (components: TaxComponent[] | undefined) =>
-    components && components.length > 0 && !components.some((c) => c.derived)
-      ? components
-      : undefined;
+  // loading pre-split books must not rewrite their storage. A split
+  // that doesn't sum to the record's tax EXACTLY is packed as one
+  // unsplit component for the exact amount — a sidecar must never
+  // persist hst ≠ Σ components (the duplicate-legacy 1¢ bug).
+  const packComponents = (components: TaxComponent[] | undefined, hst: number) => {
+    if (!components || components.length === 0 || components.some((c) => c.derived)) {
+      return undefined;
+    }
+    const exact = exactTaxComponents(components, hst);
+    return exact.length > 0 ? exact : undefined;
+  };
   const expenseTax: NonNullable<ProfileDetails["expenseTax"]> = {};
   for (const e of d.expenses ?? []) {
     const entry: NonNullable<ProfileDetails["expenseTax"]>[string] = { hst: e.hst ?? 0 };
-    const components = packComponents(e.taxComponents);
+    const components = packComponents(e.taxComponents, e.hst ?? 0);
     if (components) entry.taxComponents = components;
     if (e.taxMode !== undefined) entry.taxMode = e.taxMode;
     if (e.taxLabel !== undefined) entry.taxLabel = e.taxLabel;
@@ -224,7 +231,7 @@ export function packedDetails(d: AppData): ProfileDetails {
     if (i.taxRate !== undefined) extra.taxRate = i.taxRate;
     if (i.sentAt !== undefined) extra.sentAt = i.sentAt;
     if (i.amountPaid !== undefined) extra.amountPaid = i.amountPaid;
-    const components = packComponents(i.taxComponents);
+    const components = packComponents(i.taxComponents, i.hst);
     if (components) extra.taxComponents = components;
     if (Object.keys(extra).length > 0) invoiceExtras[i.id] = extra;
   }
@@ -234,7 +241,7 @@ export function packedDetails(d: AppData): ProfileDetails {
     if (b.taxMode !== undefined) extra.taxMode = b.taxMode;
     if (b.taxLabel !== undefined) extra.taxLabel = b.taxLabel;
     if (b.taxRate !== undefined) extra.taxRate = b.taxRate;
-    const components = packComponents(b.taxComponents);
+    const components = packComponents(b.taxComponents, b.hst);
     if (components) extra.taxComponents = components;
     if (Object.keys(extra).length > 0) billExtras[b.id] = extra;
   }

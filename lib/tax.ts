@@ -307,6 +307,35 @@ export function unsplitComponent(
   ];
 }
 
+/** Components that may be shown, persisted or posted against a
+    record's combined tax: the given split ONLY when its amounts sum
+    to that tax EXACTLY (to the cent, after round2) — otherwise one
+    unsplit component for the exact combined amount. There is no
+    ±$0.01 tolerance: a split summing to $1.37 against stored tax of
+    $1.38 (legacy BC $11.46, combined-rate rounding) posted a journal
+    1¢ out of balance when duplicated/recurring, and persisted
+    hst ≠ Σ components. The stored combined figure is authoritative;
+    a split that doesn't reproduce it exactly is not invented,
+    plugged, or partially trusted. */
+export function exactTaxComponents(
+  components: TaxComponent[] | undefined,
+  combinedTax: number,
+  opts: { legacy?: boolean; derived?: boolean } = {}
+): TaxComponent[] {
+  const tax = safeAmount(combinedTax);
+  if (tax === 0) return [];
+  if (components && components.length > 0) {
+    const normalized = components.map((c) => ({ ...c, amount: round2(c.amount) }));
+    if (
+      normalized.every((c) => Number.isFinite(c.amount) && c.amount >= 0) &&
+      componentsTotal(normalized) === tax
+    ) {
+      return normalized;
+    }
+  }
+  return unsplitComponent(tax, { legacy: opts.legacy ?? true, derived: opts.derived });
+}
+
 /** "GST 5% $5.00 · PST 7% $7.00" — component breakdown for lists,
     forms and print. Unsplit shows its honest label. */
 export function componentsLabel(components: TaxComponent[] | undefined, fmtMoney: (n: number) => string): string {
@@ -416,9 +445,10 @@ export function expenseComponentSplit(
 }
 
 /** Posting split for a STORED expense: its saved components when
-    they sum to the stored tax (±$0.01), else the legacy unsplit
+    they sum to the stored tax EXACTLY, else the legacy unsplit
     treatment of the stored amount — never an invented split and
-    never an unbalanced journal. */
+    never an unbalanced journal (a ±$0.01 tolerance here posted
+    journals 1¢ out of balance). */
 export function storedExpenseComponentSplit(
   amount: number,
   hst: number | undefined,
@@ -426,10 +456,7 @@ export function storedExpenseComponentSplit(
 ): ExpenseComponentSplit {
   const total = safeAmount(amount);
   const tax = Math.min(safeAmount(hst ?? 0), total);
-  const usable =
-    components && components.length > 0 && Math.abs(componentsTotal(components) - tax) <= 0.01
-      ? components
-      : unsplitComponent(tax, { legacy: true });
+  const usable = exactTaxComponents(components, tax);
   const recoverable = Math.min(recoverableTotal(usable), total);
   return {
     amount: total,
@@ -443,19 +470,33 @@ export function storedExpenseComponentSplit(
 
 /* ---------- legacy derivation (display/report only) ----------
    Pre-split records carry no components. On load, a record whose
-   known tax mode reproduces its stored combined tax (±$0.01) gets
-   derived components for display; anything else (no mode on file,
-   old Quebec 15.47% math, exact import amounts) stays one unsplit
-   legacy component. Ledger history is never rewritten — legacy
-   balances stay in the legacy accounts and report on the legacy
-   line. Derived components are marked and never packed to cloud. */
+   known tax mode reproduces its stored combined tax EXACTLY (to
+   the cent) gets derived components for display; anything else
+   (no mode on file, old Quebec 15.47% math, exact import amounts,
+   or combined-rate rounding that differs from the per-component
+   sum by 1¢ — e.g. legacy BC $11.46, stored tax $1.38 vs
+   GST $0.57 + PST $0.80 = $1.37) stays one unsplit legacy
+   component for the exact stored amount. A ±$0.01 tolerance here
+   let duplicate/recurring invoices post 1¢ out of balance and
+   persist hst ≠ Σ components. Stored components that don't sum
+   to the stored tax are likewise replaced by the exact unsplit
+   amount (derived-ness preserved, so a pre-split record's storage
+   is still never rewritten, while a persisted mismatched split
+   is repaired on the next save). Ledger history is never
+   rewritten — legacy balances stay in the legacy accounts and
+   report on the legacy line. Derived components are marked and
+   never packed to cloud. */
 
 export function deriveInvoiceComponents(inv: Pick<Invoice, "lines" | "hst" | "taxMode" | "taxComponents">): TaxComponent[] {
-  if (inv.taxComponents && inv.taxComponents.length > 0) return inv.taxComponents;
+  if (inv.taxComponents && inv.taxComponents.length > 0) {
+    return exactTaxComponents(inv.taxComponents, inv.hst, {
+      derived: inv.taxComponents.some((c) => c.derived),
+    });
+  }
   if (safeAmount(inv.hst) === 0) return [];
   if (isKnownTaxMode(inv.taxMode)) {
     const calc = calcTax(inv.lines ?? [], taxModeById(inv.taxMode));
-    if (Math.abs(calc.tax - safeAmount(inv.hst)) <= 0.01 && calc.components.length > 0) {
+    if (calc.tax === safeAmount(inv.hst) && calc.components.length > 0) {
       return calc.components.map((c) => ({ ...c, derived: true }));
     }
   }
@@ -463,11 +504,15 @@ export function deriveInvoiceComponents(inv: Pick<Invoice, "lines" | "hst" | "ta
 }
 
 export function deriveBillComponents(bill: Pick<Bill, "subtotal" | "hst" | "taxMode" | "taxComponents">): TaxComponent[] {
-  if (bill.taxComponents && bill.taxComponents.length > 0) return bill.taxComponents;
+  if (bill.taxComponents && bill.taxComponents.length > 0) {
+    return exactTaxComponents(bill.taxComponents, bill.hst, {
+      derived: bill.taxComponents.some((c) => c.derived),
+    });
+  }
   if (safeAmount(bill.hst) === 0) return [];
   if (isKnownTaxMode(bill.taxMode)) {
     const components = componentsForBase(bill.subtotal, taxModeById(bill.taxMode));
-    if (components.length > 0 && Math.abs(componentsTotal(components) - safeAmount(bill.hst)) <= 0.01) {
+    if (components.length > 0 && componentsTotal(components) === safeAmount(bill.hst)) {
       return components.map((c) => ({ ...c, derived: true }));
     }
   }
@@ -477,12 +522,16 @@ export function deriveBillComponents(bill: Pick<Bill, "subtotal" | "hst" | "taxM
 export function deriveExpenseComponents(
   exp: Pick<Expense, "amount" | "hst" | "taxMode" | "taxComponents">
 ): TaxComponent[] {
-  if (exp.taxComponents && exp.taxComponents.length > 0) return exp.taxComponents;
+  if (exp.taxComponents && exp.taxComponents.length > 0) {
+    return exactTaxComponents(exp.taxComponents, exp.hst ?? 0, {
+      derived: exp.taxComponents.some((c) => c.derived),
+    });
+  }
   const tax = safeAmount(exp.hst ?? 0);
   if (tax === 0) return [];
   if (isKnownTaxMode(exp.taxMode)) {
     const split = expenseComponentSplit(exp.amount, true, null, taxModeById(exp.taxMode));
-    if (split.components.length > 0 && Math.abs(split.hst - tax) <= 0.01) {
+    if (split.components.length > 0 && split.hst === tax) {
       return split.components.map((c) => ({ ...c, derived: true }));
     }
   }

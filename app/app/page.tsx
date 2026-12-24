@@ -32,7 +32,7 @@ import type {
   Vendor,
 } from "@/lib/types";
 import { fmt, HST_RATE, isoLocalDate, round2, uid } from "@/lib/types";
-import { billTaxComponents, billTotals, calcTax, componentsLabel, defaultTaxModeId, expenseComponentSplit, expenseFormSplit, hstFilingDue, invoiceTotals, isUnsplitComponents, ocrHstDefaults, safeAmount, storedExpenseComponentSplit, storedHstOverride, taxModeById, unsplitComponent, TAX_MODES } from "@/lib/tax";
+import { billTaxComponents, billTotals, calcTax, componentsLabel, defaultTaxModeId, exactTaxComponents, expenseComponentSplit, expenseFormSplit, hstFilingDue, invoiceTotals, isUnsplitComponents, ocrHstDefaults, safeAmount, storedExpenseComponentSplit, storedHstOverride, taxModeById, unsplitComponent, TAX_MODES } from "@/lib/tax";
 import { dataUrlBytes, formatBytes, makeAttachment, processImageFile } from "@/lib/attachments";
 import {
   parseBankCsv,
@@ -1773,11 +1773,27 @@ export default function Home() {
     const number = nextInvoiceNumber(d2.invoices);
     const due = new Date(date + "T00:00:00");
     due.setDate(due.getDate() + 30);
+    // A duplicated invoice is a NEW document: derived-on-load
+    // components become its real split (and persist via sidecar) —
+    // but only when they sum to the stored tax EXACTLY. A legacy
+    // combined-rate figure can differ from the per-component sum
+    // by 1¢ (BC $11.46: stored tax $1.38, GST $0.57 + PST $0.80 =
+    // $1.37); copying that split posted AR $12.84 against credits
+    // of $12.83 and persisted hst ≠ Σ. exactTaxComponents keeps
+    // the template's subtotal/tax/total untouched and falls back
+    // to one unsplit legacy component for the exact stored tax.
+    const subtotal = round2(template.subtotal);
+    const hst = round2(template.hst);
+    const taxComponents = exactTaxComponents(
+      template.taxComponents?.map((c) => ({ ...c, derived: undefined })),
+      hst
+    );
     const next: Invoice = {
       ...template,
-      // A duplicated invoice is a NEW document: derived-on-load
-      // components become its real split (and persist via sidecar).
-      taxComponents: template.taxComponents?.map((c) => ({ ...c, derived: undefined })),
+      subtotal,
+      hst,
+      total: round2(subtotal + hst),
+      taxComponents: taxComponents.length > 0 ? taxComponents : undefined,
       id: uid("inv"),
       number,
       date,
@@ -10476,10 +10492,11 @@ function ExpenseForm({
     // splits (GST ITC / PST cost / QST ITR); when it doesn't, the
     // exact amount is kept unsplit — never dropped, never invented.
     setHstIncluded(apply.hst > 0);
+    // Exact to the cent: a receipt tax even 1¢ off the mode split
+    // is kept unsplit-exact, never silently recomputed.
     setExactHst(
-      apply.hst > 0 &&
-        Math.abs(expenseComponentSplit(apply.total, true, null, taxMode).hst - apply.hst) > 0.01
-        ? apply.hst
+      apply.hst > 0
+        ? storedHstOverride(apply.hst, expenseComponentSplit(apply.total, true, null, taxMode).hst)
         : null
     );
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));

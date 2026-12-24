@@ -10,6 +10,7 @@ import {
   deriveBillComponents,
   deriveExpenseComponents,
   deriveInvoiceComponents,
+  exactTaxComponents,
   expenseComponentSplit,
   isUnsplitComponents,
   sanitizeTaxComponents,
@@ -19,6 +20,7 @@ import {
 } from "../lib/tax.ts";
 import {
   invoiceTaxLines,
+  postingComponents,
   purchaseTaxLines,
   taxSummary,
 } from "../lib/accounts.ts";
@@ -280,6 +282,126 @@ test("legacy: known mode matching stored tax derives split; else unsplit", () =>
   assert.deepEqual(deriveInvoiceComponents({ lines: [{ qty: 1, rate: 100 }], hst: 0, taxMode: "bc" }), []);
 });
 
+test("legacy 1¢: BC $11.46 stored tax $1.38 stays unsplit-exact; duplicate balances", () => {
+  // Tester Medium (Dec 24): legacy combined-rate rounding stored
+  // tax $1.38 on $11.46, but the per-component split is
+  // GST $0.57 + PST $0.80 = $1.37. The old ±$0.01 tolerance
+  // derived that split, and duplicate/recurring copied the stored
+  // hst/total while posting the split: AR $12.84 vs credits
+  // $12.83, persisting hst ≠ Σ components.
+  const legacy = { lines: [{ qty: 1, rate: 11.46 }], subtotal: 11.46, hst: 1.38, total: 12.84, taxMode: "bc" };
+  const derived = deriveInvoiceComponents(legacy);
+  assert.ok(isUnsplitComponents(derived), "1¢-off split is not derived");
+  assert.equal(derived[0].amount, 1.38);
+  assert.ok(derived[0].derived, "still display-only on the legacy record");
+  assert.equal(componentsTotal(derived), legacy.hst, "hst = Σ components");
+  assert.ok(isUnsplitComponents(deriveBillComponents({ subtotal: 11.46, hst: 1.38, taxMode: "bc" })));
+  assert.ok(isUnsplitComponents(deriveExpenseComponents({ amount: 12.84, hst: 1.38, taxMode: "bc" })));
+
+  // Duplicate/recurring (createInvoiceFromTemplate): derived flag
+  // stripped through exactTaxComponents, amounts untouched.
+  const dupComponents = exactTaxComponents(
+    derived.map((c) => ({ ...c, derived: undefined })),
+    legacy.hst
+  );
+  assert.ok(isUnsplitComponents(dupComponents));
+  assert.equal(dupComponents[0].derived, undefined, "new document persists its components");
+  assert.equal(componentsTotal(dupComponents), legacy.hst);
+  const d = emptyBooks();
+  const base = { date: "2026-12-24", description: "Invoice INV-2 — Client", ref: "INV-2" };
+  post(d, [
+    { ...base, account: "1100 Accounts Receivable", debit: legacy.total, credit: 0 },
+    { ...base, account: "4000 Consulting Revenue", debit: 0, credit: legacy.subtotal },
+    ...invoiceTaxLines(d, base, dupComponents, legacy.hst),
+  ]);
+  assert.equal(netByName(d, "HST Payable"), -1.38, "exact tax posts to legacy combined");
+  assert.equal(netByName(d, "GST/HST Payable"), 0);
+  assert.equal(netByName(d, "PST Payable"), 0);
+  balanced(d);
+
+  // A split already persisted by the buggy duplicate (Σ $1.37 vs
+  // hst $1.38, either direction) is repaired to unsplit-exact on
+  // load and can never post unbalanced.
+  const buggySplit = [
+    { code: "GST", label: "GST", rate: 0.05, amount: 0.57, recoverable: true, authority: "CRA" },
+    { code: "PST", label: "PST", rate: 0.07, amount: 0.8, recoverable: false, authority: "BC" },
+  ];
+  for (const hst of [1.38, 1.36]) {
+    const repaired = deriveInvoiceComponents({ ...legacy, hst, taxComponents: buggySplit });
+    assert.ok(isUnsplitComponents(repaired), `Σ≠hst (${hst}) repairs to unsplit`);
+    assert.equal(componentsTotal(repaired), hst);
+    assert.equal(repaired[0].derived, undefined, "persisted mismatch repairs on next save");
+    assert.equal(componentsTotal(postingComponents(buggySplit, hst)), hst);
+    const d2 = emptyBooks();
+    const b2 = { date: "2026-12-24", description: "Invoice INV-3", ref: "INV-3" };
+    post(d2, [
+      { ...b2, account: "1100 Accounts Receivable", debit: round2(11.46 + hst), credit: 0 },
+      { ...b2, account: "4000 Consulting Revenue", debit: 0, credit: 11.46 },
+      ...invoiceTaxLines(d2, b2, buggySplit, hst),
+    ]);
+    balanced(d2);
+    // Bill/expense purchase side: same exact rule, balanced journal.
+    const purchase = purchaseTaxLines(d2, b2, buggySplit, hst);
+    assert.equal(round2(purchase.recoverable + purchase.nonRecoverable), hst);
+    const stored = storedExpenseComponentSplit(round2(11.46 + hst), hst, buggySplit);
+    assert.ok(isUnsplitComponents(stored.components));
+    assert.equal(componentsTotal(stored.components), hst);
+    assert.equal(round2(stored.net + stored.recoverable), stored.amount);
+  }
+  // An exact split is still honoured as a split (no overcorrection).
+  assert.deepEqual(amounts(exactTaxComponents(buggySplit, 1.37)), { GST: 0.57, PST: 0.8 });
+  assert.deepEqual(exactTaxComponents(buggySplit, 0), []);
+});
+
+test("sweep: legacy combined-rate records always derive/post balanced, hst = Σ", () => {
+  // Every multi-component mode, every cent base $0.01–$100.00:
+  // legacy stored tax = combined-rate rounding; derivation +
+  // duplicate posting must keep hst = Σ components and balance,
+  // including the bases where combined vs per-component rounding
+  // differ by 1¢ (asserted to occur, so the sweep really hits it).
+  let mismatches = 0;
+  let checked = 0;
+  for (const modeId of ["bc", "sk", "mb", "qc"]) {
+    const mode = taxModeById(modeId);
+    for (let cents = 1; cents <= 10000; cents++) {
+      const baseAmt = cents / 100;
+      const storedTax = round2(baseAmt * mode.totalRate);
+      const calc = calcTax([{ qty: 1, rate: baseAmt }], mode);
+      assert.equal(componentsTotal(calc.components), calc.tax, `${modeId} $${baseAmt} new-record Σ`);
+      if (calc.tax !== storedTax) mismatches++;
+      const derived = deriveInvoiceComponents({
+        lines: [{ qty: 1, rate: baseAmt }],
+        hst: storedTax,
+        taxMode: modeId,
+      });
+      assert.equal(componentsTotal(derived), storedTax, `${modeId} $${baseAmt} derived Σ = hst`);
+      const dup = exactTaxComponents(derived.map((c) => ({ ...c, derived: undefined })), storedTax);
+      assert.equal(componentsTotal(dup), storedTax, `${modeId} $${baseAmt} duplicate Σ = hst`);
+      const d = emptyBooks();
+      const base = { date: "2026-12-24", description: "Invoice INV-S", ref: "INV-S" };
+      const lines = [
+        { ...base, account: "1100 Accounts Receivable", debit: round2(baseAmt + storedTax), credit: 0 },
+        { ...base, account: "4000 Consulting Revenue", debit: 0, credit: baseAmt },
+        ...invoiceTaxLines(d, base, dup, storedTax),
+      ];
+      assert.equal(
+        round2(lines.reduce((s, l) => s + l.debit - l.credit, 0)),
+        0,
+        `${modeId} $${baseAmt} duplicate journal balanced`
+      );
+      // Bill side derives under the same exact rule.
+      assert.equal(
+        componentsTotal(deriveBillComponents({ subtotal: baseAmt, hst: storedTax, taxMode: modeId })),
+        storedTax,
+        `${modeId} $${baseAmt} bill derived Σ = hst`
+      );
+      checked++;
+    }
+  }
+  assert.equal(checked, 40000);
+  assert.ok(mismatches > 0, `sweep hit ${mismatches} combined-vs-component 1¢ cases`);
+});
+
 test("legacy: summary ties per authority + legacy line to the ledger", () => {
   const d = emptyBooks();
   // Legacy balances (pre-split history).
@@ -385,6 +507,25 @@ test("cloud: derived legacy components are never packed; stale sidecar can't res
     invoices: [{ ...syntheticBooks().invoices[0], taxComponents: undefined }],
   });
   assert.ok(isUnsplitComponents(loaded.invoices[0].taxComponents), "sidecar unsplit honoured on load");
+
+  // A persisted split that doesn't sum to hst (buggy duplicate)
+  // never packs back as-is: the sidecar carries unsplit-exact.
+  const buggy = syntheticBooks();
+  buggy.invoices[0] = {
+    ...buggy.invoices[0],
+    subtotal: 11.46, hst: 1.38, total: 12.84,
+    lines: [{ desc: "Work", qty: 1, rate: 11.46, taxable: true }],
+    taxComponents: [
+      { code: "GST", label: "GST", rate: 0.05, amount: 0.57, recoverable: true, authority: "CRA" },
+      { code: "PST", label: "PST", rate: 0.07, amount: 0.8, recoverable: false, authority: "BC" },
+    ],
+  };
+  const packedBuggy = packedDetails(buggy);
+  assert.ok(isUnsplitComponents(packedBuggy.invoiceExtras.inv1.taxComponents));
+  assert.equal(componentsTotal(packedBuggy.invoiceExtras.inv1.taxComponents), 1.38);
+  const loadedBuggy = normalizeAppData(buggy);
+  assert.ok(isUnsplitComponents(loadedBuggy.invoices[0].taxComponents));
+  assert.equal(componentsTotal(loadedBuggy.invoices[0].taxComponents), loadedBuggy.invoices[0].hst);
 });
 
 test("sanitize: corrupt sidecar components are dropped, never posted", () => {
@@ -405,6 +546,7 @@ test("wiring: posting, forms, reports and Genie use components", () => {
   assert.match(pageSrc, /expenseComponentSplit\(amt, hstIncluded, exactHst, taxMode\)/);
   assert.match(pageSrc, /TaxSummaryRows summary=\{salesTax\}/);
   assert.match(pageSrc, /unsplitComponent\(hst\)/, "import stores unsplit exact tax");
+  assert.match(pageSrc, /exactTaxComponents\(\s*template\.taxComponents/, "duplicate/recurring enforces hst = Σ");
   assert.doesNotMatch(genieSrc, /HST in this app is 13% \(Ontario\)/);
   assert.match(genieSrc, /taxBreakdown/);
   assert.match(genieSrc, /PST\/RST you paid stays in the expense cost/);
