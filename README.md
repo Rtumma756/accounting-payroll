@@ -4,22 +4,25 @@ Canadian small-business bookkeeping + payroll (Beta), built with Next.js 16,
 React 19, TypeScript and Bootstrap 5.3.8. Account mode uses Supabase
 (Auth + Postgres with row-level security + Storage) when configured;
 guest/local mode keeps data in the browser only and never syncs to a
-stored account session. Payroll/HST figures are estimates — verify
+stored account session. Payroll/sales-tax figures are estimates — verify
 before remitting.
 
 ## Features
 
 - **Overview dashboard** — cash balance, next payroll, cash buffer, open
   invoices/bills, SVG cash-flow chart, tax & remittance summary.
-- **Sales** — invoices with line items + 13% HST on taxable lines only (non-taxable products add $0), payments post to the ledger,
-  customers, products/services. Add / edit / delete everything. An exact
-  HST amount stored from import/OCR (e.g. a partial charge, or $0) is
-  preserved on edit until an amount/line/taxable flag changes, when the
-  normal 13% rule resumes.
-- **Expenses** — bills/vendors (tax-applies choice, ITC at the business
-  province's rate, exact-tax preservation on edit), expenses with
-  optional tax-included ITC split (province rate; exact ITC from a
-  receipt/record preserved on edit), Pay action posts to the ledger,
+- **Sales** — invoices with line items + province sales tax split into
+  components (GST/HST/PST/RST/QST) on taxable lines only (non-taxable
+  products add $0), payments post to the ledger, customers,
+  products/services. Add / edit / delete everything. An exact tax amount
+  stored from import/OCR (e.g. a partial charge, or $0) is preserved
+  unsplit on edit until an amount/line/taxable flag/mode changes, when
+  the mode's component split resumes.
+- **Expenses** — bills/vendors (tax-applies choice + per-bill tax mode;
+  only GST/HST ITC and QST ITR are recoverable, PST/RST stays in the
+  expense cost; exact-tax preservation on edit), expenses with optional
+  tax-included component split (exact tax from a receipt/record
+  preserved unsplit on edit), Pay action posts to the ledger,
   expense list. Payments post under their own ledger ref, so editing an
   invoice after a partial payment never erases cash received, and an
   invoice total can't be edited below the amount already paid.
@@ -38,8 +41,9 @@ before remitting.
   blocked if recompute cannot cure it), never approved/paid as-is;
   remittance totals; guided 3-step pay-run wizard
   (Period → Review & adjust → Preview & approve), preview-only in guest mode.
-- **Reports** — P&L, balance-sheet snapshot (with balance check), GST/HST net
-  owing, T4-prep totals.
+- **Reports** — P&L, balance-sheet snapshot (with balance check),
+  per-authority sales-tax summary (CRA GST/HST−ITC, PST/RST to the
+  province, Revenu Québec QST−ITR, legacy combined line), T4-prep totals.
 - **Company & Personal** — personal and company details (legal name, BN,
   HST number, addresses, fiscal year-end, payroll account) appear on invoice,
   pay stub and report headers. Switch between Company and Personal
@@ -67,7 +71,7 @@ before remitting.
 Seeded once with demo company "Demo Consulting Ltd." — every name, company and figure in the demo is fictional sample data: 20 accounts, 6 invoices,
 5 bills, 6 employees, 1 paid November pay run and 1 December Draft pay run (gross $26,000 / net
 $21,093.57 — plain deduction calc, no plug to a round target), cash
-$67,689.33 from a fixed $65,000 opening balance, HST collected
+$67,689.33 from a fixed $65,000 opening balance, GST/HST collected
 $4,459 / owing $3,305.90, demo
 remittance due Dec 15, 2026. Every seeded row is editable or deletable, and
 "Reset demo data" restores the seed. Payroll tax figures are estimates from

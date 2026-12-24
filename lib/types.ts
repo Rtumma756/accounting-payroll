@@ -1,5 +1,37 @@
 export type ProfileKey = "company" | "personal";
 
+/* ---------- Sales-tax components (Option B split, Dec 24, 2026) ----------
+   A record's combined tax stays in its historical `hst` field; the
+   split lives in `taxComponents`, whose amounts must sum to `hst`.
+   Components ride the existing details-JSONB sidecars (lib/cloud.ts)
+   — no schema change, no migration. "UNSPLIT" is the exact-amount /
+   legacy combined component: the document (or pre-split history)
+   showed one combined figure, so no split is invented for it; it
+   posts to the legacy HST Payable / HST Receivable (ITC) accounts
+   and reports on the legacy combined line. */
+export type TaxComponentCode = "GST" | "HST" | "PST" | "RST" | "QST" | "UNSPLIT";
+export type TaxAuthority = "CRA" | "BC" | "SK" | "MB" | "Revenu Québec" | "Legacy";
+
+export interface TaxComponent {
+  code: TaxComponentCode;
+  /** Display label, e.g. "GST", "PST", "Sales tax (unsplit — exact from document)". */
+  label: string;
+  /** Rate on the pre-tax base (0 for unsplit/legacy — rate unknown). */
+  rate: number;
+  amount: number;
+  /** True when the buyer can recover it: GST/HST as an ITC, QST as an
+      ITR. PST/RST are never recoverable — they stay in the expense
+      cost. Unsplit/legacy keeps the historical full-ITC treatment
+      until the user edits the record into a known split. */
+  recoverable: boolean;
+  authority: TaxAuthority;
+  /** Derived on load from a legacy record's known tax mode (display /
+      report only). Derived components are never packed to the cloud
+      sidecars, so loading old books never rewrites their storage;
+      saving the record through a form stores real components. */
+  derived?: boolean;
+}
+
 /** One pick in the wizard's Chart of Accounts step. */
 export type ChartPickSource =
   | "standard"
@@ -196,8 +228,18 @@ export interface ProfileDetails {
       because the employees table has no columns for them and no live
       schema change is authorised; lib/cloud.ts packs/unpacks them. */
   employeePayroll?: Record<string, EmployeePayrollSettings>;
-  /** HST (ITC) portion per expense id, same details-JSONB reason. */
-  expenseTax?: Record<string, { hst: number }>;
+  /** Sales-tax portion + components/mode per expense id, same
+      details-JSONB reason (expenses table has no tax columns). */
+  expenseTax?: Record<
+    string,
+    {
+      hst: number;
+      taxComponents?: TaxComponent[];
+      taxMode?: string;
+      taxLabel?: string;
+      taxRate?: number;
+    }
+  >;
   /* ---- no-column record fields (same details-JSONB packing, see
       lib/cloud.ts packedDetails/normalizeAppData). These sidecars are
       transport only: normalizeAppData unpacks them onto the records
@@ -216,8 +258,20 @@ export interface ProfileDetails {
       taxMode?: string;
       taxLabel?: string;
       taxRate?: number;
+      taxComponents?: TaxComponent[];
       sentAt?: string;
       amountPaid?: number;
+    }
+  >;
+  /** Bill tax mode/label/rate + components per bill id (bills table
+      has only the combined `hst` column). */
+  billExtras?: Record<
+    string,
+    {
+      taxMode?: string;
+      taxLabel?: string;
+      taxRate?: number;
+      taxComponents?: TaxComponent[];
     }
   >;
   /** Employer CPP/EI, total remittance and remittance due date per
@@ -418,6 +472,9 @@ export interface Invoice {
   /** Combined tax rate actually applied (used by the "tax on file"
       checks instead of assuming 13%). */
   taxRate?: number;
+  /** Split of `hst` into GST/HST/PST/RST/QST components (or one
+      unsplit exact/legacy component). Amounts sum to `hst`. */
+  taxComponents?: TaxComponent[];
   /** Date the invoice was sent to the customer (mark-sent). */
   sentAt?: string;
   /** Amount paid so far (partial payments); status becomes Paid when
@@ -440,6 +497,15 @@ export interface Bill {
   attachments: Attachment[];
   /** Where this record came from, e.g. "Imported from bills-nov.xlsx". */
   source?: string;
+  /** Sales-tax mode id (lib/tax.ts TAX_MODES) the bill was taxed
+      under — default from the business province, overridable. */
+  taxMode?: string;
+  taxLabel?: string;
+  /** Combined tax rate actually applied. */
+  taxRate?: number;
+  /** Split of `hst` into components; amounts sum to `hst`. Only the
+      recoverable part (GST/HST ITC, QST ITR) leaves the expense cost. */
+  taxComponents?: TaxComponent[];
 }
 
 export interface Expense {
@@ -450,11 +516,17 @@ export interface Expense {
   /** Total paid, HST included when hst > 0. */
   amount: number;
   account: string;
-  /** HST portion of `amount` claimed as an input tax credit. The
-      expense account is debited amount - hst, HST Receivable (ITC)
-      is debited hst, Cash is credited the full amount. Undefined/0
-      on older records = no ITC split. */
+  /** Combined sales-tax portion of `amount` (historical name). The
+      expense account is debited amount minus the RECOVERABLE part
+      only (GST/HST ITC + QST ITR); non-recoverable PST/RST stays in
+      the expense cost. Undefined/0 on older records = no tax split. */
   hst?: number;
+  /** Sales-tax mode id the expense was split under. */
+  taxMode?: string;
+  taxLabel?: string;
+  taxRate?: number;
+  /** Split of `hst` into components; amounts sum to `hst`. */
+  taxComponents?: TaxComponent[];
   /** Receipt photos attached to this expense (OCR text kept on each). */
   attachments?: Attachment[];
 }

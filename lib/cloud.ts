@@ -23,7 +23,14 @@ import type {
   Invoice,
   ProfileDetails,
   ProfileKey,
+  TaxComponent,
 } from "./types";
+import {
+  deriveBillComponents,
+  deriveExpenseComponents,
+  deriveInvoiceComponents,
+  sanitizeTaxComponents,
+} from "./tax";
 
 export const ATTACHMENTS_BUCKET = "attachments";
 
@@ -186,9 +193,24 @@ export function packedDetails(d: AppData): ProfileDetails {
     }
     if (Object.keys(settings).length > 0) employeePayroll[e.id] = settings;
   }
-  const expenseTax: Record<string, { hst: number }> = {};
+  // Tax components ride the sidecars (Option B split, no migration).
+  // Derived-on-load components are display-only and are NEVER packed:
+  // loading pre-split books must not rewrite their storage.
+  const packComponents = (components: TaxComponent[] | undefined) =>
+    components && components.length > 0 && !components.some((c) => c.derived)
+      ? components
+      : undefined;
+  const expenseTax: NonNullable<ProfileDetails["expenseTax"]> = {};
   for (const e of d.expenses ?? []) {
-    if (e.hst !== undefined && e.hst > 0) expenseTax[e.id] = { hst: e.hst };
+    const entry: NonNullable<ProfileDetails["expenseTax"]>[string] = { hst: e.hst ?? 0 };
+    const components = packComponents(e.taxComponents);
+    if (components) entry.taxComponents = components;
+    if (e.taxMode !== undefined) entry.taxMode = e.taxMode;
+    if (e.taxLabel !== undefined) entry.taxLabel = e.taxLabel;
+    if (e.taxRate !== undefined) entry.taxRate = e.taxRate;
+    if ((e.hst !== undefined && e.hst > 0) || Object.keys(entry).length > 1) {
+      expenseTax[e.id] = entry;
+    }
   }
   const vendorDefaults: NonNullable<ProfileDetails["vendorDefaults"]> = {};
   for (const v of d.vendors ?? []) {
@@ -202,7 +224,19 @@ export function packedDetails(d: AppData): ProfileDetails {
     if (i.taxRate !== undefined) extra.taxRate = i.taxRate;
     if (i.sentAt !== undefined) extra.sentAt = i.sentAt;
     if (i.amountPaid !== undefined) extra.amountPaid = i.amountPaid;
+    const components = packComponents(i.taxComponents);
+    if (components) extra.taxComponents = components;
     if (Object.keys(extra).length > 0) invoiceExtras[i.id] = extra;
+  }
+  const billExtras: NonNullable<ProfileDetails["billExtras"]> = {};
+  for (const b of d.bills ?? []) {
+    const extra: NonNullable<ProfileDetails["billExtras"]>[string] = {};
+    if (b.taxMode !== undefined) extra.taxMode = b.taxMode;
+    if (b.taxLabel !== undefined) extra.taxLabel = b.taxLabel;
+    if (b.taxRate !== undefined) extra.taxRate = b.taxRate;
+    const components = packComponents(b.taxComponents);
+    if (components) extra.taxComponents = components;
+    if (Object.keys(extra).length > 0) billExtras[b.id] = extra;
   }
   const payRunExtras: NonNullable<ProfileDetails["payRunExtras"]> = {};
   for (const r of d.payRuns ?? []) {
@@ -236,6 +270,7 @@ export function packedDetails(d: AppData): ProfileDetails {
     expenseTax,
     vendorDefaults,
     invoiceExtras,
+    billExtras,
     payRunExtras,
     expenseAttachments,
   } as ProfileDetails;
@@ -356,12 +391,14 @@ export function normalizeAppData(d: AppData): AppData {
   const expenseTax = rawDetails.expenseTax ?? {};
   const vendorDefaults = rawDetails.vendorDefaults ?? {};
   const invoiceExtras = rawDetails.invoiceExtras ?? {};
+  const billExtras = rawDetails.billExtras ?? {};
   const payRunExtras = rawDetails.payRunExtras ?? {};
   const expenseAttachments = rawDetails.expenseAttachments ?? {};
   delete details.employeePayroll;
   delete details.expenseTax;
   delete details.vendorDefaults;
   delete details.invoiceExtras;
+  delete details.billExtras;
   delete details.payRunExtras;
   delete details.expenseAttachments;
   return {
@@ -372,17 +409,60 @@ export function normalizeAppData(d: AppData): AppData {
     products: arr(d.products),
     accounts: arr(d.accounts),
     employees: arr(d.employees).map((e) => ({ ...(employeePayroll[e.id] ?? {}), ...e })),
-    invoices: arr(d.invoices).map((i) => ({
-      ...(invoiceExtras[i.id] ?? {}),
-      ...i,
-      lines: arr(i.lines),
-      attachments: arr(i.attachments),
-    })),
-    bills: arr(d.bills).map((b) => ({ ...b, attachments: arr(b.attachments) })),
-    expenses: arr(d.expenses).map((e) => ({
-      ...e,
-      ...(e.hst === undefined && expenseTax[e.id] ? { hst: expenseTax[e.id].hst } : {}),
-      attachments:
+    invoices: arr(d.invoices).map((i) => {
+      const extra = invoiceExtras[i.id] ?? {};
+      const merged: Invoice = {
+        ...extra,
+        ...i,
+        // Explicit merges: an undefined field on the record must not
+        // shadow the sidecar copy, and sidecar components are
+        // sanitised before they can reach a posting.
+        taxMode: i.taxMode ?? extra.taxMode,
+        taxLabel: i.taxLabel ?? extra.taxLabel,
+        taxRate: i.taxRate ?? extra.taxRate,
+        taxComponents:
+          sanitizeTaxComponents(i.taxComponents) ?? sanitizeTaxComponents(extra.taxComponents),
+        lines: arr(i.lines),
+        attachments: arr(i.attachments),
+      };
+      // Legacy derivation (display/report only, marked derived):
+      // known mode reproducing the stored tax → split; else unsplit.
+      merged.taxComponents = deriveInvoiceComponents(merged);
+      if (merged.taxComponents.length === 0) merged.taxComponents = undefined;
+      return merged;
+    }),
+    bills: arr(d.bills).map((b) => {
+      const extra = billExtras[b.id] ?? {};
+      const merged: Bill = {
+        ...extra,
+        ...b,
+        taxMode: b.taxMode ?? extra.taxMode,
+        taxLabel: b.taxLabel ?? extra.taxLabel,
+        taxRate: b.taxRate ?? extra.taxRate,
+        taxComponents:
+          sanitizeTaxComponents(b.taxComponents) ?? sanitizeTaxComponents(extra.taxComponents),
+        attachments: arr(b.attachments),
+      };
+      merged.taxComponents = deriveBillComponents(merged);
+      if (merged.taxComponents.length === 0) merged.taxComponents = undefined;
+      return merged;
+    }),
+    expenses: arr(d.expenses).map((e) => {
+      const sidecar = expenseTax[e.id];
+      const merged = {
+        ...e,
+        ...(e.hst === undefined && sidecar ? { hst: sidecar.hst } : {}),
+        taxMode: e.taxMode ?? sidecar?.taxMode,
+        taxLabel: e.taxLabel ?? sidecar?.taxLabel,
+        taxRate: e.taxRate ?? sidecar?.taxRate,
+        taxComponents:
+          sanitizeTaxComponents(e.taxComponents) ?? sanitizeTaxComponents(sidecar?.taxComponents),
+      };
+      merged.taxComponents = deriveExpenseComponents(merged);
+      if (merged.taxComponents.length === 0) merged.taxComponents = undefined;
+      return {
+        ...merged,
+        attachments:
         e.attachments !== undefined
           ? arr(e.attachments)
           : (expenseAttachments[e.id] ?? [])
@@ -400,7 +480,8 @@ export function normalizeAppData(d: AppData): AppData {
                 ocrText: a.ocrText ?? undefined,
                 storagePath: a.storagePath ?? undefined,
               })),
-    })),
+      };
+    }),
     transactions: arr(d.transactions),
     payRuns: arr(d.payRuns).map((r) => ({
       ...(payRunExtras[r.id] ?? {}),

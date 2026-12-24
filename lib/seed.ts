@@ -586,10 +586,10 @@ const companyDetails: ProfileDetails = {
 const accounts: Account[] = [
   { id: "a1000", code: "1000", name: "Cash — Bank", type: "Asset" },
   { id: "a1100", code: "1100", name: "Accounts Receivable", type: "Asset" },
-  { id: "a1200", code: "1200", name: "HST Receivable (ITC)", type: "Asset" },
+  { id: "a1200", code: "1200", name: "GST/HST Receivable (ITC)", type: "Asset" },
   { id: "a1400", code: "1400", name: "Equipment", type: "Asset" },
   { id: "a2000", code: "2000", name: "Accounts Payable", type: "Liability" },
-  { id: "a2100", code: "2100", name: "HST Payable", type: "Liability" },
+  { id: "a2100", code: "2100", name: "GST/HST Payable", type: "Liability" },
   { id: "a2200", code: "2200", name: "CPP Payable", type: "Liability" },
   { id: "a2300", code: "2300", name: "EI Payable", type: "Liability" },
   { id: "a2400", code: "2400", name: "Income Tax Payable", type: "Liability" },
@@ -662,6 +662,12 @@ function inv(
     total: round2(subtotal + hst),
     status,
     attachments: [],
+    taxMode: "on-hst",
+    taxLabel: "HST 13%",
+    taxRate: HST_RATE,
+    taxComponents: [
+      { code: "HST", label: "HST", rate: HST_RATE, amount: hst, recoverable: true, authority: "CRA" },
+    ],
   };
 }
 
@@ -690,6 +696,12 @@ function bill(
     status,
     expenseAccount,
     attachments: [],
+    taxMode: "on-hst",
+    taxLabel: "HST 13%",
+    taxRate: HST_RATE,
+    taxComponents: [
+      { code: "HST", label: "HST", rate: HST_RATE, amount: hst, recoverable: true, authority: "CRA" },
+    ],
   };
 }
 
@@ -760,7 +772,7 @@ export function seedCompany(): AppData {
     const revAcct = i.lines[0].desc.includes("Support") ? "4100 Support Revenue" : "4000 Consulting Revenue";
     post(i.date, `Invoice ${i.number} — ${cust}`, "1100 Accounts Receivable", i.total, 0, i.number);
     post(i.date, `Invoice ${i.number} — ${cust}`, revAcct, 0, i.subtotal, i.number);
-    post(i.date, `Invoice ${i.number} — ${cust}`, "2100 HST Payable", 0, i.hst, i.number);
+    post(i.date, `Invoice ${i.number} — ${cust}`, "2100 GST/HST Payable", 0, i.hst, i.number);
     if (i.status === "Paid") {
       post(i.date, `Payment received — ${i.number}`, "1000 Cash — Bank", i.total, 0, paymentRefFor(i.number));
       post(i.date, `Payment received — ${i.number}`, "1100 Accounts Receivable", 0, i.total, paymentRefFor(i.number));
@@ -769,7 +781,7 @@ export function seedCompany(): AppData {
   for (const b of bills) {
     const vend = vendors.find((v) => v.id === b.vendorId)?.name ?? "";
     post(b.date, `Bill ${b.number} — ${vend}`, b.expenseAccount, b.subtotal, 0, b.number);
-    post(b.date, `Bill ${b.number} — ${vend}`, "1200 HST Receivable (ITC)", b.hst, 0, b.number);
+    post(b.date, `Bill ${b.number} — ${vend}`, "1200 GST/HST Receivable (ITC)", b.hst, 0, b.number);
     post(b.date, `Bill ${b.number} — ${vend}`, "2000 Accounts Payable", 0, b.total, b.number);
     if (b.status === "Paid") {
       post(b.date, `Bill paid — ${b.number}`, "2000 Accounts Payable", b.total, 0, paymentRefFor(b.number));

@@ -1,6 +1,6 @@
 "use client";
 
-import { cloneElement, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactElement, type ReactNode } from "react";
+import { cloneElement, Fragment, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactElement, type ReactNode } from "react";
 import type {
   Account,
   AppData,
@@ -27,11 +27,12 @@ import type {
   SavedReport,
   SavedReportType,
   Scenario,
+  TaxComponent,
   Txn,
   Vendor,
 } from "@/lib/types";
 import { fmt, HST_RATE, isoLocalDate, round2, uid } from "@/lib/types";
-import { billTotals, calcTax, defaultTaxModeId, expenseFormSplit, hstFilingDue, invoiceTotals, ocrHstDefaults, safeAmount, storedExpenseSplit, storedHstOverride, taxModeById, TAX_MODES } from "@/lib/tax";
+import { billTaxComponents, billTotals, calcTax, componentsLabel, defaultTaxModeId, expenseComponentSplit, expenseFormSplit, hstFilingDue, invoiceTotals, isUnsplitComponents, ocrHstDefaults, safeAmount, storedExpenseComponentSplit, storedHstOverride, taxModeById, unsplitComponent, TAX_MODES } from "@/lib/tax";
 import { dataUrlBytes, formatBytes, makeAttachment, processImageFile } from "@/lib/attachments";
 import {
   parseBankCsv,
@@ -58,7 +59,7 @@ import {
 } from "@/lib/importers";
 import { supabase, supabaseConfigured } from "@/lib/supabase";
 import { idbDeleteGuest, idbGetGuest, idbPutGuest } from "@/lib/idb";
-import { clearCloudData, cloudUsedLegacyFallback, loadCloudData, saveCloudData } from "@/lib/cloud";
+import { clearCloudData, cloudUsedLegacyFallback, loadCloudData, normalizeAppData, saveCloudData } from "@/lib/cloud";
 import { DebouncedSyncScheduler } from "@/lib/sync-scheduler";
 import {
   accountLocalKey,
@@ -86,13 +87,15 @@ import {
   bankLabel,
   cashBalance,
   ensureAccount,
-  hstPayableLabel,
-  hstReceivableLabel,
+  invoiceTaxLines,
   isBankCode,
   payablesLabel,
   periodActivity,
+  purchaseTaxLines,
   receivablesLabel,
   revenueLabel,
+  taxSummary,
+  type TaxSummary,
 } from "@/lib/accounts";
 import { OnboardingWizard, DateField, IncorporationDocsEditor } from "../onboarding-wizard";
 import Genie from "../../components/Genie";
@@ -187,7 +190,7 @@ type DocState = { kind: "invoice"; id: string } | { kind: "bill"; id: string } |
 function loadGuestProfileFromSession(p: ProfileKey): AppData | null {
   try {
     const raw = sessionStorage.getItem(guestKey(p));
-    if (raw) return ensureDefaultChart(JSON.parse(raw) as AppData);
+    if (raw) return ensureDefaultChart(normalizeAppData(JSON.parse(raw) as AppData));
   } catch {
     /* no usable mirror */
   }
@@ -200,7 +203,7 @@ function loadGuestProfileFromSession(p: ProfileKey): AppData | null {
 async function loadGuestProfile(p: ProfileKey): Promise<AppData> {
   try {
     const raw = await idbGetGuest(guestKey(p));
-    if (raw) return ensureDefaultChart(JSON.parse(raw) as AppData);
+    if (raw) return ensureDefaultChart(normalizeAppData(JSON.parse(raw) as AppData));
   } catch {
     /* IndexedDB unavailable — fall through to the mirror */
   }
@@ -212,7 +215,7 @@ async function loadGuestProfile(p: ProfileKey): Promise<AppData> {
 function readAccountProfile(userId: string, p: ProfileKey): AppData | null {
   try {
     const raw = localStorage.getItem(accountLocalKey(userId, p));
-    if (raw) return ensureDefaultChart(JSON.parse(raw) as AppData);
+    if (raw) return ensureDefaultChart(normalizeAppData(JSON.parse(raw) as AppData));
   } catch {
     /* ignore */
   }
@@ -243,7 +246,7 @@ function ensureDefaultChart(d: AppData): AppData {
 function readLegacyProfile(p: ProfileKey): AppData | null {
   try {
     const raw = localStorage.getItem(legacyLocalKey(p));
-    if (raw) return JSON.parse(raw) as AppData;
+    if (raw) return normalizeAppData(JSON.parse(raw) as AppData);
   } catch {
     /* ignore */
   }
@@ -569,7 +572,7 @@ function friendlyAuthError(msg: string): string {
 }
 
 
-type DemoPreview = { cash: number; next?: PayRun; openInv: number; openBills: number; hstOwing: number };
+type DemoPreview = { cash: number; next?: PayRun; openInv: number; openBills: number; taxOwing: number };
 let demoPreviewCache: DemoPreview | null = null;
 /** Overview metrics from the fictional demo seed, for the labelled
     hero preview only. Display-only: never stored, never loaded into
@@ -582,10 +585,7 @@ function demoPreview(): DemoPreview {
     next: demo.payRuns.find((r) => r.status === "Draft"),
     openInv: round2(demo.invoices.filter((i) => i.status !== "Paid").reduce((a, i) => a + i.total, 0)),
     openBills: round2(demo.bills.filter((b) => b.status !== "Paid").reduce((a, b) => a + b.total, 0)),
-    hstOwing: round2(
-      balanceByNameLib(demo.accounts, demo.ledger, "HST Payable") -
-        balanceByNameLib(demo.accounts, demo.ledger, "HST Receivable (ITC)")
-    ),
+    taxOwing: taxSummary(demo.accounts, demo.ledger).totalNet,
   };
   return demoPreviewCache;
 }
@@ -676,8 +676,8 @@ function AuthCard({
           </div>
           <h1 className="hero-title">Your books and payroll, calmly in order.</h1>
           <p className="hero-sub">
-            Canadian small-business bookkeeping: HST invoices and bills, a real
-            double-entry ledger, and Ontario payroll estimates (2026 CRA
+            Canadian small-business bookkeeping: GST/HST/PST/QST invoices and bills
+            split by province, a real double-entry ledger, and Ontario payroll estimates (2026 CRA
             T4032-ON) — verify figures before remitting.
           </p>
           <div className="hero-preview card" aria-label="Demo preview of the Overview dashboard — fictional figures">
@@ -699,8 +699,8 @@ function AuthCard({
                 <strong>{preview ? fmt(preview.openInv) : "—"} <small>/ {preview ? fmt(preview.openBills) : "—"}</small></strong>
               </div>
               <div className="hero-kpi">
-                <span>HST net owing (estimate)</span>
-                <strong>{preview ? fmt(preview.hstOwing) : "—"}</strong>
+                <span>Sales tax net owing (estimate)</span>
+                <strong>{preview ? fmt(preview.taxOwing) : "—"}</strong>
               </div>
             </div>
             <p className="hero-preview-note mb-0">
@@ -709,7 +709,7 @@ function AuthCard({
             </p>
           </div>
           <ul className="hero-strip" aria-label="What is built">
-            <li>HST on taxable lines only</li>
+            <li>Sales tax split per province, taxable lines only</li>
             <li>CPP / EI / Ontario tax estimates</li>
             <li>Ledger, reports &amp; pay stubs</li>
           </ul>
@@ -780,6 +780,69 @@ function AuthCard({
         </section>
       </div>
     </main>
+  );
+}
+
+/** Per-authority sales-tax rows (dashboard / reconciliation /
+    reports): CRA GST/HST collected − ITC, provincial PST/RST
+    collected (no credit line — PST/RST paid is not recoverable),
+    Revenu Québec QST collected − ITR, and the legacy combined
+    pre-split line while those balances exist. Compact mode (the
+    dashboard card) hides authorities with no activity; full mode
+    (reports) shows every authority. */
+function TaxSummaryRows({ summary, compact }: { summary: TaxSummary; compact?: boolean }) {
+  const creditLabel = (key: TaxSummary["rows"][number]["key"]) =>
+    key === "cra"
+      ? "less GST/HST input tax credits (ITC)"
+      : key === "qst"
+        ? "less QST input tax refunds (ITR)"
+        : "less legacy combined credits";
+  const rows = summary.rows.filter(
+    (r) => !compact || r.key === "cra" || r.collected !== 0 || r.credits !== 0
+  );
+  return (
+    <>
+      {rows.map((r) => (
+        <Fragment key={r.key}>
+          <dt className="col-7 fw-normal">
+            {r.label} collected
+          </dt>
+          <dd className="col-5 text-end">{fmt(r.collected)}</dd>
+          {(r.key === "cra" || r.key === "qst" || r.key === "legacy") && (
+            <>
+              <dt className="col-7 fw-normal text-muted">{creditLabel(r.key)}</dt>
+              <dd className="col-5 text-end text-muted">({fmt(r.credits)})</dd>
+            </>
+          )}
+          <dt className="col-7">{r.label} net owing</dt>
+          <dd className="col-5 text-end fw-bold">{fmt(r.net)}</dd>
+        </Fragment>
+      ))}
+      <dt className="col-7 fw-bold border-top pt-1">Total sales tax net owing (estimate)</dt>
+      <dd className="col-5 text-end fw-bold border-top pt-1">{fmt(summary.totalNet)}</dd>
+    </>
+  );
+}
+
+/** Component breakdown lines for forms/print: one row per component
+    with its rate and amount; unsplit/legacy shows its honest label. */
+function TaxComponentLines({ components, purchase }: { components?: TaxComponent[]; purchase?: boolean }) {
+  if (!components || components.length === 0) return null;
+  return (
+    <>
+      {components.map((c, i) => (
+        <div className="d-flex justify-content-between text-muted small" key={i}>
+          <span>
+            {c.code === "UNSPLIT"
+              ? c.label
+              : `${c.label} ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%`}
+            {purchase && (c.code === "PST" || c.code === "RST") ? " (not recoverable — stays in cost)" : ""}
+            {purchase && c.code === "QST" ? " (ITR)" : purchase && (c.code === "GST" || c.code === "HST") ? " (ITC)" : ""}
+          </span>
+          <span>{fmt(c.amount)}</span>
+        </div>
+      ))}
+    </>
   );
 }
 
@@ -1712,6 +1775,9 @@ export default function Home() {
     due.setDate(due.getDate() + 30);
     const next: Invoice = {
       ...template,
+      // A duplicated invoice is a NEW document: derived-on-load
+      // components become its real split (and persist via sidecar).
+      taxComponents: template.taxComponents?.map((c) => ({ ...c, derived: undefined })),
       id: uid("inv"),
       number,
       date,
@@ -1722,10 +1788,11 @@ export default function Home() {
     };
     d2.invoices.push(next);
     const custName = d2.customers.find((c) => c.id === next.customerId)?.name ?? "";
+    const base = { date: next.date, description: `Invoice ${next.number} — ${custName}`, ref: next.number };
     postEntries(d2, [
-      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: receivablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
-      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal, ref: next.number },
-      { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: hstPayableLabel(d2), debit: 0, credit: next.hst, ref: next.number },
+      { ...base, account: receivablesLabel(d2), debit: next.total, credit: 0 },
+      { ...base, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal },
+      ...invoiceTaxLines(d2, base, next.taxComponents, next.hst),
     ]);
     return next;
   };
@@ -1886,9 +1953,11 @@ export default function Home() {
     return ok ? "reconciled" : "outstanding";
   };
 
-  const hstCollected = balanceByName("HST Payable");
-  const hstItc = balanceByName("HST Receivable (ITC)");
-  const hstOwing = round2(hstCollected - hstItc);
+  // Per-authority sales-tax summary from ledger balances (CRA
+  // GST/HST-ITC, provincial PST/RST, Revenu Québec QST-ITR, legacy
+  // combined) — always ties to the tax accounts.
+  const salesTax: TaxSummary = taxSummary(data?.accounts ?? [], ledger);
+  const hstOwing = salesTax.totalNet;
   /** The province's default sales-tax mode — labels the dashboard and
       reports tax rows ("HST 13%" in Ontario, "GST 5%" in Alberta…). */
   const provinceTaxMode = taxModeById(defaultTaxModeId(data?.details.province));
@@ -2073,7 +2142,12 @@ export default function Home() {
       latestPayRunNet: latestRun?.net ?? 0,
       latestPayRunStatus: latestRun?.status ?? "",
       nextRemittance,
-      hstOwing,
+      taxOwing: salesTax.totalNet,
+      taxBreakdown: salesTax.rows
+        .filter((r) => r.key === "cra" || r.collected !== 0 || r.credits !== 0)
+        .map((r) => `${r.label} net ${fmt(r.net)}`)
+        .join("; "),
+      provinceTaxLabel: provinceTaxMode.label,
       budgetCount: budgets.length,
       scenarioCount: scenarios.length,
       revScheduleCount: revSchedules.length,
@@ -2357,7 +2431,7 @@ export default function Home() {
               <span className="badge text-bg-secondary d-none d-lg-inline">
                 {NAV.find(([k]) => k === tab)?.[1] ?? ""}
               </span>
-              <span className="pill pill-beta" title="Beta — figures are estimates; verify payroll/HST before remitting">
+              <span className="pill pill-beta" title="Beta — figures are estimates; verify payroll and sales tax before remitting">
                 Beta
               </span>
               {isDemoBooks && (
@@ -2624,12 +2698,7 @@ export default function Home() {
                   <div className="card-body">
                     <h2 className="h6">Tax &amp; remittance</h2>
                     <dl className="row mb-0">
-                      <dt className="col-7">Sales tax collected ({provinceTaxMode.label})</dt>
-                      <dd className="col-5 text-end">{fmt(hstCollected)}</dd>
-                      <dt className="col-7">Sales tax paid (input tax credits)</dt>
-                      <dd className="col-5 text-end">{fmt(hstItc)}</dd>
-                      <dt className="col-7 fw-bold">Sales tax net owing</dt>
-                      <dd className="col-5 text-end fw-bold">{fmt(hstOwing)}</dd>
+                      <TaxSummaryRows summary={salesTax} compact />
                       <dt className="col-7">Payroll deductions payable</dt>
                       <dd className="col-5 text-end">{fmt(deductionsPayable)}</dd>
                       <dt className="col-7">Next payroll remittance due</dt>
@@ -2800,7 +2869,9 @@ export default function Home() {
                           <td className="text-end col-phone-hide">{fmt(inv.subtotal)}</td>
                           <td className="text-end col-phone-hide">
                             {fmt(inv.hst)}
-                            <div className="small text-muted">{inv.taxLabel ?? "HST 13%"}</div>
+                            <div className="small text-muted">
+                              {componentsLabel(inv.taxComponents, fmt) || inv.taxLabel || "HST 13%"}
+                            </div>
                           </td>
                           <td className="text-end fw-bold">{fmt(inv.total)}</td>
                           <td>
@@ -3022,7 +3093,7 @@ export default function Home() {
                       <SortTh label="Date" k="date" sortKey={billSort.sortKey} sortDir={billSort.sortDir} onSort={billSort.toggleSort} className="col-phone-hide" />
                       <th className="col-phone-hide">Description</th>
                       <th className="text-end col-phone-hide">Subtotal</th>
-                      <th className="text-end col-phone-hide">{provinceTaxMode.label}</th>
+                      <th className="text-end col-phone-hide">Sales tax</th>
                       <SortTh label="Total" k="total" sortKey={billSort.sortKey} sortDir={billSort.sortDir} onSort={billSort.toggleSort} className="text-end" />
                       <th>Status</th>
                       <th className="col-action"></th>
@@ -3048,7 +3119,12 @@ export default function Home() {
                           <td className="col-phone-hide">{dateLabel(b.date)}</td>
                           <td className="col-phone-hide">{b.description}</td>
                           <td className="text-end col-phone-hide">{fmt(b.subtotal)}</td>
-                          <td className="text-end col-phone-hide">{fmt(b.hst)}</td>
+                          <td className="text-end col-phone-hide">
+                            {fmt(b.hst)}
+                            <div className="small text-muted">
+                              {componentsLabel(b.taxComponents, fmt) || b.taxLabel || ""}
+                            </div>
+                          </td>
                           <td className="text-end fw-bold">{fmt(b.total)}</td>
                           <td>
                             <span className={`badge ${b.status === "Paid" ? "bg-success" : "bg-warning text-dark"}`}>{b.status}</span>
@@ -3173,7 +3249,9 @@ export default function Home() {
                           <br />
                           <small className="text-muted">
                             {dateLabel(e.date)} · {e.category} · {e.account}
-                            {(e.hst ?? 0) > 0 ? ` · incl. ${fmt(e.hst ?? 0)} tax (ITC)` : ""}
+                            {(e.hst ?? 0) > 0
+                              ? ` · incl. ${componentsLabel(e.taxComponents, fmt) || `${fmt(e.hst ?? 0)} tax`}`
+                              : ""}
                           </small>
                         </span>
                         <span className="text-nowrap">
@@ -4613,20 +4691,20 @@ export default function Home() {
                     <h3 className="h6">Filing &amp; payroll reminders</h3>
                     <p className="text-muted small">
                       Dates, not filings — check the CRA&rsquo;s numbers before you file. Your CRA-assigned reporting
-                      period decides which HST schedule applies; payroll remittances are due the 15th of the month
+                      period decides which GST/HST schedule applies; payroll remittances are due the 15th of the month
                       after each pay date.
                     </p>
                     {hstDue && (
                       <ul className="list-group list-group-flush">
                         <li className="list-group-item px-0 small">
-                          <strong>HST return — annual filer</strong>
+                          <strong>GST/HST return — annual filer</strong>
                           <span className="text-muted d-block">
                             Due {dateLabel(hstDue.annual)} — 3 months after your fiscal year-end ({hstDue.yearEndLabel}
                             {hstDue.yearEndFallback ? ", assumed — set it in Setup if yours differs" : ""}).
                           </span>
                         </li>
                         <li className="list-group-item px-0 small">
-                          <strong>HST return — quarterly filer</strong>
+                          <strong>GST/HST return — quarterly filer</strong>
                           <span className="text-muted d-block">Due {dateLabel(hstDue.quarterly)} — 1 month after the quarter ends.</span>
                         </li>
                         <li className="list-group-item px-0 small">
@@ -4638,9 +4716,9 @@ export default function Home() {
                           </span>
                         </li>
                         <li className="list-group-item px-0 small">
-                          <strong>HST owing</strong>
+                          <strong>Sales tax owing</strong>
                           <span className="text-muted d-block">
-                            {hstOwing > 0 ? `${fmt(hstOwing)} owing on sales so far — set it aside for the return.` : hstOwing < 0 ? `${fmt(-hstOwing)} in input tax credits so far — you may be owed a refund.` : "Nothing owing on sales so far."}
+                            {hstOwing > 0 ? `${fmt(hstOwing)} net owing across all authorities so far — set it aside for the returns.` : hstOwing < 0 ? `${fmt(-hstOwing)} in credits so far — you may be owed a refund.` : "Nothing owing on sales so far."}
                           </span>
                         </li>
                       </ul>
@@ -5284,13 +5362,12 @@ export default function Home() {
                       <div className="col-md-6">
                         <h4 className="h6 small fw-bold">Sales tax return — {monthLabel(recPeriod + "-01")}</h4>
                         <dl className="row mb-0 small">
-                          <dt className="col-7">Sales tax collected on sales ({provinceTaxMode.label})</dt>
-                          <dd className="col-5 text-end">{fmt(hstCollected)}</dd>
-                          <dt className="col-7">Sales tax paid (input tax credits)</dt>
-                          <dd className="col-5 text-end">{fmt(hstItc)}</dd>
-                          <dt className="col-7 fw-bold">Net sales tax owing</dt>
-                          <dd className="col-5 text-end fw-bold">{fmt(hstOwing)}</dd>
+                          <TaxSummaryRows summary={salesTax} compact />
                         </dl>
+                        <p className="text-muted small mt-1 mb-0">
+                          Per authority from the ledger — CRA GST/HST net of ITCs, PST/RST to the province,
+                          QST net of ITRs to Revenu Québec. Estimates — verify before remitting.
+                        </p>
                         <p className="text-muted small mt-1 mb-0">
                           Status: {reconStatusForPeriod(recPeriod) === "reconciled" ? "fully reconciled" : "items outstanding — file only after reconciling"}.
                         </p>
@@ -5689,15 +5766,15 @@ export default function Home() {
                   <div className="card-body">
                     <h2 className="h5">GST / HST summary</h2>
                     <dl className="row mb-0">
-                      <dt className="col-7">Sales tax collected on sales ({provinceTaxMode.label})</dt>
-                      <dd className="col-5 text-end">{fmt(hstCollected)}</dd>
-                      <dt className="col-7">Sales tax paid on purchases (ITCs)</dt>
-                      <dd className="col-5 text-end">{fmt(hstItc)}</dd>
-                      <dt className="col-7 fw-bold">Net sales tax owing</dt>
-                      <dd className="col-5 text-end fw-bold">{fmt(hstOwing)}</dd>
+                      <TaxSummaryRows summary={salesTax} />
                     </dl>
                     <p className="text-muted small mt-2 mb-0">
-                      {data.details.province ? `${data.details.province} ` : ""}{provinceTaxMode.label}. File and remit per your CRA schedule.
+                      {data.details.province ? `${data.details.province} ` : ""}default {provinceTaxMode.label}.
+                      GST/HST is remitted to the CRA net of input tax credits; PST/RST to the province
+                      (PST/RST paid on purchases is not recoverable — it stays in the expense cost);
+                      QST to Revenu Québec net of input tax refunds. Legacy combined balances are
+                      pre-split history, kept separate until they clear. Estimates — verify before
+                      remitting, and file per each authority&apos;s schedule.
                     </p>
                   </div>
                 </div>
@@ -5962,10 +6039,11 @@ export default function Home() {
                 };
                 d2.invoices = d2.invoices.map((i) => (i.id === modal.id ? next : i));
                 const custName = d2.customers.find((c) => c.id === next.customerId)?.name ?? "";
+                const base = { date: next.date, description: `Invoice ${next.number} — ${custName}`, ref: next.number };
                 postEntries(d2, [
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: receivablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: hstPayableLabel(d2), debit: 0, credit: next.hst, ref: next.number },
+                  { ...base, account: receivablesLabel(d2), debit: next.total, credit: 0 },
+                  { ...base, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal },
+                  ...invoiceTaxLines(d2, base, next.taxComponents, next.hst),
                 ]);
               } else {
                 const nums = d2.invoices.map((i) => parseInt(i.number.replace(/\D/g, ""), 10) || 0);
@@ -5973,10 +6051,11 @@ export default function Home() {
                 const custName = d2.customers.find((c) => c.id === vals.customerId)?.name ?? "";
                 const next: Invoice = { id: uid("inv"), number, status: "Unpaid", ...vals };
                 d2.invoices.push(next);
+                const base = { date: next.date, description: `Invoice ${next.number} — ${custName}`, ref: next.number };
                 postEntries(d2, [
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: receivablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: hstPayableLabel(d2), debit: 0, credit: next.hst, ref: next.number },
+                  { ...base, account: receivablesLabel(d2), debit: next.total, credit: 0 },
+                  { ...base, account: revenueLabel(d2, next.lines[0]?.desc ?? ""), debit: 0, credit: next.subtotal },
+                  ...invoiceTaxLines(d2, base, next.taxComponents, next.hst),
                 ]);
               }
             }, "Invoice saved — posted to the ledger.");
@@ -6041,10 +6120,14 @@ export default function Home() {
                 const next: Bill = { ...old, ...vals };
                 d2.bills = d2.bills.map((b) => (b.id === modal.id ? next : b));
                 const vendName = d2.vendors.find((v) => v.id === next.vendorId)?.name ?? "";
+                const base = { date: next.date, description: `Bill ${next.number} — ${vendName}`, ref: next.number };
+                const tax = purchaseTaxLines(d2, base, next.taxComponents, next.hst);
                 postEntries(d2, [
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: next.expenseAccount, debit: next.subtotal, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: hstReceivableLabel(d2), debit: next.hst, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: payablesLabel(d2), debit: 0, credit: next.total, ref: next.number },
+                  // Expense keeps non-recoverable PST/RST in its cost;
+                  // only GST/HST (ITC) and QST (ITR) are receivables.
+                  { ...base, account: next.expenseAccount, debit: round2(next.subtotal + tax.nonRecoverable), credit: 0 },
+                  ...tax.lines,
+                  { ...base, account: payablesLabel(d2), debit: 0, credit: next.total },
                 ]);
               } else {
                 const nums = d2.bills.map((b) => parseInt(b.number.replace(/\D/g, ""), 10) || 0);
@@ -6052,10 +6135,14 @@ export default function Home() {
                 const vendName = d2.vendors.find((v) => v.id === vals.vendorId)?.name ?? "";
                 const next: Bill = { id: uid("bil"), number, status: "Unpaid", ...vals };
                 d2.bills.push(next);
+                const base = { date: next.date, description: `Bill ${next.number} — ${vendName}`, ref: next.number };
+                const tax = purchaseTaxLines(d2, base, next.taxComponents, next.hst);
                 postEntries(d2, [
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: next.expenseAccount, debit: next.subtotal, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: hstReceivableLabel(d2), debit: next.hst, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: payablesLabel(d2), debit: 0, credit: next.total, ref: next.number },
+                  // Expense keeps non-recoverable PST/RST in its cost;
+                  // only GST/HST (ITC) and QST (ITR) are receivables.
+                  { ...base, account: next.expenseAccount, debit: round2(next.subtotal + tax.nonRecoverable), credit: 0 },
+                  ...tax.lines,
+                  { ...base, account: payablesLabel(d2), debit: 0, credit: next.total },
                 ]);
               }
             }, "Bill saved — posted to the ledger.");
@@ -6086,16 +6173,23 @@ export default function Home() {
             }
             update((d2) => {
               const post = (ex: Expense) => {
-                // ITC split: expense net of HST, HST to HST Receivable
-                // (ITC), full amount out of the bank. No split (hst
-                // unset) posts exactly as before.
-                const split = storedExpenseSplit(ex.amount, ex.hst);
+                // Component split: expense debit keeps non-recoverable
+                // PST/RST in cost; GST/HST (ITC) and QST (ITR) go to
+                // their receivable accounts; unsplit exact/legacy tax
+                // keeps the historical legacy ITC treatment. Full
+                // amount out of the bank. No tax posts exactly as before.
+                const split = storedExpenseComponentSplit(ex.amount, ex.hst, ex.taxComponents);
+                const base = { date: ex.date, description: ex.description, ref: ex.id };
+                const tax = purchaseTaxLines(
+                  d2,
+                  { ...base, description: `${ex.description} — sales tax (ITC/ITR)` },
+                  split.components,
+                  split.hst
+                );
                 postEntries(d2, [
-                  { date: ex.date, description: ex.description, account: ex.account, debit: split.net, credit: 0, ref: ex.id },
-                  ...(split.hst > 0
-                    ? [{ date: ex.date, description: `${ex.description} — HST (ITC)`, account: hstReceivableLabel(d2), debit: split.hst, credit: 0, ref: ex.id }]
-                    : []),
-                  { date: ex.date, description: ex.description, account: bankLabel(d2), debit: 0, credit: split.amount, ref: ex.id },
+                  { ...base, account: ex.account, debit: split.net, credit: 0 },
+                  ...tax.lines,
+                  { ...base, account: bankLabel(d2), debit: 0, credit: split.amount },
                 ]);
               };
               if (modal.id) {
@@ -6396,19 +6490,24 @@ export default function Home() {
                 const subtotal = round2(c.subtotal);
                 // Honour the tax on the file (reviewed/edited by the
                 // user) — a zero-rated import stays $0, never forced
-                // to the province rate. The province mode is recorded
-                // as the invoice's tax label for display.
+                // to the province rate. The file carries ONE combined
+                // tax figure, so it is stored unsplit (exact from
+                // document) and posts to the legacy account — no
+                // split is invented. Editing amounts/tax choices in
+                // the form converts it to the mode's split. (B2:
+                // separate GST/PST import columns are a later slice.)
                 const mode = taxModeById(defaultTaxModeId(d2.details.province));
                 const hst = safeAmount(c.hst);
                 const total = round2(subtotal + hst);
                 const desc = c.number ? `[#${c.number}] ${c.description}` : c.description;
-                const next: Invoice = { id: uid("inv"), number, customerId: cust?.id ?? "", date: c.date, dueDate: c.date, lines: [{ desc, qty: 1, rate: subtotal, taxable: hst > 0, tax: hst > 0 ? "taxable" : "exempt" }], subtotal, hst, total, status: c.status, attachments: [], source, taxMode: mode.id, taxLabel: mode.label, taxRate: mode.totalRate };
+                const next: Invoice = { id: uid("inv"), number, customerId: cust?.id ?? "", date: c.date, dueDate: c.date, lines: [{ desc, qty: 1, rate: subtotal, taxable: hst > 0, tax: hst > 0 ? "taxable" : "exempt" }], subtotal, hst, total, status: c.status, attachments: [], source, taxMode: mode.id, taxLabel: hst > 0 ? "Sales tax (unsplit — exact from document)" : mode.label, taxRate: mode.totalRate, taxComponents: unsplitComponent(hst) };
                 d2.invoices.push(next);
                 const custName = cust?.name ?? "";
+                const base = { date: next.date, description: `Invoice ${next.number} — ${custName}`, ref: next.number };
                 postEntries(d2, [
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: receivablesLabel(d2), debit: next.total, credit: 0, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: revenueLabel(d2, desc), debit: 0, credit: next.subtotal, ref: next.number },
-                  { date: next.date, description: `Invoice ${next.number} — ${custName}`, account: hstPayableLabel(d2), debit: 0, credit: next.hst, ref: next.number },
+                  { ...base, account: receivablesLabel(d2), debit: next.total, credit: 0 },
+                  { ...base, account: revenueLabel(d2, desc), debit: 0, credit: next.subtotal },
+                  ...invoiceTaxLines(d2, base, next.taxComponents, next.hst),
                 ]);
                 if (c.status === "Paid") {
                   postEntries(d2, [
@@ -6429,13 +6528,18 @@ export default function Home() {
                 const total = round2(subtotal + hst);
                 const desc = c.number ? `[#${c.number}] ${c.description}` : c.description;
                 const expAcct = d2.accounts.find((a) => a.type === "Expense") ? `${d2.accounts.find((a) => a.type === "Expense")!.code} ${d2.accounts.find((a) => a.type === "Expense")!.name}` : "";
-                const next: Bill = { id: uid("bil"), number, vendorId: vend?.id ?? "", date: c.date, dueDate: c.date, description: desc, subtotal, hst, total, status: c.status, expenseAccount: expAcct, attachments: [], source };
+                const mode = taxModeById(defaultTaxModeId(d2.details.province));
+                const next: Bill = { id: uid("bil"), number, vendorId: vend?.id ?? "", date: c.date, dueDate: c.date, description: desc, subtotal, hst, total, status: c.status, expenseAccount: expAcct, attachments: [], source, taxMode: mode.id, taxLabel: hst > 0 ? "Sales tax (unsplit — exact from document)" : mode.label, taxRate: mode.totalRate, taxComponents: unsplitComponent(hst) };
                 d2.bills.push(next);
                 const vendName = vend?.name ?? "";
+                const base = { date: next.date, description: `Bill ${next.number} — ${vendName}`, ref: next.number };
+                const tax = purchaseTaxLines(d2, base, next.taxComponents, next.hst);
                 postEntries(d2, [
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: next.expenseAccount, debit: next.subtotal, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: hstReceivableLabel(d2), debit: next.hst, credit: 0, ref: next.number },
-                  { date: next.date, description: `Bill ${next.number} — ${vendName}`, account: payablesLabel(d2), debit: 0, credit: next.total, ref: next.number },
+                  // Expense keeps non-recoverable PST/RST in its cost;
+                  // only GST/HST (ITC) and QST (ITR) are receivables.
+                  { ...base, account: next.expenseAccount, debit: round2(next.subtotal + tax.nonRecoverable), credit: 0 },
+                  ...tax.lines,
+                  { ...base, account: payablesLabel(d2), debit: 0, credit: next.total },
                 ]);
                 if (c.status === "Paid") {
                   postEntries(d2, [
@@ -7256,14 +7360,14 @@ function OcrReviewModal({
               <div className="card-body py-2">
                 {!isExpense && <div className="d-flex justify-content-between"><span>Subtotal</span><strong>{fmt(effSubtotal)}</strong></div>}
                 <div className="d-flex justify-content-between">
-                  <span>{hstOverride !== null ? "Tax (exact amount from the document)" : isExpense ? `Tax included above (${defaultTaxLabel ?? "HST 13%"}, input tax credit)` : isBill ? `Tax (${defaultTaxLabel ?? "HST 13%"} if it applies)` : `Tax (${defaultTaxLabel ?? "HST 13%"} on taxable lines only)`}</span>
+                  <span>{hstOverride !== null ? "Tax (exact amount from the document)" : isExpense ? `Tax included above (${defaultTaxLabel ?? "HST 13%"} — split into components in the form)` : isBill ? `Tax (${defaultTaxLabel ?? "HST 13%"} if it applies)` : `Tax (${defaultTaxLabel ?? "HST 13%"} on taxable lines only)`}</span>
                   <strong>{fmt(hstCalc)}</strong>
                 </div>
                 <div className="d-flex justify-content-between border-top pt-1"><span>{isExpense ? "Total on the receipt — this is what will be saved" : "Total — this is what will be saved"}</span><strong>{fmt(totalCalc)}</strong></div>
                 {parsed.total.value > 0 && (
                   <small className={ocrTotalMismatch ? "text-warning d-block" : "text-muted d-block"}>
                     Total on the document: {fmt(parsed.total.value)}
-                    {parsed.hst.value > 0 ? ` · HST on the document: ${fmt(parsed.hst.value)}` : ""}
+                    {parsed.hst.value > 0 ? ` · Tax on the document: ${fmt(parsed.hst.value)}` : ""}
                     {ocrTotalMismatch ? " — doesn't match. Adjust the amounts above until they agree." : " — matches ✓"}
                   </small>
                 )}
@@ -7274,7 +7378,7 @@ function OcrReviewModal({
                 )}
                 {parsed.hst.value <= 0 && (
                   <small className="text-muted d-block">
-                    {parsed.hst.note ?? "No HST was read on this document — HST starts unticked."} Tick HST only if it was charged.
+                    {parsed.hst.note ?? "No tax was read on this document — tax starts unticked."} Tick tax only if it was charged.
                   </small>
                 )}
                 {isBill && <small className="text-muted d-block">Description to save: {finalDescription || "—"}</small>}
@@ -8110,6 +8214,8 @@ function ImportRecordsModal({
           <p className="text-muted">
             Import bills, invoices or payments from a spreadsheet (.xlsx, .csv), a PDF, or a Word document (.docx).
             Everything is parsed in your browser — review every row below before anything is saved.
+            A file carries one combined tax figure per row, so imported tax is kept unsplit (exact from
+            document) in the legacy account — edit a record&apos;s amounts or tax mode afterwards to split it.
           </p>
           <label className="btn btn-primary">
             Choose file
@@ -8152,7 +8258,7 @@ function ImportRecordsModal({
                   <option value="number">Invoice / bill number</option>
                   <option value="description">Description</option>
                   <option value="subtotal">Subtotal</option>
-                  <option value="hst">HST / GST</option>
+                  <option value="hst">Sales tax (combined)</option>
                   <option value="total">Total</option>
                   <option value="status">Status</option>
                   <option value="kind">Type (bill/invoice/payment)</option>
@@ -8867,8 +8973,8 @@ function RevScheduleForm({
       </F>
       {inv && (
         <p className="text-muted small">
-          Revenue on this invoice: <strong>{fmt(inv.subtotal)}</strong> (HST {fmt(inv.hst)} is not revenue — it stays
-          in HST Payable). The full {fmt(inv.subtotal)} moves to Deferred Revenue when you save, then comes back as
+          Revenue on this invoice: <strong>{fmt(inv.subtotal)}</strong> (sales tax {fmt(inv.hst)} is not revenue — it stays
+          in the sales-tax payable accounts). The full {fmt(inv.subtotal)} moves to Deferred Revenue when you save, then comes back as
           revenue slice by slice.
         </p>
       )}
@@ -9614,11 +9720,18 @@ function InvoiceForm({
   const [date, setDate] = useState(initial?.date ?? "");
   const [dueDate, setDueDate] = useState(initial?.dueDate ?? "");
   const [lines, setLines] = useState<InvoiceLine[]>(initial?.lines ?? [{ desc: "", qty: 1, rate: 0 }]);
-  // Exact HST stored on an imported/OCR invoice (partial, or $0 with
-  // taxable-looking lines) survives the edit until an amount, line
-  // quantity/rate, or taxable flag changes — then 13% governs again.
+  // Exact tax stored on an imported/OCR invoice (partial, $0 with
+  // taxable-looking lines, or an unsplit exact component) survives
+  // the edit until an amount, line quantity/rate, taxable flag, or
+  // tax mode changes — then the mode's component split governs.
+  // An unsplit component is preserved even when its amount happens
+  // to equal the computed split: the document never showed a split.
   const [hstOverride, setHstOverride] = useState<number | null>(
-    initial ? storedHstOverride(initial.hst, calcTax(initial.lines, taxModeById(initial.taxMode ?? defaultTaxModeId(province))).tax) : null
+    initial
+      ? isUnsplitComponents(initial.taxComponents)
+        ? initial.hst
+        : storedHstOverride(initial.hst, calcTax(initial.lines, taxModeById(initial.taxMode ?? defaultTaxModeId(province))).tax)
+      : null
   );
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
@@ -9676,6 +9789,7 @@ function InvoiceForm({
   const subtotal = calc.subtotal;
   const taxableSubtotal = calc.taxableBase;
   const hst = hstOverride !== null ? safeAmount(hstOverride) : calc.tax;
+  const taxComponents = hstOverride !== null ? unsplitComponent(hst) : calc.components;
   const total = round2(subtotal + hst);
   const setLine = (i: number, patch: Partial<InvoiceLine>) => {
     // Keep the two per-line spellings (taxable / tax) in sync.
@@ -9707,7 +9821,7 @@ function InvoiceForm({
       return;
     }
     const d = date || localToday();
-    onSave({ customerId, date: d, dueDate: dueDate || d, lines, subtotal, hst, total, taxMode: taxMode.id, taxLabel: taxMode.label, taxRate: taxMode.totalRate, attachments });
+    onSave({ customerId, date: d, dueDate: dueDate || d, lines, subtotal, hst, total, taxMode: taxMode.id, taxLabel: hstOverride !== null && hst > 0 ? "Sales tax (unsplit — exact from document)" : taxMode.label, taxRate: taxMode.totalRate, taxComponents, attachments });
   };
   const addCustomerInline = () => {
     const name = newCustomerName.trim();
@@ -9812,7 +9926,7 @@ function InvoiceForm({
               <option value="">Fill from product…</option>
               {products.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name} — {fmt(p.price)}{p.taxable ? "" : " (no HST)"}
+                  {p.name} — {fmt(p.price)}{p.taxable ? "" : " (no sales tax)"}
                 </option>
               ))}
             </select>
@@ -9922,14 +10036,17 @@ function InvoiceForm({
               <strong>{fmt(hst)}</strong>
             </span>
           </div>
+          <TaxComponentLines components={taxComponents} />
           <div className="d-flex justify-content-between border-top pt-1">
             <span>Total</span>
             <strong>{fmt(total)}</strong>
           </div>
           <small className="text-muted">
             {hstOverride !== null
-              ? `Keeping the stored exact tax of ${fmt(hstOverride)} from the imported/OCR record. Changing an amount, quantity, tax tick or tax mode recalculates at the selected rate on taxable lines.`
-              : "Totals update live. Tax is charged on taxable lines only — untick “HST applies” or pick Zero-rated/Exempt on a line and it adds no tax."}
+              ? `Keeping the stored exact tax of ${fmt(hstOverride)} from the imported/OCR record, unsplit. Changing an amount, quantity, tax tick or tax mode recalculates the split at the selected mode on taxable lines.`
+              : "Totals update live. Tax is charged on taxable lines only — pick Zero-rated/Exempt on a line and it adds no tax. Each component posts to its own payable account (GST/HST to the CRA, PST/RST to the province, QST to Revenu Québec)."}
+            {taxMode.lines.some((l) => l.code === "PST" || l.code === "RST" || l.code === "QST") &&
+              " One taxable flag per line: a line that is GST-taxable but PST/RST-exempt can't be expressed yet — use the exact-tax import/OCR path or a separate invoice for that line. The mode defaults from your business province; change it when the customer's province (place of supply) differs."}
           </small>
         </div>
       </div>
@@ -10039,13 +10156,21 @@ function BillForm({
   const [description, setDescription] = useState(initial?.description ?? "");
   const [subtotal, setSubtotal] = useState(initial ? String(initial.subtotal) : "");
   const [hstApplies, setHstApplies] = useState(initial ? initial.hst > 0 : true);
-  const taxMode = taxModeById(defaultTaxModeId(province));
-  // Exact tax from the source document/record (OCR/import) — wins
-  // over the province rate until the amount or tax-applies choice
+  /** Sales-tax mode for this bill — defaults from the business
+      province (or the mode stored on the bill), overridable when
+      the purchase was taxed in another province. */
+  const [taxModeId, setTaxModeId] = useState(initial?.taxMode ?? defaultTaxModeId(province));
+  const taxMode = taxModeById(taxModeId);
+  // Exact tax from the source document/record (OCR/import, unsplit)
+  // — wins over the mode split until the amount, tax tick, or mode
   // changes. Seeded from the stored bill so editing a partial-tax
-  // bill keeps its exact ITC.
+  // or legacy bill keeps its exact amount unsplit.
   const [hstOverride, setHstOverride] = useState<number | null>(
-    initial ? storedHstOverride(initial.hst, billTotals(initial.subtotal, initial.hst > 0, null, taxMode.totalRate).hst) : null
+    initial
+      ? isUnsplitComponents(initial.taxComponents)
+        ? initial.hst
+        : storedHstOverride(initial.hst, billTaxComponents(initial.subtotal, initial.hst > 0, null, taxModeById(initial.taxMode ?? defaultTaxModeId(province))).hst)
+      : null
   );
   const [expenseAccount, setExpenseAccount] = useState(initial?.expenseAccount ?? expenseAccounts[0] ?? "");
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
@@ -10084,14 +10209,15 @@ function BillForm({
     setDescription(apply.description);
     setSubtotal(String(apply.subtotal));
     setHstApplies(apply.hst > 0);
-    setHstOverride(storedHstOverride(apply.hst, billTotals(apply.subtotal, apply.hst > 0, null, taxMode.totalRate).hst));
+    setHstOverride(storedHstOverride(apply.hst, billTaxComponents(apply.subtotal, apply.hst > 0, null, taxMode).hst));
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
   };
   const locked = initial?.status === "Paid";
   const sub = parseFloat(subtotal) || 0;
-  const hst = billTotals(sub, hstApplies, hstOverride, taxMode.totalRate).hst;
-  const total = round2(sub + hst);
+  const billTax = billTaxComponents(sub, hstApplies, hstOverride, taxMode);
+  const hst = billTax.hst;
+  const total = billTax.total;
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (locked) return;
@@ -10108,7 +10234,7 @@ function BillForm({
       return;
     }
     const d = date || localToday();
-    onSave({ vendorId, date: d, dueDate: dueDate || d, description: description.trim(), subtotal: round2(sub), hst, total, expenseAccount, attachments });
+    onSave({ vendorId, date: d, dueDate: dueDate || d, description: description.trim(), subtotal: round2(sub), hst, total, expenseAccount, attachments, taxMode: taxMode.id, taxLabel: hstOverride !== null && hst > 0 ? "Sales tax (unsplit — exact from document)" : taxMode.label, taxRate: taxMode.totalRate, taxComponents: billTax.components });
   };
   return (
     <>
@@ -10170,7 +10296,7 @@ function BillForm({
       <F label="Amount before tax (CAD)">
         <input type="number" min="0" step="0.01" className="form-control" value={subtotal} onChange={(e) => { setSubtotal(e.target.value); setHstOverride(null); }} disabled={locked} />
       </F>
-      <div className="form-check mb-3">
+      <div className="form-check mb-2">
         <input
           type="checkbox"
           className="form-check-input"
@@ -10180,22 +10306,45 @@ function BillForm({
           disabled={locked}
         />
         <label className="form-check-label" htmlFor="bill-hst-applies">
-          Tax was charged ({taxMode.label}) — untick for a zero-rated/exempt purchase (no ITC)
+          Tax was charged — untick for a zero-rated/exempt purchase (no ITC/ITR)
         </label>
+      </div>
+      <div className="mb-3">
+        <label className="form-label" htmlFor="bill-tax-mode">Sales tax on this bill</label>
+        <select
+          id="bill-tax-mode"
+          className="form-select"
+          value={taxModeId}
+          onChange={(e) => { setTaxModeId(e.target.value); setHstOverride(null); }}
+          disabled={locked || !hstApplies}
+        >
+          {TAX_MODES.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.longLabel}
+            </option>
+          ))}
+        </select>
       </div>
       <div className="card mb-3">
         <div className="card-body py-2">
           <div className="d-flex justify-content-between">
-            <span>Tax {hstOverride !== null ? "(exact amount from the source record, input tax credit)" : hstApplies ? `(${taxMode.label}, input tax credit)` : "(none charged)"}</span>
+            <span>Tax {hstOverride !== null ? "(exact amount from the source record, unsplit)" : hstApplies ? `(${taxMode.label})` : "(none charged)"}</span>
             <strong>{fmt(hst)}</strong>
           </div>
+          <TaxComponentLines components={billTax.components} purchase />
           <div className="d-flex justify-content-between border-top pt-1">
             <span>Total</span>
             <strong>{fmt(total)}</strong>
           </div>
-          {hstOverride !== null && (
+          {hstOverride !== null ? (
             <small className="text-muted">
-              Keeping the stored exact tax of {fmt(hstOverride)} from the imported/OCR record. Changing the amount or the tax tick recalculates at {taxMode.label}.
+              Keeping the stored exact tax of {fmt(hstOverride)} from the imported/OCR record, unsplit in the legacy account. Changing the amount, the tax tick or the mode recalculates the split at {taxMode.label}.
+            </small>
+          ) : (
+            <small className="text-muted">
+              Only GST/HST (ITC) and QST (ITR) are recoverable — PST/RST paid stays in the expense cost.
+              {taxMode.lines.some((l) => l.code === "PST" || l.code === "RST") &&
+                " If this purchase was GST-taxable but PST/RST-exempt, that split can't be expressed yet — keep the exact tax via import/OCR."}
             </small>
           )}
         </div>
@@ -10249,12 +10398,19 @@ function ExpenseForm({
   const [category, setCategory] = useState(initial?.category ?? "");
   const [amount, setAmount] = useState(initial ? String(initial.amount) : "");
   const [hstIncluded, setHstIncluded] = useState((initial?.hst ?? 0) > 0);
-  const taxMode = taxModeById(defaultTaxModeId(province));
-  // Exact ITC already stored on the record (or read by OCR) — kept
-  // until the amount or the tax tick changes, so editing only the
-  // description never rewrites a partial/exact ITC at the rate.
+  /** Sales-tax mode for this expense — defaults from the business
+      province (or the mode stored on the record), overridable. */
+  const [taxModeId, setTaxModeId] = useState(initial?.taxMode ?? defaultTaxModeId(province));
+  const taxMode = taxModeById(taxModeId);
+  // Exact tax already stored unsplit on the record (legacy/import/
+  // OCR) — kept until the amount, tax tick, or mode changes, so
+  // editing only the description never rewrites it into a split.
+  // A record with a real component split recomputes from its mode.
   const [exactHst, setExactHst] = useState<number | null>(
-    initial && (initial.hst ?? 0) > 0 ? initial.hst ?? null : null
+    initial && (initial.hst ?? 0) > 0 &&
+      (isUnsplitComponents(initial.taxComponents) || !initial.taxComponents)
+      ? initial.hst ?? null
+      : null
   );
   const [account, setAccount] = useState(initial?.account ?? expenseAccounts[0] ?? "");
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
@@ -10316,10 +10472,16 @@ function ExpenseForm({
     setDate(apply.date);
     setDescription(apply.description);
     setAmount(String(apply.total));
-    // Carry the receipt's tax as the exact ITC — OCR used to drop
-    // it here, so the split was lost (or recomputed at 13%).
+    // Carry the receipt's tax: when it matches the mode's split it
+    // splits (GST ITC / PST cost / QST ITR); when it doesn't, the
+    // exact amount is kept unsplit — never dropped, never invented.
     setHstIncluded(apply.hst > 0);
-    setExactHst(apply.hst > 0 ? apply.hst : null);
+    setExactHst(
+      apply.hst > 0 &&
+        Math.abs(expenseComponentSplit(apply.total, true, null, taxMode).hst - apply.hst) > 0.01
+        ? apply.hst
+        : null
+    );
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
   };
@@ -10335,13 +10497,17 @@ function ExpenseForm({
       return;
     }
     const d = date || localToday();
-    const split = expenseFormSplit(amt, hstIncluded, exactHst, taxMode.totalRate);
+    const split = expenseComponentSplit(amt, hstIncluded, exactHst, taxMode);
     onSave({
       date: d, description: description.trim(), category: category.trim(),
       amount: split.amount, account, hst: split.hst > 0 ? split.hst : undefined, attachments,
+      taxMode: taxMode.id,
+      taxLabel: exactHst !== null && split.hst > 0 ? "Sales tax (unsplit — exact from document)" : taxMode.label,
+      taxRate: taxMode.totalRate,
+      taxComponents: split.components.length > 0 ? split.components : undefined,
     });
   };
-  const splitPreview = expenseFormSplit(parseFloat(amount) || 0, hstIncluded, exactHst, taxMode.totalRate);
+  const splitPreview = expenseComponentSplit(parseFloat(amount) || 0, hstIncluded, exactHst, taxMode);
   return (
     <>
     <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
@@ -10381,14 +10547,36 @@ function ExpenseForm({
       <div className="form-check mb-2">
         <input type="checkbox" className="form-check-input" id="exp-hst-included" checked={hstIncluded} onChange={(e) => { setHstIncluded(e.target.checked); setExactHst(null); }} />
         <label className="form-check-label" htmlFor="exp-hst-included">
-          Amount includes tax ({taxMode.label}) — split out the input tax credit
+          Amount includes tax — split out the recoverable part
         </label>
       </div>
+      {hstIncluded && (
+        <div className="mb-2">
+          <label className="form-label" htmlFor="exp-tax-mode">Sales tax on this expense</label>
+          <select
+            id="exp-tax-mode"
+            className="form-select"
+            value={taxModeId}
+            onChange={(e) => { setTaxModeId(e.target.value); setExactHst(null); }}
+          >
+            {TAX_MODES.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.longLabel}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       {hstIncluded && splitPreview.amount > 0 && (
-        <p className="text-muted small">
-          {fmt(splitPreview.amount)} paid = {fmt(splitPreview.net)} expense + {fmt(splitPreview.hst)} tax
-          receivable (ITC){exactHst !== null ? " — the exact tax from the receipt/record" : ""}. Only tick this when the receipt shows tax you can claim.
-        </p>
+        <div className="text-muted small mb-2">
+          <div>
+            {fmt(splitPreview.amount)} paid = {fmt(splitPreview.net)} expense
+            {splitPreview.recoverable > 0 ? ` + ${fmt(splitPreview.recoverable)} tax receivable (ITC/ITR)` : ""}
+            {splitPreview.nonRecoverable > 0 ? ` (incl. ${fmt(splitPreview.nonRecoverable)} PST/RST kept in the expense cost)` : ""}
+            {exactHst !== null ? " — the exact tax from the receipt/record, unsplit" : ""}. Only tick this when the receipt shows tax.
+          </div>
+          <TaxComponentLines components={splitPreview.components} purchase />
+        </div>
       )}
       <p className="text-muted small mb-2">Attach a receipt photo — the app reads the date, vendor and total for you, and the photo stays with the expense.</p>
       {ocrBusy && <div className="alert alert-info py-2">{ocrBusy}</div>}
@@ -10920,7 +11108,7 @@ function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; custome
           <tbody>
             {inv.lines.map((l, i) => (
               <tr key={i}>
-                <td>{l.desc}{l.taxable === false ? <small className="text-muted"> (no HST)</small> : null}</td>
+                <td>{l.desc}{l.taxable === false ? <small className="text-muted"> (no sales tax)</small> : null}</td>
                 <td className="text-end">{l.qty}</td>
                 <td className="text-end">{fmt(l.rate)}</td>
                 <td className="text-end">{fmt(round2(l.qty * l.rate))}</td>
@@ -10935,10 +11123,23 @@ function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; custome
                 <td>Subtotal</td>
                 <td className="text-end">{fmt(inv.subtotal)}</td>
               </tr>
-              <tr>
-                <td>{inv.taxLabel ?? "HST (13%)"}</td>
-                <td className="text-end">{fmt(inv.hst)}</td>
-              </tr>
+              {inv.taxComponents && inv.taxComponents.length > 0 ? (
+                inv.taxComponents.map((c, i) => (
+                  <tr key={i}>
+                    <td>
+                      {c.code === "UNSPLIT"
+                        ? c.label
+                        : `${c.label} ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%`}
+                    </td>
+                    <td className="text-end">{fmt(c.amount)}</td>
+                  </tr>
+                ))
+              ) : (
+                <tr>
+                  <td>{inv.taxLabel ?? "HST (13%)"}</td>
+                  <td className="text-end">{fmt(inv.hst)}</td>
+                </tr>
+              )}
               <tr className="fw-bold">
                 <td>Total</td>
                 <td className="text-end">{fmt(inv.total)}</td>
@@ -11009,10 +11210,24 @@ function BillDoc({ bill, vendor, details, onClose }: { bill: Bill; vendor?: Vend
               <td>Subtotal</td>
               <td className="text-end">{fmt(bill.subtotal)}</td>
             </tr>
-            <tr>
-              <td>HST (13%)</td>
-              <td className="text-end">{fmt(bill.hst)}</td>
-            </tr>
+            {bill.taxComponents && bill.taxComponents.length > 0 ? (
+              bill.taxComponents.map((c, i) => (
+                <tr key={i}>
+                  <td>
+                    {c.code === "UNSPLIT"
+                      ? c.label
+                      : `${c.label} ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%`}
+                    {c.code === "PST" || c.code === "RST" ? " (in expense cost)" : ""}
+                  </td>
+                  <td className="text-end">{fmt(c.amount)}</td>
+                </tr>
+              ))
+            ) : (
+              <tr>
+                <td>{bill.taxLabel ?? "Sales tax"}</td>
+                <td className="text-end">{fmt(bill.hst)}</td>
+              </tr>
+            )}
             <tr className="fw-bold">
               <td>Total</td>
               <td className="text-end">{fmt(bill.total)}</td>

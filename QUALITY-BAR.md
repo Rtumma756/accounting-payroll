@@ -45,8 +45,9 @@ Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
   timezone-safe; a zero-rated line's Tax-applies box reads unchecked.
 - Cloud pagination: loads past PostgREST's 1,000-row cap; refuses an
   incomplete copy (exact-count mismatch) so a save can't delete rows.
-- Seed HST identity: ledger HST Payable = Σ invoice HST, ITC = Σ bill
-  HST; ledger balanced; honest seed — fixed $65,000 opening cash,
+- Seed tax identity: ledger GST/HST Payable = Σ invoice tax, ITC =
+  Σ bill tax; demo records carry HST components summing to their tax;
+  ledger balanced; honest seed — fixed $65,000 opening cash,
   payroll gross $26,000 / net $21,093.57 derived from plain
   calcDeductions (the ~$2,048.42 invented-tax top-up to $19,000 and
   the $80,000 cash plug are removed; stubs asserted equal to live
@@ -77,9 +78,30 @@ Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
   cap-trimmed with net made whole, Draft/Review neighbours and
   prior-year runs consume nothing, and the recheck is idempotent.
   Seed December Draft rechecks clean against the November Paid run.
-- Expense ITC split: opt-in HST-included split (net + ITC = paid,
-  $113 = $100 + $13), posting debits expense net + HST Receivable
-  (ITC); stored ITC clamped so net never negative.
+- Expense tax split: opt-in tax-included split by mode components
+  ($113 ON = $100 + $13 ITC; BC $112 = $107 expense + $5 GST ITC,
+  PST stays cost; QC $114.98 = $100 + $5 ITC + $9.98 ITR), posting
+  debits expense net of recoverable tax only; stored tax clamped so
+  net never negative.
+- GST/PST component split (Option B, Dec 24, 2026): every record's
+  tax splits into GST/HST/PST/RST/QST components summing to the
+  combined `hst` field, stored via details-JSONB sidecars
+  (invoiceExtras/billExtras/expenseTax — no migration/RPC change).
+  Invoice posting credits GST/HST Payable / PST Payable / RST
+  Payable / QST Payable per component; bill/expense debit expense
+  incl. non-recoverable PST/RST, GST/HST Receivable (ITC), QST
+  Receivable (ITR). Exact import/OCR tax that doesn't match a mode
+  split stays one unsplit component in the legacy HST Payable /
+  HST Receivable (ITC) accounts — never an invented split. Legacy
+  records derive components on load only when their known mode
+  reproduces the stored tax (±$0.01; old QC $15.47 and modeless
+  bills/expenses stay unsplit legacy); derived components are
+  display-only and never packed to cloud. Reports/dashboard/Genie
+  show per-authority rows (CRA GST/HST−ITC, PST/RST to province,
+  Revenu Québec QST−ITR, legacy combined line) tying to ledger
+  balances. Rates: NS HST 14% (Apr 2025), NB/NL/PEI 15%, QC GST 5%
+  + QST 9.975% each on the pre-tax base = 14.975% ($100 → $14.98).
+  Covered by tests/tax-components.test.mjs + regression §2d/2g.
 - Payroll T4032 structure: taxable = gross − enhanced CPP deduction;
   BPA/TD1 + Canada employment + base-CPP + EI credits at 14%/5.05%;
   Ontario surtax ($5,818/$7,446), tax reduction, Health Premium
@@ -168,9 +190,18 @@ Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
    deductions, no taxable benefits, no CPP age/exemption rules,
    one-off bonuses annualised like regular pay, Ontario only.
    Confirm against CRA tables/PDOC before remitting.
-3. Expense ITC is a flat 13% split when ticked — no partial-ITC
-   (e.g. meals 50%) or other-province rates; user must only tick
-   when the receipt supports the claim.
+3. Sales-tax limits (Option B): one taxable flag per line cannot
+   express "GST yes, PST/RST no" (PST-exempt services) — exact-tax
+   import/OCR or a separate invoice is the workaround, labelled in
+   the forms. Default mode follows the business province, not the
+   customer's (place of supply); per-record mode override exists.
+   No PST/QST registration-number fields, quick method, meals 50%
+   ITC limit, small-supplier threshold, or rate effective-dating.
+   Import/OCR carries ONE combined tax figure (unsplit exact);
+   separate GST/PST columns/amounts are slice B2. Downgrade risk:
+   an older build saving the books strips component sidecars
+   (totals survive) — ship promptly after tester pass, never run
+   old Previews against real books.
 4. Storage owner-read policy in `supabase/schema.sql` must be applied
    to the live Supabase project (owner approval) — repo fix alone does
    not change live policies.
@@ -305,13 +336,17 @@ projected the one-off opening balance as recurring monthly inflow
 1. **Province tax, not hardcoded Ontario.** Tax is per-invoice /
    per-line, driven by the business province (`lib/tax.ts`, Phase 1):
    ON HST 13%, AB GST 5%, BC GST 5% + PST 7% (12%), SK GST 5% + PST 6%
-   (11%), MB GST 5% + RST 7% (12%), QC GST 5% + QST 9.975% on the
-   GST-inclusive price (15.47375% combined), Atlantic HST 15%,
-   zero-rated and exempt lines at 0%. Territories included (GST 5%).
-   The old code charged every business Ontario HST 13%.
-2. **Quebec math is QST-on-GST-inclusive, not added rates.**
-   $100 taxable in QC = $15.47 tax ($5.00 GST + $10.47 QST), total
-   $115.47 — asserted in the suite.
+   (11%), MB GST 5% + RST 7% (12%), QC GST 5% + QST 9.975% each on
+   the pre-tax price (14.975% combined), NS HST 14% (since Apr 1,
+   2025), NB/NL/PEI HST 15%, zero-rated and exempt lines at 0%.
+   Territories included (GST 5%). Tax splits into components in
+   records, ledger and reports (Option B, Dec 24, 2026); PST/RST
+   paid is never an ITC, QST is recovered as an ITR.
+2. **Quebec math is GST + QST on the pre-tax price** (QST has not
+   been charged on the GST-inclusive price since Jan 1, 2013).
+   $100 taxable in QC = $14.98 tax ($5.00 GST + $9.98 QST), total
+   $114.98 — asserted in the suite. (Pre-Dec-24 code charged
+   $15.47; legacy records at that amount stay unsplit.)
 3. **HST filing + payroll remittance reminders exist** (Automation
    reminders card, Phase 2). The remittance date on it must be a real
    date (see item 10 under Accounting core).

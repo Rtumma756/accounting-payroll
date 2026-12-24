@@ -1,4 +1,4 @@
-import type { InvoiceLine } from "./types";
+import type { Bill, Expense, Invoice, InvoiceLine, TaxComponent } from "./types";
 import { HST_RATE, round2 } from "./types";
 
 /** Finite, non-negative money from an untrusted input (form, import,
@@ -9,45 +9,44 @@ export function safeAmount(n: unknown): number {
   return Number.isFinite(v) && v > 0 ? round2(v) : 0;
 }
 
-/** HST on one amount, honouring its taxable flag. A non-taxable
-    (zero-rated/exempt) product or line contributes exactly $0 HST —
-    never a forced 13%. */
+/** Tax on one amount, honouring its taxable flag. A non-taxable
+    (zero-rated/exempt) product or line contributes exactly $0 tax —
+    never a forced rate. Combined-rate helper (OCR review totals);
+    record-level splits go through the component functions below. */
 export function hstOn(amount: number, taxable: boolean, rate: number = HST_RATE): number {
   return taxable ? round2(safeAmount(amount) * rate) : 0;
 }
 
 export interface InvoiceTotals {
   subtotal: number;
-  /** Portion of the subtotal HST actually applies to. */
+  /** Portion of the subtotal tax actually applies to. */
   taxableSubtotal: number;
   hst: number;
   total: number;
 }
 
-/** Exact HST stored on a record (imported / OCR-read) that differs
-    from the 13%-on-taxable computation — e.g. a partial charge, or
-    $0 on a document whose lines look taxable. Returns that exact
-    amount so an edit preserves it, or null when the stored amount
-    already equals the computed one (nothing to preserve; the normal
-    13% rule governs). Callers clear the override the moment an
-    amount, line quantity/rate, or taxable flag changes. */
+/** Exact tax stored on a record (imported / OCR-read) that differs
+    from the computed amount — e.g. a partial charge, or $0 on a
+    document whose lines look taxable. Returns that exact amount so
+    an edit preserves it (as one unsplit component — never an
+    invented split), or null when the stored amount already equals
+    the computed one. Callers clear the override the moment an
+    amount, line quantity/rate, taxable flag, or tax mode changes. */
 export function storedHstOverride(stored: number, computed: number): number | null {
   if (!Number.isFinite(stored) || stored < 0) return null;
   return Math.abs(round2(stored) - round2(computed)) > 0.005 ? round2(stored) : null;
 }
 
-/** Invoice totals from its lines. Each line's own taxable flag
-    decides; a legacy line with no flag is taxable (the behaviour
-    those records were created under). An exact HST override (from
-    the source document) wins over the 13% computation until the
-    caller clears it on an amount/line/taxable change. */
+/** Invoice totals from its lines at one combined rate (OCR review).
+    Each line's own taxable flag decides; a legacy line with no flag
+    is taxable. An exact override wins until the caller clears it. */
 export function invoiceTotals(lines: InvoiceLine[], hstOverride?: number | null, rate: number = HST_RATE): InvoiceTotals {
   let subtotal = 0;
   let taxableSubtotal = 0;
   for (const l of lines ?? []) {
     const qty = Number.isFinite(l?.qty) ? l.qty : 0;
-    const rate = Number.isFinite(l?.rate) ? l.rate : 0;
-    const amount = round2(qty * rate);
+    const lineRate = Number.isFinite(l?.rate) ? l.rate : 0;
+    const amount = round2(qty * lineRate);
     subtotal = round2(subtotal + amount);
     if (l?.taxable !== false && (l?.tax ?? "taxable") === "taxable") taxableSubtotal = round2(taxableSubtotal + amount);
   }
@@ -58,8 +57,9 @@ export function invoiceTotals(lines: InvoiceLine[], hstOverride?: number | null,
   return { subtotal, taxableSubtotal, hst, total: round2(subtotal + hst) };
 }
 
-/** Bill totals honouring whether HST applies to the purchase, with
-    the same exact-override rule as invoices. */
+/** Bill totals at one combined rate (OCR review), with the same
+    exact-override rule as invoices. Record saves use
+    billTaxComponents so PST/RST never becomes an ITC. */
 export function billTotals(
   subtotal: number,
   taxable: boolean,
@@ -72,13 +72,15 @@ export function billTotals(
   return { subtotal: sub, hst, total: round2(sub + hst) };
 }
 
-/** OCR review defaults from the HST actually read on the document:
-    - parsed HST $0 (or none found): HST starts UNTICKED — a document
-      showing no HST must never gain a forced 13% in review;
-    - parsed HST that is not exactly 13% of the subtotal (partial
-      charge, mixed supply): kept as an exact override;
-    - parsed HST equal to 13%: normal ticked behaviour, no override.
-    Invoice lines start taxable only when the document shows HST. */
+/** OCR review defaults from the tax actually read on the document:
+    - parsed tax $0 (or none found): tax starts UNTICKED — a document
+      showing no tax must never gain a forced charge in review;
+    - parsed tax that is not exactly the province rate on the
+      subtotal (partial charge, mixed supply): kept as an exact
+      override (saved unsplit);
+    - parsed tax equal to the computed amount: normal ticked
+      behaviour, no override — the form then splits it by mode.
+    Invoice lines start taxable only when the document shows tax. */
 export function ocrHstDefaults(
   parsedHst: number,
   subtotal: number,
@@ -96,21 +98,16 @@ export function ocrHstDefaults(
 export interface ExpenseSplit {
   /** Total paid (what leaves the bank). */
   amount: number;
-  /** Expense-account debit: amount net of recoverable HST. */
+  /** Expense-account debit: amount net of recoverable tax. */
   net: number;
-  /** Input tax credit: HST Receivable (ITC) debit. */
+  /** Combined tax portion of the amount paid. */
   hst: number;
 }
 
-/** Split a paid expense into net expense + ITC. When the amount paid
-    includes sales tax at `rate` (the business province's rate — the
-    old code always split at Ontario 13%, so an Alberta expense
-    claimed a 13% ITC on a 5% GST receipt), the ITC is
-    amount - amount/(1+rate) (e.g. $113.00 at 13% = $100.00 expense
-    + $13.00 ITC; $105.00 at 5% = $100.00 + $5.00). When it does not
-    (no tax charged, exempt purchase, or no receipt to support a
-    claim), the whole amount is the expense and the ITC is $0 — the
-    split is opt-in per expense, never assumed. */
+/** Combined-rate expense split (OCR review totals only): the tax
+    inside a tax-included amount at one rate. Record saves use
+    expenseComponentSplit, which keeps non-recoverable PST/RST in
+    the expense cost instead of claiming it as an ITC. */
 export function expenseSplit(amountPaid: number, hstIncluded: boolean, rate: number = HST_RATE): ExpenseSplit {
   const amount = safeAmount(amountPaid);
   const r = Number.isFinite(rate) && rate > 0 ? rate : 0;
@@ -119,11 +116,8 @@ export function expenseSplit(amountPaid: number, hstIncluded: boolean, rate: num
   return { amount, net, hst: round2(amount - net) };
 }
 
-/** The split an expense form saves/previews: an exact ITC read from
-    the receipt (OCR) or already stored on the record wins over the
-    rate computation until the amount or the tax tick changes —
-    editing only the description must never rewrite a partial/exact
-    ITC to the province rate. `exactHst` null = compute at `rate`. */
+/** OCR-review variant of expenseSplit: an exact tax read from the
+    receipt wins over the rate computation. */
 export function expenseFormSplit(
   amountPaid: number,
   hstIncluded: boolean,
@@ -135,8 +129,9 @@ export function expenseFormSplit(
   return expenseSplit(amountPaid, true, rate);
 }
 
-/** Re-derive the split for a stored expense (amount + optional ITC),
-    clamping a corrupt hst so net can never go negative. */
+/** Re-derive the combined split for a stored expense (amount +
+    optional tax), clamping a corrupt hst so net can never go
+    negative. Posting uses storedExpenseComponentSplit. */
 export function storedExpenseSplit(amount: number, hst: number | undefined): ExpenseSplit {
   const total = safeAmount(amount);
   const credit = Math.min(safeAmount(hst ?? 0), total);
@@ -144,30 +139,41 @@ export function storedExpenseSplit(amount: number, hst: number | undefined): Exp
 }
 
 /**
- * Canadian sales tax on invoices — driven by the business province,
- * overridable per invoice, and per line (taxable / zero-rated /
- * exempt). The old code hardcoded HST 13% everywhere; an Alberta
- * business was charged Ontario tax on every invoice.
+ * Canadian sales tax, split into components (Option B, Dec 24 2026).
  *
- * Rates (2026, CRA):
- * - Ontario: HST 13%.
- * - Alberta / Manitoba / Saskatchewan / BC / territories: GST 5%,
- *   plus PST/RST where the province levies it on the sale (BC 7%,
- *   Saskatchewan 6%, Manitoba 7%). PST is charged on the pre-tax
- *   price here — the simple case a small-business invoice needs.
- * - Quebec: GST 5% + QST 9.975%. QST is charged on the GST-inclusive
- *   price, so the combined rate on the pre-tax price is
- *   5% + 1.05 × 9.975% = 15.47375% — calcTax() computes it that way
- *   instead of adding the two rates.
- * - Nova Scotia, New Brunswick, Newfoundland and Labrador, PEI:
- *   HST 15%.
- * - Zero-rated (0%) and exempt (0%) are explicit per-invoice choices
- *   for exports / zero-rated supplies and exempt supplies.
+ * Rates (CRA / Revenu Québec):
+ * - Ontario: HST 13% (one tax, CRA, fully ITC-eligible).
+ * - Alberta / territories: GST 5% (CRA).
+ * - BC: GST 5% + PST 7%; Saskatchewan: GST 5% + PST 6%; Manitoba:
+ *   GST 5% + RST 7%. PST/RST is charged on the pre-tax price, is
+ *   remitted to the province, and is NOT recoverable on purchases —
+ *   only the GST part is an ITC.
+ * - Quebec: GST 5% + QST 9.975%, EACH on the pre-tax price (QST has
+ *   not been charged on the GST-inclusive price since Jan 1, 2013),
+ *   combined 14.975%. $100 → $5.00 GST + $9.98 QST = $14.98. GST is
+ *   recovered as an ITC, QST separately as an ITR from Revenu Québec.
+ * - Nova Scotia: HST 14% (reduced Apr 1, 2025, CRA Notice 342).
+ *   New Brunswick, Newfoundland and Labrador, PEI: HST 15%.
+ * - Zero-rated (0%) and exempt (0%) are explicit choices for
+ *   exports / zero-rated supplies and exempt supplies.
+ *
+ * Rounding: each component is round2(taxableBase × rate); the
+ * record's combined tax is the sum of its components (what gets
+ * filed), which can differ by $0.01 from combined-rate rounding.
+ *
+ * Known limits (labelled in the UI): one taxable flag per line
+ * cannot express "GST yes, PST no" for PST-exempt services, and the
+ * default mode follows the business province, not the customer's
+ * (place of supply) — the per-record mode override is the workaround
+ * for both until a later slice.
  */
 
 export interface TaxLineSpec {
   label: string;
   rate: number;
+  code: TaxComponent["code"];
+  recoverable: boolean;
+  authority: TaxComponent["authority"];
 }
 
 export interface TaxMode {
@@ -177,21 +183,29 @@ export interface TaxMode {
   /** Longer label for pickers, e.g. "HST 13% — Ontario". */
   longLabel: string;
   lines: TaxLineSpec[];
-  /** Combined rate on the pre-tax price (Quebec: 0.1547375, see above). */
+  /** Combined rate on the pre-tax price (Quebec: 0.14975). */
   totalRate: number;
 }
 
+const gstLine: TaxLineSpec = { label: "GST", rate: 0.05, code: "GST", recoverable: true, authority: "CRA" };
+const hstLine = (rate: number): TaxLineSpec => ({ label: "HST", rate, code: "HST", recoverable: true, authority: "CRA" });
+
 export const TAX_MODES: TaxMode[] = [
-  { id: "on-hst", label: "HST 13%", longLabel: "HST 13% — Ontario", lines: [{ label: "HST", rate: 0.13 }], totalRate: 0.13 },
-  { id: "gst", label: "GST 5%", longLabel: "GST 5% — Alberta & territories", lines: [{ label: "GST", rate: 0.05 }], totalRate: 0.05 },
-  { id: "bc", label: "GST 5% + PST 7%", longLabel: "GST 5% + PST 7% — British Columbia", lines: [{ label: "GST", rate: 0.05 }, { label: "PST", rate: 0.07 }], totalRate: 0.12 },
-  { id: "sk", label: "GST 5% + PST 6%", longLabel: "GST 5% + PST 6% — Saskatchewan", lines: [{ label: "GST", rate: 0.05 }, { label: "PST", rate: 0.06 }], totalRate: 0.11 },
-  { id: "mb", label: "GST 5% + RST 7%", longLabel: "GST 5% + RST 7% — Manitoba", lines: [{ label: "GST", rate: 0.05 }, { label: "RST", rate: 0.07 }], totalRate: 0.12 },
-  { id: "qc", label: "GST 5% + QST 9.975%", longLabel: "GST 5% + QST 9.975% — Quebec", lines: [{ label: "GST", rate: 0.05 }, { label: "QST", rate: 0.09975 }], totalRate: 0.1547375 },
-  { id: "hst15", label: "HST 15%", longLabel: "HST 15% — NS, NB, NL, PEI", lines: [{ label: "HST", rate: 0.15 }], totalRate: 0.15 },
+  { id: "on-hst", label: "HST 13%", longLabel: "HST 13% — Ontario", lines: [hstLine(0.13)], totalRate: 0.13 },
+  { id: "gst", label: "GST 5%", longLabel: "GST 5% — Alberta & territories", lines: [gstLine], totalRate: 0.05 },
+  { id: "bc", label: "GST 5% + PST 7%", longLabel: "GST 5% + PST 7% — British Columbia", lines: [gstLine, { label: "PST", rate: 0.07, code: "PST", recoverable: false, authority: "BC" }], totalRate: 0.12 },
+  { id: "sk", label: "GST 5% + PST 6%", longLabel: "GST 5% + PST 6% — Saskatchewan", lines: [gstLine, { label: "PST", rate: 0.06, code: "PST", recoverable: false, authority: "SK" }], totalRate: 0.11 },
+  { id: "mb", label: "GST 5% + RST 7%", longLabel: "GST 5% + RST 7% — Manitoba", lines: [gstLine, { label: "RST", rate: 0.07, code: "RST", recoverable: false, authority: "MB" }], totalRate: 0.12 },
+  { id: "qc", label: "GST 5% + QST 9.975%", longLabel: "GST 5% + QST 9.975% — Quebec", lines: [gstLine, { label: "QST", rate: 0.09975, code: "QST", recoverable: true, authority: "Revenu Québec" }], totalRate: 0.14975 },
+  { id: "hst14", label: "HST 14%", longLabel: "HST 14% — Nova Scotia", lines: [hstLine(0.14)], totalRate: 0.14 },
+  { id: "hst15", label: "HST 15%", longLabel: "HST 15% — NB, NL, PEI", lines: [hstLine(0.15)], totalRate: 0.15 },
   { id: "zero", label: "Zero-rated (0%)", longLabel: "Zero-rated — 0% tax", lines: [], totalRate: 0 },
   { id: "exempt", label: "Exempt (0%)", longLabel: "Exempt — 0% tax", lines: [], totalRate: 0 },
 ];
+
+export function isKnownTaxMode(id?: string): boolean {
+  return TAX_MODES.some((m) => m.id === id);
+}
 
 export function taxModeById(id?: string): TaxMode {
   return TAX_MODES.find((m) => m.id === id) ?? TAX_MODES[0];
@@ -216,6 +230,7 @@ export function defaultTaxModeId(province?: string): string {
     case "Quebec":
       return "qc";
     case "Nova Scotia":
+      return "hst14";
     case "New Brunswick":
     case "Newfoundland and Labrador":
     case "Prince Edward Island":
@@ -237,23 +252,272 @@ export interface TaxableLine {
   taxable?: boolean;
 }
 
-/** Subtotal (all lines), taxable base (taxable lines only) and tax for
-    an invoice under one tax mode. Zero-rated and exempt lines count
-    toward the subtotal but not toward the tax. */
-export function calcTax(lines: TaxableLine[], mode: TaxMode): { subtotal: number; taxableBase: number; tax: number; total: number } {
+/** Components for one taxable base under a mode: each component
+    round2(base × rate) on the PRE-TAX base (Quebec included). */
+export function componentsForBase(base: number, mode: TaxMode): TaxComponent[] {
+  const b = safeAmount(base);
+  if (b === 0 || mode.lines.length === 0) return [];
+  return mode.lines.map((l) => ({
+    code: l.code,
+    label: l.label,
+    rate: l.rate,
+    amount: round2(b * l.rate),
+    recoverable: l.recoverable,
+    authority: l.authority,
+  }));
+}
+
+export function componentsTotal(components: TaxComponent[] | undefined): number {
+  return round2((components ?? []).reduce((s, c) => s + (Number.isFinite(c.amount) ? c.amount : 0), 0));
+}
+
+export function recoverableTotal(components: TaxComponent[] | undefined): number {
+  return round2(
+    (components ?? []).filter((c) => c.recoverable).reduce((s, c) => s + (Number.isFinite(c.amount) ? c.amount : 0), 0)
+  );
+}
+
+export function isUnsplitComponents(components: TaxComponent[] | undefined): boolean {
+  return !!components && components.length === 1 && components[0].code === "UNSPLIT";
+}
+
+/** One unsplit component for an exact combined amount: the document
+    (import/OCR) or pre-split history showed a single figure, so no
+    split is invented. Posts to the legacy accounts and reports on
+    the legacy combined line until the user edits amounts/tax
+    choices into a known mode split. */
+export function unsplitComponent(
+  amount: number,
+  opts: { legacy?: boolean; derived?: boolean } = {}
+): TaxComponent[] {
+  const amt = safeAmount(amount);
+  if (amt === 0) return [];
+  return [
+    {
+      code: "UNSPLIT",
+      label: opts.legacy
+        ? "Sales tax (legacy combined — pre-split)"
+        : "Sales tax (unsplit — exact from document)",
+      rate: 0,
+      amount: amt,
+      recoverable: true,
+      authority: "Legacy",
+      ...(opts.derived ? { derived: true } : {}),
+    },
+  ];
+}
+
+/** "GST 5% $5.00 · PST 7% $7.00" — component breakdown for lists,
+    forms and print. Unsplit shows its honest label. */
+export function componentsLabel(components: TaxComponent[] | undefined, fmtMoney: (n: number) => string): string {
+  if (!components || components.length === 0) return "";
+  return components
+    .map((c) =>
+      c.code === "UNSPLIT"
+        ? `${c.label} ${fmtMoney(c.amount)}`
+        : `${c.label} ${trimRate(c.rate)}% ${fmtMoney(c.amount)}`
+    )
+    .join(" · ");
+}
+
+function trimRate(rate: number): string {
+  const pct = rate * 100;
+  return Number.isInteger(pct) ? String(pct) : String(Math.round(pct * 1000) / 1000);
+}
+
+/** Subtotal (all lines), taxable base (taxable lines only), tax
+    components and total for an invoice under one tax mode.
+    Zero-rated and exempt lines count toward the subtotal but not
+    toward the tax. tax = sum of components. */
+export function calcTax(
+  lines: TaxableLine[],
+  mode: TaxMode
+): { subtotal: number; taxableBase: number; tax: number; total: number; components: TaxComponent[] } {
   const subtotal = round2(lines.reduce((s, l) => s + l.qty * l.rate, 0));
   const taxableBase = round2(
     lines.filter((l) => l.taxable !== false && (l.tax ?? "taxable") === "taxable").reduce((s, l) => s + l.qty * l.rate, 0)
   );
-  let tax: number;
-  if (mode.id === "qc") {
-    // QST is charged on the GST-inclusive price.
-    const gst = taxableBase * 0.05;
-    tax = round2(gst + (taxableBase + gst) * 0.09975);
-  } else {
-    tax = round2(taxableBase * mode.totalRate);
+  const components = componentsForBase(Math.max(0, taxableBase), mode);
+  const tax = componentsTotal(components);
+  return { subtotal, taxableBase, tax, total: round2(subtotal + tax), components };
+}
+
+/** Components a bill saves: exact override → unsplit; tax unticked
+    → none; otherwise the mode's split on the pre-tax subtotal. */
+export function billTaxComponents(
+  subtotal: number,
+  applies: boolean,
+  override: number | null,
+  mode: TaxMode
+): { subtotal: number; hst: number; total: number; components: TaxComponent[] } {
+  const sub = safeAmount(subtotal);
+  const components =
+    override !== null && override !== undefined
+      ? unsplitComponent(override)
+      : applies
+        ? componentsForBase(sub, mode)
+        : [];
+  const hst = componentsTotal(components);
+  return { subtotal: sub, hst, total: round2(sub + hst), components };
+}
+
+export interface ExpenseComponentSplit extends ExpenseSplit {
+  components: TaxComponent[];
+  /** GST/HST ITC + QST ITR (+ unsplit exact, historically claimed). */
+  recoverable: number;
+  /** PST/RST that stays in the expense cost. */
+  nonRecoverable: number;
+}
+
+/** Split a paid expense by mode. The pre-tax base is backed out of
+    the tax-included amount at the combined rate, components are
+    rounded per component, and the expense debit is amount minus
+    the RECOVERABLE part — so a BC $112 expense posts $107 expense
+    + $5 GST ITC (the $7 PST stays cost), and a QC $114.98 expense
+    posts $100 + $5 ITC + $9.98 ITR. An exact receipt tax that
+    doesn't match the mode split stays unsplit (legacy treatment)
+    until the amount/tick/mode changes. */
+export function expenseComponentSplit(
+  amountPaid: number,
+  included: boolean,
+  exactHst: number | null,
+  mode: TaxMode
+): ExpenseComponentSplit {
+  const amount = safeAmount(amountPaid);
+  if (!included || amount === 0) {
+    return { amount, net: amount, hst: 0, components: [], recoverable: 0, nonRecoverable: 0 };
   }
-  return { subtotal, taxableBase, tax, total: round2(subtotal + tax) };
+  if (exactHst !== null && exactHst !== undefined) {
+    const hst = Math.min(safeAmount(exactHst), amount);
+    return {
+      amount,
+      net: round2(amount - hst),
+      hst,
+      components: unsplitComponent(hst),
+      recoverable: hst,
+      nonRecoverable: 0,
+    };
+  }
+  if (mode.totalRate === 0) {
+    return { amount, net: amount, hst: 0, components: [], recoverable: 0, nonRecoverable: 0 };
+  }
+  const base = round2(amount / (1 + mode.totalRate));
+  const components = componentsForBase(base, mode);
+  const hst = componentsTotal(components);
+  const recoverable = recoverableTotal(components);
+  return {
+    amount,
+    net: round2(amount - recoverable),
+    hst,
+    components,
+    recoverable,
+    nonRecoverable: round2(hst - recoverable),
+  };
+}
+
+/** Posting split for a STORED expense: its saved components when
+    they sum to the stored tax (±$0.01), else the legacy unsplit
+    treatment of the stored amount — never an invented split and
+    never an unbalanced journal. */
+export function storedExpenseComponentSplit(
+  amount: number,
+  hst: number | undefined,
+  components: TaxComponent[] | undefined
+): ExpenseComponentSplit {
+  const total = safeAmount(amount);
+  const tax = Math.min(safeAmount(hst ?? 0), total);
+  const usable =
+    components && components.length > 0 && Math.abs(componentsTotal(components) - tax) <= 0.01
+      ? components
+      : unsplitComponent(tax, { legacy: true });
+  const recoverable = Math.min(recoverableTotal(usable), total);
+  return {
+    amount: total,
+    net: round2(total - recoverable),
+    hst: tax,
+    components: usable,
+    recoverable,
+    nonRecoverable: round2(tax - recoverable),
+  };
+}
+
+/* ---------- legacy derivation (display/report only) ----------
+   Pre-split records carry no components. On load, a record whose
+   known tax mode reproduces its stored combined tax (±$0.01) gets
+   derived components for display; anything else (no mode on file,
+   old Quebec 15.47% math, exact import amounts) stays one unsplit
+   legacy component. Ledger history is never rewritten — legacy
+   balances stay in the legacy accounts and report on the legacy
+   line. Derived components are marked and never packed to cloud. */
+
+export function deriveInvoiceComponents(inv: Pick<Invoice, "lines" | "hst" | "taxMode" | "taxComponents">): TaxComponent[] {
+  if (inv.taxComponents && inv.taxComponents.length > 0) return inv.taxComponents;
+  if (safeAmount(inv.hst) === 0) return [];
+  if (isKnownTaxMode(inv.taxMode)) {
+    const calc = calcTax(inv.lines ?? [], taxModeById(inv.taxMode));
+    if (Math.abs(calc.tax - safeAmount(inv.hst)) <= 0.01 && calc.components.length > 0) {
+      return calc.components.map((c) => ({ ...c, derived: true }));
+    }
+  }
+  return unsplitComponent(inv.hst, { legacy: true, derived: true });
+}
+
+export function deriveBillComponents(bill: Pick<Bill, "subtotal" | "hst" | "taxMode" | "taxComponents">): TaxComponent[] {
+  if (bill.taxComponents && bill.taxComponents.length > 0) return bill.taxComponents;
+  if (safeAmount(bill.hst) === 0) return [];
+  if (isKnownTaxMode(bill.taxMode)) {
+    const components = componentsForBase(bill.subtotal, taxModeById(bill.taxMode));
+    if (components.length > 0 && Math.abs(componentsTotal(components) - safeAmount(bill.hst)) <= 0.01) {
+      return components.map((c) => ({ ...c, derived: true }));
+    }
+  }
+  return unsplitComponent(bill.hst, { legacy: true, derived: true });
+}
+
+export function deriveExpenseComponents(
+  exp: Pick<Expense, "amount" | "hst" | "taxMode" | "taxComponents">
+): TaxComponent[] {
+  if (exp.taxComponents && exp.taxComponents.length > 0) return exp.taxComponents;
+  const tax = safeAmount(exp.hst ?? 0);
+  if (tax === 0) return [];
+  if (isKnownTaxMode(exp.taxMode)) {
+    const split = expenseComponentSplit(exp.amount, true, null, taxModeById(exp.taxMode));
+    if (split.components.length > 0 && Math.abs(split.hst - tax) <= 0.01) {
+      return split.components.map((c) => ({ ...c, derived: true }));
+    }
+  }
+  return unsplitComponent(tax, { legacy: true, derived: true });
+}
+
+const TAX_CODES = new Set(["GST", "HST", "PST", "RST", "QST", "UNSPLIT"]);
+const TAX_AUTHORITIES = new Set(["CRA", "BC", "SK", "MB", "Revenu Québec", "Legacy"]);
+
+/** Validate components read back from a details-JSONB sidecar (or a
+    hand-edited local copy): unknown codes/authorities, negative or
+    non-finite amounts/rates are dropped, never posted. Returns
+    undefined when nothing usable remains. */
+export function sanitizeTaxComponents(raw: unknown): TaxComponent[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: TaxComponent[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const c = item as Record<string, unknown>;
+    if (typeof c.code !== "string" || !TAX_CODES.has(c.code)) continue;
+    if (typeof c.authority !== "string" || !TAX_AUTHORITIES.has(c.authority)) continue;
+    const amount = typeof c.amount === "number" ? c.amount : Number(c.amount);
+    const rate = typeof c.rate === "number" ? c.rate : Number(c.rate);
+    if (!Number.isFinite(amount) || amount < 0 || !Number.isFinite(rate) || rate < 0) continue;
+    out.push({
+      code: c.code as TaxComponent["code"],
+      label: typeof c.label === "string" && c.label ? c.label : c.code,
+      rate,
+      amount: round2(amount),
+      recoverable: c.recoverable === true,
+      authority: c.authority as TaxComponent["authority"],
+      ...(c.derived === true ? { derived: true } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 /* ---------------- filing & remittance dates ---------------- */

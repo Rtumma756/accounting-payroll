@@ -80,12 +80,12 @@ test("pagination: refuses an incomplete copy (count mismatch) and surfaces error
   assert.deepEqual(empty, []);
 });
 
-test("seed: HST identity — ledger HST payable/ITC equal invoice/bill HST", () => {
+test("seed: tax identity — ledger GST/HST payable/ITC equal invoice/bill tax", () => {
   const d = seedCompany();
   const invHst = round2(d.invoices.reduce((s, i) => s + i.hst, 0));
   const billHst = round2(d.bills.reduce((s, b) => s + b.hst, 0));
-  assert.equal(-net(d.ledger, "2100 HST Payable"), invHst);
-  assert.equal(net(d.ledger, "1200 HST Receivable (ITC)"), billHst);
+  assert.equal(-net(d.ledger, "2100 GST/HST Payable"), invHst);
+  assert.equal(net(d.ledger, "1200 GST/HST Receivable (ITC)"), billHst);
   for (const i of d.invoices) {
     assert.equal(i.hst, round2(i.subtotal * HST_RATE));
     assert.equal(i.total, round2(i.subtotal + i.hst));

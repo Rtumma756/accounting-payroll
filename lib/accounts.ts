@@ -12,7 +12,8 @@
  * long-term loan showed up as payroll tax.
  */
 import { qbTypeFor } from "./onboarding";
-import { round2, uid, type Account, type AppData, type LedgerEntry } from "./types";
+import { round2, uid, type Account, type AppData, type LedgerEntry, type TaxComponent } from "./types";
+import { componentsTotal, recoverableTotal, unsplitComponent } from "./tax";
 
 export function accountByName(d: AppData, name: string): Account | undefined {
   return d.accounts.find((a) => a.name.trim().toLowerCase() === name.trim().toLowerCase());
@@ -59,11 +60,132 @@ export function receivablesLabel(d: AppData): string {
 export function payablesLabel(d: AppData): string {
   return ensureAccount(d, "Accounts Payable", "Liability", "Accounts Payable");
 }
+/* Sales-tax accounts (Option B split). New postings go to the
+   per-component accounts; the pre-split "HST Payable" / "HST
+   Receivable (ITC)" accounts keep ONLY legacy/unsplit balances, so
+   history is never silently reclassified and reports can show the
+   legacy combined line until it clears. */
+export function gstHstPayableLabel(d: AppData): string {
+  return ensureAccount(d, "GST/HST Payable", "Liability", "Other Current Liability");
+}
+export function pstPayableLabel(d: AppData): string {
+  return ensureAccount(d, "PST Payable", "Liability", "Other Current Liability");
+}
+export function rstPayableLabel(d: AppData): string {
+  return ensureAccount(d, "RST Payable", "Liability", "Other Current Liability");
+}
+export function qstPayableLabel(d: AppData): string {
+  return ensureAccount(d, "QST Payable", "Liability", "Other Current Liability");
+}
+export function gstHstReceivableLabel(d: AppData): string {
+  return ensureAccount(d, "GST/HST Receivable (ITC)", "Asset", "Other Current Asset");
+}
+export function qstReceivableLabel(d: AppData): string {
+  return ensureAccount(d, "QST Receivable (ITR)", "Asset", "Other Current Asset");
+}
+/** Legacy combined accounts (pre-split history + unsplit exact tax). */
 export function hstPayableLabel(d: AppData): string {
   return ensureAccount(d, "HST Payable", "Liability", "Other Current Liability");
 }
 export function hstReceivableLabel(d: AppData): string {
   return ensureAccount(d, "HST Receivable (ITC)", "Asset", "Other Current Asset");
+}
+
+/** Payable account for one collected component. */
+export function taxPayableLabelFor(d: AppData, c: TaxComponent): string {
+  switch (c.code) {
+    case "GST":
+    case "HST":
+      return gstHstPayableLabel(d);
+    case "PST":
+      return pstPayableLabel(d);
+    case "RST":
+      return rstPayableLabel(d);
+    case "QST":
+      return qstPayableLabel(d);
+    default:
+      return hstPayableLabel(d); // UNSPLIT → legacy combined
+  }
+}
+
+/** Receivable account for one recoverable component. PST/RST are
+    non-recoverable and never reach here (they stay in expense cost);
+    if one somehow does, it falls back to the legacy account rather
+    than vanishing from the journal. */
+export function taxReceivableLabelFor(d: AppData, c: TaxComponent): string {
+  switch (c.code) {
+    case "GST":
+    case "HST":
+      return gstHstReceivableLabel(d);
+    case "QST":
+      return qstReceivableLabel(d);
+    default:
+      return hstReceivableLabel(d); // UNSPLIT (and any stray PST/RST)
+  }
+}
+
+export type PostingLine = Omit<LedgerEntry, "id">;
+
+/** Components usable for posting: the saved split when it sums to
+    the record's combined tax (±$0.01), else one unsplit legacy
+    component for the combined amount — never an invented split,
+    never an unbalanced journal. */
+export function postingComponents(
+  components: TaxComponent[] | undefined,
+  combinedTax: number
+): TaxComponent[] {
+  const tax = round2(Math.max(0, Number.isFinite(combinedTax) ? combinedTax : 0));
+  if (tax === 0) return [];
+  if (components && components.length > 0 && Math.abs(componentsTotal(components) - tax) <= 0.01) {
+    return components;
+  }
+  return unsplitComponent(tax, { legacy: true });
+}
+
+/** Credit lines for tax collected on an invoice — one per component
+    to its own payable account (GST/HST, PST, RST, QST, or legacy
+    for unsplit). Zero components post nothing. */
+export function invoiceTaxLines(
+  d: AppData,
+  base: { date: string; description: string; ref: string },
+  components: TaxComponent[] | undefined,
+  combinedTax: number
+): PostingLine[] {
+  return postingComponents(components, combinedTax)
+    .filter((c) => round2(c.amount) > 0)
+    .map((c) => ({
+      ...base,
+      account: taxPayableLabelFor(d, c),
+      debit: 0,
+      credit: round2(c.amount),
+    }));
+}
+
+/** Debit lines for tax paid on a bill/expense: recoverable parts
+    only (GST/HST → ITC account, QST → ITR account, unsplit → legacy
+    ITC account). Returns the non-recoverable total too — the caller
+    adds it to the expense debit so PST/RST stays in the cost. */
+export function purchaseTaxLines(
+  d: AppData,
+  base: { date: string; description: string; ref: string },
+  components: TaxComponent[] | undefined,
+  combinedTax: number
+): { lines: PostingLine[]; recoverable: number; nonRecoverable: number } {
+  const usable = postingComponents(components, combinedTax);
+  const recoverable = recoverableTotal(usable);
+  const lines = usable
+    .filter((c) => c.recoverable && round2(c.amount) > 0)
+    .map((c) => ({
+      ...base,
+      account: taxReceivableLabelFor(d, c),
+      debit: round2(c.amount),
+      credit: 0,
+    }));
+  return {
+    lines,
+    recoverable,
+    nonRecoverable: round2(componentsTotal(usable) - recoverable),
+  };
 }
 
 /** Which income account an invoice's revenue lands in: a name match for
@@ -153,4 +275,58 @@ export function cashBalance(accounts: Account[], ledger: LedgerEntry[]): number 
       .filter((l) => isBankCode(l.account.split(" ")[0]))
       .reduce((s, l) => s + l.debit - l.credit, 0)
   );
+}
+
+/* ---------- per-authority sales-tax summary (from the ledger) ----------
+   Reports read account BALANCES, not record components, so the
+   figures always tie to the ledger — including the legacy combined
+   accounts, which stay visible until pre-split balances clear. */
+export interface TaxSummaryRow {
+  key: "cra" | "pst" | "rst" | "qst" | "legacy";
+  label: string;
+  collected: number;
+  /** ITC (CRA), ITR (Revenu Québec), legacy credits; 0 for PST/RST. */
+  credits: number;
+  net: number;
+}
+
+export interface TaxSummary {
+  rows: TaxSummaryRow[];
+  cra: TaxSummaryRow;
+  pst: TaxSummaryRow;
+  rst: TaxSummaryRow;
+  qst: TaxSummaryRow;
+  legacy: TaxSummaryRow;
+  /** Sum of every authority's net — ties to all tax accounts. */
+  totalNet: number;
+}
+
+export function taxSummary(accounts: Account[], ledger: LedgerEntry[]): TaxSummary {
+  const bal = (name: string) => balanceByName(accounts, ledger, name);
+  const row = (
+    key: TaxSummaryRow["key"],
+    label: string,
+    collected: number,
+    credits: number
+  ): TaxSummaryRow => ({ key, label, collected, credits, net: round2(collected - credits) });
+  const cra = row("cra", "GST/HST — CRA", bal("GST/HST Payable"), bal("GST/HST Receivable (ITC)"));
+  const pst = row("pst", "PST — province", bal("PST Payable"), 0);
+  const rst = row("rst", "RST — Manitoba", bal("RST Payable"), 0);
+  const qst = row("qst", "QST — Revenu Québec", bal("QST Payable"), bal("QST Receivable (ITR)"));
+  const legacy = row(
+    "legacy",
+    "Legacy combined sales tax (pre-split)",
+    bal("HST Payable"),
+    bal("HST Receivable (ITC)")
+  );
+  const rows = [cra, pst, rst, qst, legacy];
+  return {
+    rows,
+    cra,
+    pst,
+    rst,
+    qst,
+    legacy,
+    totalNet: round2(rows.reduce((sum, r) => sum + r.net, 0)),
+  };
 }

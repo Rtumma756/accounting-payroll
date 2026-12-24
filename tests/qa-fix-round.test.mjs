@@ -138,10 +138,12 @@ test("D3: exact ITC is preserved on edit/OCR until amount or tick changes", () =
   // OCR defaults at the province rate: 5% GST is the normal path in Alberta.
   assert.deepEqual(ocrHstDefaults(5, 100, 0.05), { applies: true, override: null, linesTaxable: true });
   assert.deepEqual(ocrHstDefaults(13, 100, 0.05), { applies: true, override: 13, linesTaxable: true });
-  // Wiring: forms pass the province rate; OCR carries exact tax into the expense form.
-  assert.match(pageSrc, /billTotals\(sub, hstApplies, hstOverride, taxMode\.totalRate\)/);
-  assert.match(pageSrc, /expenseFormSplit\(amt, hstIncluded, exactHst, taxMode\.totalRate\)/);
-  assert.match(pageSrc, /setExactHst\(apply\.hst > 0 \? apply\.hst : null\)/);
+  // Wiring: bill/expense forms split by mode components (Option B);
+  // OCR review still totals at the combined province rate, and OCR
+  // expense tax splits when it matches the mode, else stays exact.
+  assert.match(pageSrc, /billTaxComponents\(sub, hstApplies, hstOverride, taxMode\)/);
+  assert.match(pageSrc, /expenseComponentSplit\(amt, hstIncluded, exactHst, taxMode\)/);
+  assert.match(pageSrc, /expenseComponentSplit\(apply\.total, true, null, taxMode\)\.hst - apply\.hst/);
   assert.match(pageSrc, /expenseFormSplit\(parseFloat\(subtotalStr\) \|\| 0, hstApplies, hstOverride, taxRate\)/);
 });
 

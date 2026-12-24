@@ -12,7 +12,8 @@
  *     lib/seed.ts, lib/automation.ts + their deps) with the repo's own
  *     TypeScript into a temp dir and requires them — no test framework,
  *     no new dependencies, no app behaviour changed.
- *  2. Asserts the money math: tax rates per province, Quebec QST-on-GST,
+ *  2. Asserts the money math: tax rates per province, Quebec GST+QST
+ *     components on the pre-tax price, Nova Scotia HST 14%,
  *     remittance dates (incl. the Dec -> Jan rollover that once produced
  *     "2026-13-15" / "Invalid Date"), Meals -> 5400 Travel & Meals,
  *     deep-link resolution by visible invoice number, the 14-account
@@ -72,6 +73,7 @@ try {
     [
       "lib/tax.ts", "lib/deeplink.ts", "lib/seed.ts", "lib/automation.ts",
       "lib/types.ts", "lib/onboarding.ts", "lib/extract.ts",
+      "lib/accounts.ts", "lib/cloud.ts", "lib/ledger.ts", "lib/pagination.ts",
       "--outDir", outDir,
       "--module", "commonjs",
       "--target", "es2022",
@@ -135,7 +137,7 @@ check("unknown ref resolves to null (opens nothing)",
 console.log("\nProvince tax rates (lib/tax.ts):");
 const expectedRates = {
   "on-hst": 0.13, gst: 0.05, bc: 0.12, sk: 0.11, mb: 0.12,
-  qc: 0.1547375, hst15: 0.15, zero: 0, exempt: 0,
+  qc: 0.14975, hst14: 0.14, hst15: 0.15, zero: 0, exempt: 0,
 };
 for (const [id, rate] of Object.entries(expectedRates)) {
   check(`tax rate ${id} = ${rate}`, eq(tax.taxModeById(id).totalRate, rate),
@@ -144,7 +146,7 @@ for (const [id, rate] of Object.entries(expectedRates)) {
 const provinceModes = {
   Ontario: "on-hst", Alberta: "gst", "British Columbia": "bc",
   Saskatchewan: "sk", Manitoba: "mb", Quebec: "qc",
-  "Nova Scotia": "hst15", "New Brunswick": "hst15",
+  "Nova Scotia": "hst14", "New Brunswick": "hst15",
   "Newfoundland and Labrador": "hst15", "Prince Edward Island": "hst15",
   Yukon: "gst", "Northwest Territories": "gst", Nunavut: "gst",
 };
@@ -156,10 +158,46 @@ const on100 = tax.calcTax([{ qty: 1, rate: 100 }], tax.taxModeById("on-hst"));
 check("ON: $100 taxable -> $13 tax, $113 total",
   eq(on100.tax, 13) && eq(on100.total, 113), JSON.stringify(on100));
 const qc100 = tax.calcTax([{ qty: 1, rate: 100 }], tax.taxModeById("qc"));
-check("QC: $100 taxable -> $15.47 tax (QST on GST-inclusive), $115.47 total",
-  eq(qc100.tax, 15.47) && eq(qc100.total, 115.47), JSON.stringify(qc100));
+check("QC: $100 taxable -> $14.98 tax ($5.00 GST + $9.98 QST, pre-tax base), $114.98 total",
+  eq(qc100.tax, 14.98) && eq(qc100.total, 114.98)
+  && eq(qc100.components.find((c) => c.code === "GST").amount, 5)
+  && eq(qc100.components.find((c) => c.code === "QST").amount, 9.98),
+  JSON.stringify(qc100));
 const bc100 = tax.calcTax([{ qty: 1, rate: 100 }], tax.taxModeById("bc"));
-check("BC: $100 taxable -> $12 tax, $112 total", eq(bc100.tax, 12) && eq(bc100.total, 112));
+check("BC: $100 taxable -> $12 tax ($5 GST + $7 PST), $112 total",
+  eq(bc100.tax, 12) && eq(bc100.total, 112)
+  && eq(bc100.components.find((c) => c.code === "PST").amount, 7)
+  && bc100.components.find((c) => c.code === "PST").recoverable === false);
+const ns100 = tax.calcTax([{ qty: 1, rate: 100 }], tax.taxModeById("hst14"));
+check("NS: $100 taxable -> $14 HST (14% since Apr 2025), $114 total",
+  eq(ns100.tax, 14) && eq(ns100.total, 114), JSON.stringify(ns100));
+// Every mode on $100: components sum to the record tax.
+for (const [id, want] of Object.entries({
+  "on-hst": 13, gst: 5, bc: 12, sk: 11, mb: 12, qc: 14.98,
+  hst14: 14, hst15: 15, zero: 0, exempt: 0,
+})) {
+  const r = tax.calcTax([{ qty: 1, rate: 100 }], tax.taxModeById(id));
+  check(`components ${id}: $100 -> $${want} tax, components sum to tax`,
+    eq(r.tax, want) && eq(tax.componentsTotal(r.components), r.tax), JSON.stringify(r));
+}
+// Purchase splits: PST stays in cost, QST is an ITR.
+const bcExp = tax.expenseComponentSplit(112, true, null, tax.taxModeById("bc"));
+check("BC expense $112 = $107 expense + $5 ITC (PST $7 stays cost)",
+  eq(bcExp.net, 107) && eq(bcExp.recoverable, 5) && eq(bcExp.nonRecoverable, 7),
+  JSON.stringify(bcExp));
+const qcExp = tax.expenseComponentSplit(114.98, true, null, tax.taxModeById("qc"));
+check("QC expense $114.98 = $100 + $5 ITC + $9.98 ITR",
+  eq(qcExp.net, 100) && eq(qcExp.recoverable, 14.98), JSON.stringify(qcExp));
+const exactBill = tax.billTaxComponents(100, true, 9.5, tax.taxModeById("bc"));
+check("exact bill tax stays one unsplit component (no invented split)",
+  tax.isUnsplitComponents(exactBill.components) && eq(exactBill.hst, 9.5));
+// Legacy derivation: matching mode derives, old QC math stays unsplit.
+check("legacy BC invoice derives GST+PST components (display only)",
+  tax.deriveInvoiceComponents({ lines: [{ qty: 1, rate: 100 }], hst: 12, taxMode: "bc" })
+    .every((c) => c.derived));
+check("legacy QC invoice at old $15.47 stays unsplit legacy",
+  tax.isUnsplitComponents(
+    tax.deriveInvoiceComponents({ lines: [{ qty: 1, rate: 100 }], hst: 15.47, taxMode: "qc" })));
 const mixed = tax.calcTax(
   [{ qty: 1, rate: 100 }, { qty: 1, rate: 50, tax: "zero" }],
   tax.taxModeById("on-hst"));
@@ -170,10 +208,12 @@ check("zero-rated line counts in subtotal ($150) but not in tax ($13)",
 // ---- 2e. Guest default chart (QUALITY-BAR: Guest #3) -----------------
 console.log("\nGuest default chart of accounts:");
 const accounts = seed.defaultAccounts();
+const acctLib = require(join(outDir, "accounts.js"));
+const cloudLib = require(join(outDir, "cloud.js"));
 check("guest default chart has exactly 14 accounts", accounts.length === 14,
   `got ${accounts.length}`);
 check("chart includes 1000 Chequing", accounts.some((a) => a.code === "1000"));
-check("chart includes 2200 HST Payable", accounts.some((a) => a.code === "2200"));
+check("chart includes 2200 GST/HST Payable", accounts.some((a) => a.code === "2200" && a.name === "GST/HST Payable"));
 check("chart includes 5120 Salaries & Wages", accounts.some((a) => a.code === "5120"));
 check("chart codes are unique",
   new Set(accounts.map((a) => a.code)).size === accounts.length);
@@ -210,6 +250,97 @@ if (stub) {
     && eq(stub.employerEi || 0, (stub.ei || 0) * 1.4));
 } else {
   check("pay stub present on November run", false, "no stubs");
+}
+
+// ---- 2g. Component posting + summary + sidecar round-trip -----------
+console.log("\nTax component posting / summary / cloud sidecars:");
+{
+  const d = {
+    details: { province: "British Columbia" }, customers: [], vendors: [],
+    products: [], accounts: [], employees: [], invoices: [], bills: [],
+    expenses: [], transactions: [], payRuns: [], ledger: [],
+  };
+  let n = 0;
+  const postLines = (lines) => {
+    for (const l of lines) if (l.debit || l.credit) d.ledger.push({ id: `le-${++n}`, ...l });
+  };
+  const invCalc = tax.calcTax([{ qty: 1, rate: 100 }], tax.taxModeById("bc"));
+  const invBase = { date: "2026-12-01", description: "Invoice INV-1", ref: "INV-1" };
+  postLines([
+    { ...invBase, account: "1100 Accounts Receivable", debit: invCalc.total, credit: 0 },
+    { ...invBase, account: "4000 Consulting Revenue", debit: 0, credit: invCalc.subtotal },
+    ...acctLib.invoiceTaxLines(d, invBase, invCalc.components, invCalc.tax),
+  ]);
+  const billTax = tax.billTaxComponents(100, true, null, tax.taxModeById("qc"));
+  const billBase = { date: "2026-12-01", description: "Bill BILL-1", ref: "BILL-1" };
+  const purchase = acctLib.purchaseTaxLines(d, billBase, billTax.components, billTax.hst);
+  postLines([
+    { ...billBase, account: "5200 Office Expenses", debit: billTax.subtotal + purchase.nonRecoverable, credit: 0 },
+    ...purchase.lines,
+    { ...billBase, account: "2000 Accounts Payable", debit: 0, credit: billTax.total },
+  ]);
+  // Imported combined tax posts unsplit to the legacy account.
+  const impBase = { date: "2026-12-01", description: "Invoice INV-2", ref: "INV-2" };
+  postLines([
+    { ...impBase, account: "1100 Accounts Receivable", debit: 112, credit: 0 },
+    { ...impBase, account: "4000 Consulting Revenue", debit: 0, credit: 100 },
+    ...acctLib.invoiceTaxLines(d, impBase, tax.unsplitComponent(12), 12),
+  ]);
+  const deb = d.ledger.reduce((sum, l) => sum + l.debit, 0);
+  const cred = d.ledger.reduce((sum, l) => sum + l.credit, 0);
+  check("component journals balance (debits == credits)", eq(deb, cred), `${deb} vs ${cred}`);
+  const summary = acctLib.taxSummary(d.accounts, d.ledger);
+  check("summary: CRA collected $5, ITC $5, net $0",
+    eq(summary.cra.collected, 5) && eq(summary.cra.credits, 5) && eq(summary.cra.net, 0),
+    JSON.stringify(summary.cra));
+  check("summary: PST collected $7 net to province, no credit line",
+    eq(summary.pst.collected, 7) && eq(summary.pst.credits, 0) && eq(summary.pst.net, 7));
+  check("summary: QST ITR $9.98, net -$9.98 to Revenu Québec",
+    eq(summary.qst.credits, 9.98) && eq(summary.qst.net, -9.98));
+  check("summary: legacy combined line holds unsplit import $12",
+    eq(summary.legacy.collected, 12) && eq(summary.legacy.net, 12));
+  check("summary total ties to all tax accounts",
+    eq(summary.totalNet, 0 + 7 - 9.98 + 12), `got ${summary.totalNet}`);
+
+  // Sidecar round-trip: components survive pack -> load, rows stay clean.
+  d.invoices = [{
+    id: "inv1", number: "INV-1001", customerId: "c1", date: "2026-12-01",
+    dueDate: "2026-12-31", lines: [{ desc: "Work", qty: 1, rate: 100 }],
+    subtotal: 100, hst: 12, total: 112, status: "Unpaid", attachments: [],
+    taxMode: "bc", taxLabel: "GST 5% + PST 7%", taxRate: 0.12,
+    taxComponents: invCalc.components,
+  }];
+  d.bills = [{
+    id: "bil1", number: "BILL-2001", vendorId: "v1", date: "2026-12-01",
+    dueDate: "2026-12-31", description: "Supplies", subtotal: 100,
+    hst: 14.98, total: 114.98, status: "Unpaid",
+    expenseAccount: "5200 Office Expenses", attachments: [],
+    taxMode: "qc", taxLabel: "GST 5% + QST 9.975%", taxRate: 0.14975,
+    taxComponents: billTax.components,
+  }];
+  const payload = cloudLib.buildBooksPayload(d);
+  check("cloud payload rows carry no taxComponents/taxMode columns",
+    [...payload.invoices, ...payload.bills].every((r) => !("taxComponents" in r) && !("taxMode" in r)));
+  const loaded = cloudLib.normalizeAppData({
+    ...d,
+    details: payload.details,
+    invoices: d.invoices.map(({ taxMode, taxLabel, taxRate, taxComponents, ...row }) => row),
+    bills: d.bills.map(({ taxMode, taxLabel, taxRate, taxComponents, ...row }) => row),
+  });
+  check("cloud round-trip: invoice GST/PST components survive",
+    eq(tax.componentsTotal(loaded.invoices[0].taxComponents), 12)
+    && loaded.invoices[0].taxComponents.some((c) => c.code === "PST" && eq(c.amount, 7)));
+  check("cloud round-trip: bill GST/QST components + mode survive",
+    eq(tax.componentsTotal(loaded.bills[0].taxComponents), 14.98)
+    && loaded.bills[0].taxMode === "qc");
+  // Seed identity under the new account names.
+  check("demo GST/HST Payable = sum of invoice tax",
+    eq(-demo.ledger.filter((l) => l.account === "2100 GST/HST Payable")
+      .reduce((sum, l) => sum + l.debit - l.credit, 0),
+      demo.invoices.reduce((sum, i) => sum + i.hst, 0)));
+  check("demo invoices/bills carry HST components summing to tax",
+    [...demo.invoices, ...demo.bills].every(
+      (r) => eq(tax.componentsTotal(r.taxComponents), r.hst)));
 }
 
 // ---- 2h. Money formatting (QUALITY-BAR: Benchmark #6) --------------

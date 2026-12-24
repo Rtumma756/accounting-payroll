@@ -44,7 +44,13 @@ export interface GenieContext {
   latestPayRunNet: number;
   latestPayRunStatus: string;
   nextRemittance: string | null;
-  hstOwing: number;
+  /** Total sales-tax net owing across every authority (ledger). */
+  taxOwing: number;
+  /** Per-authority breakdown, e.g. "GST/HST — CRA net $X; PST — province net $Y".
+      Built from the same ledger summary the Reports page shows. */
+  taxBreakdown: string;
+  /** Business province's default tax label, e.g. "GST 5% + PST 7%". */
+  provinceTaxLabel: string;
   budgetCount: number;
   scenarioCount: number;
   revScheduleCount: number;
@@ -123,7 +129,7 @@ function booksAnswer(lang: Lang, ctx: GenieContext): string {
         }[lang]
       : "";
   return {
-    en: `Here's how ${ctx.displayName}'s books look right now. Cash balance: ${fmt(ctx.cash)}. Open invoices: ${ctx.openInvCount} totalling ${fmt(ctx.openInvTotal)}. Open bills: ${ctx.openBillCount} totalling ${fmt(ctx.openBillTotal)}. Expenses recorded: ${ctx.expenseCount}. Employees: ${ctx.employeeCount}. Pay runs: ${ctx.payRunCount}.${payPart} HST owing (collected minus input tax credits): ${fmt(ctx.hstOwing)}.${demoNote}`,
+    en: `Here's how ${ctx.displayName}'s books look right now. Cash balance: ${fmt(ctx.cash)}. Open invoices: ${ctx.openInvCount} totalling ${fmt(ctx.openInvTotal)}. Open bills: ${ctx.openBillCount} totalling ${fmt(ctx.openBillTotal)}. Expenses recorded: ${ctx.expenseCount}. Employees: ${ctx.employeeCount}. Pay runs: ${ctx.payRunCount}.${payPart} Sales tax net owing across all authorities: ${fmt(ctx.taxOwing)} (${ctx.taxBreakdown}).${demoNote}`,
 
 
   }[lang];
@@ -292,7 +298,7 @@ const INTENTS: Intent[] = [
 
     },
     answer: fixed({
-      en: "The Reports tab gives you the standard statements plus a custom builder.\n- Profit & Loss: income minus expenses for a period, from the ledger.\n- Balance Sheet: what the business owns and owes (assets, liabilities, equity).\n- Cash Flow: cash in and out, tied to the bank accounts.\n- Custom report builder: pick the rows you want, save the report with a name, and export it as CSV or print it.\nEvery report reads the live ledger — post an invoice, a bill or a pay run and the numbers move. The Overview page also shows the headline numbers (cash, open invoices, open bills, HST owing) at a glance.",
+      en: "The Reports tab gives you the standard statements plus a custom builder.\n- Profit & Loss: income minus expenses for a period, from the ledger.\n- Balance Sheet: what the business owns and owes (assets, liabilities, equity).\n- Cash Flow: cash in and out, tied to the bank accounts.\n- Custom report builder: pick the rows you want, save the report with a name, and export it as CSV or print it.\nEvery report reads the live ledger — post an invoice, a bill or a pay run and the numbers move. The Overview page also shows the headline numbers (cash, open invoices, open bills, sales-tax owing per authority) at a glance.",
 
 
     }),
@@ -339,15 +345,15 @@ const INTENTS: Intent[] = [
   {
     id: "hst",
     keywords: {
-      en: ["hst", "tax", "sales tax", "input tax credit", "itc", "gst"],
-
-
+      en: ["hst", "tax", "sales tax", "input tax credit", "itc", "gst", "pst", "qst", "rst"],
     },
-    answer: fixed({
-      en: "HST in this app is 13% (Ontario).\n- On invoices: HST is added only on lines marked taxable (a non-taxable product adds none), and the amount collected sits in \"HST Payable\" on the ledger.\n- On bills, and on expenses where you tick “amount includes HST”, the HST you paid sits in \"HST Receivable (ITC)\" — your input tax credits.\n- What you owe the CRA is collected minus credits. You can see \"HST owing\" on the Overview page, and the full picture in Reports.\nPayroll taxes are separate — CPP, EI and income tax from pay runs sit in their own payable accounts (CPP Payable, EI Payable, Income Tax Payable).",
-
-
-    }),
+    answer: (_lang, ctx) =>
+      `Sales tax in this app follows your business province — yours defaults to ${ctx.provinceTaxLabel}, and each invoice, bill and expense can pick a different mode.\n` +
+      `- Tax is split into components: GST/HST goes to "GST/HST Payable" (CRA), PST/RST to their own provincial payable, QST to "QST Payable" (Revenu Québec). Tax is charged on taxable lines only.\n` +
+      `- On bills and tax-included expenses, only GST/HST (input tax credit) and QST (input tax refund) are recoverable — PST/RST you paid stays in the expense cost, it is not a credit.\n` +
+      `- Exact tax from an imported or scanned document that doesn't match a known split is kept unsplit in the legacy combined accounts, never split by guessing.\n` +
+      `Right now your books show: ${ctx.taxBreakdown}. Total net owing ${fmt(ctx.taxOwing)} — estimates, verify before remitting. See Tax & remittance on Overview, or the GST/HST summary in Reports.\n` +
+      `Payroll taxes are separate — CPP, EI and income tax from pay runs sit in their own payable accounts (CPP Payable, EI Payable, Income Tax Payable).`,
   },
   {
     id: "import",
@@ -492,7 +498,7 @@ export function buildLiveSnapshot(ctx: GenieContext): string {
       `Latest pay run: ${ctx.latestPayRunDate}, net ${fmt(ctx.latestPayRunNet)} (${ctx.latestPayRunStatus}).${ctx.nextRemittance ? ` Next payroll remittance is due ${ctx.nextRemittance}.` : ""}`,
     );
   }
-  lines.push(`HST owing (collected minus input tax credits): ${fmt(ctx.hstOwing)}.`);
+  lines.push(`Sales tax net owing: ${fmt(ctx.taxOwing)}. Per authority: ${ctx.taxBreakdown}. Default tax mode for the business province: ${ctx.provinceTaxLabel}. GST/HST is remitted to the CRA net of ITCs; PST/RST to the province (no credit for PST/RST paid — it stays in expense cost); QST to Revenu Québec net of ITRs; legacy combined balances are pre-split history.`);
   lines.push(
     `Budgets: ${ctx.budgetCount}. What-if scenarios: ${ctx.scenarioCount}. Revenue recognition schedules: ${ctx.revScheduleCount}. Bank statements imported: ${ctx.statementCount}. Reconciliation records: ${ctx.reconCount}. Saved custom reports: ${ctx.savedReportCount}.`,
   );
@@ -509,7 +515,7 @@ export function buildLiveSnapshot(ctx: GenieContext): string {
  */
 export function buildLiveSystemInstruction(snapshot: string): string {
   return [
-    "You are Genie, the voice helper inside the Accounting & Payroll app (Canadian small-business bookkeeping and payroll, Ontario HST 13%). Reply in English only. Keep spoken replies short — one or two sentences where possible, plain numbers, no markdown, no lists unless asked.",
+    "You are Genie, the voice helper inside the Accounting & Payroll app (Canadian small-business bookkeeping and payroll, GST/HST/PST/RST/QST split by province). Reply in English only. Keep spoken replies short — one or two sentences where possible, plain numbers, no markdown, no lists unless asked.",
     "Use ONLY the numbers in the live snapshot below, and numbers returned by the getBooksSnapshot tool. Never invent a cash balance, invoice total, pay-run figure, tax amount or percentage. If a number is missing or the books are empty, say so plainly instead of guessing.",
     "Payroll tax figures in this app are estimates using the 2026 CRA T4032-ON structure — say that briefly when you talk about payroll, and tell the user to verify against official payroll tables before remitting.",
     "The app does NOT connect directly to any bank, does NOT file anything with the CRA, does NOT send invoices and does NOT pay anyone by itself. Say so if asked — bank activity comes in by importing a statement file.",
@@ -522,7 +528,7 @@ export function buildLiveSystemInstruction(snapshot: string): string {
 export const BOOKS_SNAPSHOT_TOOL: FunctionDeclaration = {
   name: "getBooksSnapshot",
   description:
-    "Get the latest Accounting & Payroll books snapshot from the app's live data: cash balance, open invoices and bills with totals, employees, pay runs, HST owing, budgets, scenarios, revenue schedules, bank statements and reconciliation records. Call this when the user asks about anything not already in the conversation context, or when you need fresh numbers. It costs nothing — it reads data already loaded in the app.",
+    "Get the latest Accounting & Payroll books snapshot from the app's live data: cash balance, open invoices and bills with totals, employees, pay runs, sales-tax owing per authority, budgets, scenarios, revenue schedules, bank statements and reconciliation records. Call this when the user asks about anything not already in the conversation context, or when you need fresh numbers. It costs nothing — it reads data already loaded in the app.",
   parametersJsonSchema: {
     type: "object",
     properties: {
@@ -561,7 +567,9 @@ export function executeBooksSnapshot(
       openInvoices: { count: ctx.openInvCount, total: ctx.openInvTotal },
       openBills: { count: ctx.openBillCount, total: ctx.openBillTotal },
       expenses: ctx.expenseCount,
-      hstOwing: ctx.hstOwing,
+      taxOwing: ctx.taxOwing,
+      taxBreakdown: ctx.taxBreakdown,
+      provinceTaxLabel: ctx.provinceTaxLabel,
     };
   }
   if (want("payroll")) {

@@ -190,6 +190,7 @@ function richBooks() {
     lines: [{ desc: "Work", qty: 1, rate: 100, taxable: true, tax: "taxable" }],
     subtotal: 100, hst: 5, total: 105, status: "Unpaid",
     taxMode: "gst", taxLabel: "GST 5%", taxRate: 0.05,
+    taxComponents: [{ code: "GST", label: "GST", rate: 0.05, amount: 5, recoverable: true, authority: "CRA" }],
     sentAt: "2026-12-02", amountPaid: 40,
     attachments: [{
       id: "a1", name: "inv.jpg", dataUrl: "data:image/jpeg;base64,AAAA",
@@ -198,12 +199,22 @@ function richBooks() {
   });
   d.bills.push({
     id: "b1", number: "BILL-2001", vendorId: "v1", date: "2026-12-01", dueDate: "2026-12-31",
-    description: "Rent", subtotal: 100, hst: 13, total: 113, status: "Unpaid",
+    description: "Rent", subtotal: 100, hst: 14.98, total: 114.98, status: "Unpaid",
     expenseAccount: "5100 Rent", attachments: [],
+    taxMode: "qc", taxLabel: "GST 5% + QST 9.975%", taxRate: 0.14975,
+    taxComponents: [
+      { code: "GST", label: "GST", rate: 0.05, amount: 5, recoverable: true, authority: "CRA" },
+      { code: "QST", label: "QST", rate: 0.09975, amount: 9.98, recoverable: true, authority: "Revenu Québec" },
+    ],
   });
   d.expenses.push({
     id: "x1", date: "2026-12-03", description: "Receipt meal", category: "Meals",
-    amount: 113, account: "5400 Travel & Meals", hst: 13,
+    amount: 112, account: "5400 Travel & Meals", hst: 12,
+    taxMode: "bc", taxLabel: "GST 5% + PST 7%", taxRate: 0.12,
+    taxComponents: [
+      { code: "GST", label: "GST", rate: 0.05, amount: 5, recoverable: true, authority: "CRA" },
+      { code: "PST", label: "PST", rate: 0.07, amount: 7, recoverable: false, authority: "BC" },
+    ],
     attachments: [{
       id: "a2", name: "receipt.jpg", dataUrl: "data:image/jpeg;base64,BBBB",
       addedAt: "2026-12-03", ocrText: "receipt ocr",
@@ -234,7 +245,19 @@ function assertRoundTripped(loaded, db, profile = "company") {
   assert.equal(loaded.invoices[0].taxRate, 0.05, "invoice taxRate");
   assert.equal(loaded.employees[0].payPeriodsPerYear, 26, "employee pay frequency");
   assert.equal(loaded.employees[0].td1FederalClaim, 0, "employee TD1 claim");
-  assert.equal(loaded.expenses[0].hst, 13, "expense ITC");
+  assert.equal(loaded.expenses[0].hst, 12, "expense combined tax");
+  // Tax components (Option B) survive via sidecars on both paths:
+  assert.deepEqual(
+    loaded.invoices[0].taxComponents.map((c) => [c.code, c.amount]),
+    [["GST", 5]], "invoice taxComponents");
+  assert.equal(loaded.bills[0].taxMode, "qc", "bill taxMode");
+  assert.deepEqual(
+    loaded.bills[0].taxComponents.map((c) => [c.code, c.amount]),
+    [["GST", 5], ["QST", 9.98]], "bill taxComponents");
+  assert.equal(loaded.expenses[0].taxMode, "bc", "expense taxMode");
+  assert.deepEqual(
+    loaded.expenses[0].taxComponents.map((c) => [c.code, c.amount, c.recoverable]),
+    [["GST", 5, true], ["PST", 7, false]], "expense taxComponents");
   assert.equal(loaded.payRuns[0].employerCpp, 100, "pay run employer CPP");
   assert.equal(loaded.payRuns[0].employerEi, 70, "pay run employer EI");
   assert.equal(loaded.payRuns[0].totalRemittance, 1520, "pay run remittance");

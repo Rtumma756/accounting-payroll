@@ -83,7 +83,7 @@ export default function LandingPage() {
                     <span className={styles.previewValue}>$67,689.33</span>
                   </div>
                   <div>
-                    <span className={styles.previewLabel}>HST owing</span>
+                    <span className={styles.previewLabel}>Sales tax owing</span>
                     <span className={styles.previewValue}>$3,305.90</span>
                   </div>
                   <div>
@@ -147,7 +147,7 @@ export default function LandingPage() {
                   <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3v18h18"/><path d="M7 15v-4M12 17V7M17 13v-2"/></svg>
                 </span>
                 <h3>Reports &amp; reconciliation</h3>
-                <p>P&amp;L, balance sheet, GST/HST owing, bank import with auto-categorisation.</p>
+                <p>P&amp;L, balance sheet, sales-tax owing per authority (GST/HST/PST/QST), bank import with auto-categorisation.</p>
               </article>
             </div>
           </div>
