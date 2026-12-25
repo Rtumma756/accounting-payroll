@@ -10233,14 +10233,15 @@ function InvoiceForm({
             <span>Subtotal</span>
             <strong>{fmt(subtotal)}</strong>
           </div>
-          <div className="d-flex justify-content-between align-items-center gap-2">
+          <div className="d-flex justify-content-between align-items-center gap-2 flex-wrap">
             <label className="mb-0" htmlFor="inv-tax-mode">
               {exactComponents ? `Sales tax (${taxComponentsShortLabel(exactComponents)} — exact split from the source document)` : hstOverride !== null ? "Sales tax (exact amount from the source record)" : `Sales tax (on ${fmt(taxableSubtotal)} taxable)`}
             </label>
-            <span className="d-flex align-items-center gap-2">
+            <span className="d-flex align-items-center gap-2 flex-wrap" style={{ minWidth: 0, maxWidth: "100%" }}>
               <select
                 id="inv-tax-mode"
                 className="form-select form-select-sm w-auto"
+                style={{ maxWidth: "100%", minWidth: 0 }}
                 value={taxModeId}
                 onChange={(e) => { setTaxModeId(e.target.value); setTaxModeTouched(true); setHstOverride(null); setExactComponents(null); }}
                 disabled={locked}
