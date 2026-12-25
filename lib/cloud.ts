@@ -30,6 +30,7 @@ import {
   deriveExpenseComponents,
   deriveInvoiceComponents,
   exactTaxComponents,
+  isTaxProvince,
   sanitizeTaxComponents,
 } from "./tax";
 
@@ -215,6 +216,7 @@ export function packedDetails(d: AppData): ProfileDetails {
     if (e.taxMode !== undefined) entry.taxMode = e.taxMode;
     if (e.taxLabel !== undefined) entry.taxLabel = e.taxLabel;
     if (e.taxRate !== undefined) entry.taxRate = e.taxRate;
+    if (e.provincialTaxable !== undefined) entry.provincialTaxable = e.provincialTaxable;
     if ((e.hst !== undefined && e.hst > 0) || Object.keys(entry).length > 1) {
       expenseTax[e.id] = entry;
     }
@@ -222,6 +224,13 @@ export function packedDetails(d: AppData): ProfileDetails {
   const vendorDefaults: NonNullable<ProfileDetails["vendorDefaults"]> = {};
   for (const v of d.vendors ?? []) {
     if (v.defaultAccount) vendorDefaults[v.id] = { defaultAccount: v.defaultAccount };
+  }
+  // Customer province (place of supply) has no customers-table
+  // column — sidecar only, recognised provinces only, so a cleared
+  // or hand-edited value can never resurrect as a tax default.
+  const customerProvinces: NonNullable<ProfileDetails["customerProvinces"]> = {};
+  for (const c of d.customers ?? []) {
+    if (isTaxProvince(c.province)) customerProvinces[c.id] = { province: c.province!.trim() };
   }
   const invoiceExtras: NonNullable<ProfileDetails["invoiceExtras"]> = {};
   for (const i of d.invoices ?? []) {
@@ -241,6 +250,7 @@ export function packedDetails(d: AppData): ProfileDetails {
     if (b.taxMode !== undefined) extra.taxMode = b.taxMode;
     if (b.taxLabel !== undefined) extra.taxLabel = b.taxLabel;
     if (b.taxRate !== undefined) extra.taxRate = b.taxRate;
+    if (b.provincialTaxable !== undefined) extra.provincialTaxable = b.provincialTaxable;
     const components = packComponents(b.taxComponents, b.hst);
     if (components) extra.taxComponents = components;
     if (Object.keys(extra).length > 0) billExtras[b.id] = extra;
@@ -276,6 +286,7 @@ export function packedDetails(d: AppData): ProfileDetails {
     employeePayroll,
     expenseTax,
     vendorDefaults,
+    customerProvinces,
     invoiceExtras,
     billExtras,
     payRunExtras,
@@ -397,6 +408,7 @@ export function normalizeAppData(d: AppData): AppData {
   const employeePayroll = rawDetails.employeePayroll ?? {};
   const expenseTax = rawDetails.expenseTax ?? {};
   const vendorDefaults = rawDetails.vendorDefaults ?? {};
+  const customerProvinces = rawDetails.customerProvinces ?? {};
   const invoiceExtras = rawDetails.invoiceExtras ?? {};
   const billExtras = rawDetails.billExtras ?? {};
   const payRunExtras = rawDetails.payRunExtras ?? {};
@@ -404,6 +416,7 @@ export function normalizeAppData(d: AppData): AppData {
   delete details.employeePayroll;
   delete details.expenseTax;
   delete details.vendorDefaults;
+  delete details.customerProvinces;
   delete details.invoiceExtras;
   delete details.billExtras;
   delete details.payRunExtras;
@@ -411,7 +424,15 @@ export function normalizeAppData(d: AppData): AppData {
   return {
     ...d,
     details,
-    customers: arr(d.customers),
+    customers: arr(d.customers).map((c) => {
+      const sidecar = customerProvinces[c.id]?.province;
+      const province = isTaxProvince(c.province)
+        ? c.province!.trim()
+        : isTaxProvince(sidecar)
+          ? sidecar!.trim()
+          : undefined;
+      return { ...c, ...(province ? { province } : { province: undefined }) };
+    }),
     vendors: arr(d.vendors).map((v) => ({ ...(vendorDefaults[v.id] ?? {}), ...v })),
     products: arr(d.products),
     accounts: arr(d.accounts),
@@ -448,6 +469,12 @@ export function normalizeAppData(d: AppData): AppData {
         taxRate: b.taxRate ?? extra.taxRate,
         taxComponents:
           sanitizeTaxComponents(b.taxComponents) ?? sanitizeTaxComponents(extra.taxComponents),
+        provincialTaxable:
+          typeof b.provincialTaxable === "boolean"
+            ? b.provincialTaxable
+            : typeof extra.provincialTaxable === "boolean"
+              ? extra.provincialTaxable
+              : undefined,
         attachments: arr(b.attachments),
       };
       merged.taxComponents = deriveBillComponents(merged);
@@ -464,6 +491,12 @@ export function normalizeAppData(d: AppData): AppData {
         taxRate: e.taxRate ?? sidecar?.taxRate,
         taxComponents:
           sanitizeTaxComponents(e.taxComponents) ?? sanitizeTaxComponents(sidecar?.taxComponents),
+        provincialTaxable:
+          typeof e.provincialTaxable === "boolean"
+            ? e.provincialTaxable
+            : typeof sidecar?.provincialTaxable === "boolean"
+              ? sidecar.provincialTaxable
+              : undefined,
       };
       merged.taxComponents = deriveExpenseComponents(merged);
       if (merged.taxComponents.length === 0) merged.taxComponents = undefined;

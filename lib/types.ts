@@ -238,8 +238,13 @@ export interface ProfileDetails {
       taxMode?: string;
       taxLabel?: string;
       taxRate?: number;
+      provincialTaxable?: boolean;
     }
   >;
+  /** Customer province (place of supply) per customer id — the
+      customers table has no province column, so it rides here and
+      defaults a new invoice's tax mode. No migration. */
+  customerProvinces?: Record<string, { province: string }>;
   /* ---- no-column record fields (same details-JSONB packing, see
       lib/cloud.ts packedDetails/normalizeAppData). These sidecars are
       transport only: normalizeAppData unpacks them onto the records
@@ -272,6 +277,7 @@ export interface ProfileDetails {
       taxLabel?: string;
       taxRate?: number;
       taxComponents?: TaxComponent[];
+      provincialTaxable?: boolean;
     }
   >;
   /** Employer CPP/EI, total remittance and remittance due date per
@@ -365,6 +371,12 @@ export interface Customer {
   email: string;
   phone: string;
   address: string;
+  /** Province / territory of supply for this customer — a new
+      invoice defaults its sales-tax mode from here (place of
+      supply), falling back to the province read from `address`,
+      then the business province. Rides the details-JSONB
+      customerProvinces sidecar (no customers-table column). */
+  province?: string;
 }
 
 export interface Vendor {
@@ -428,6 +440,13 @@ export interface InvoiceLine {
   /* taxable and tax are two spellings of the same per-line choice
      (audit branch / master province-tax); code that sets one sets
      both, and tax calc treats either non-taxable spelling as $0. */
+  /** Per-line provincial taxability: false = this line is taxable
+      for GST/HST but exempt from the provincial component
+      (PST/RST/QST) — e.g. a PST-exempt service in BC. Undefined =
+      provincial tax applies whenever the line is taxable (the old
+      behaviour). Stored inside the lines JSONB, no schema change.
+      A zero-rated/exempt line charges no tax at all regardless. */
+  provincialTaxable?: boolean;
 }
 
 /** A photo attached to a bill or invoice (receipt, supplier invoice, etc.).
@@ -463,8 +482,9 @@ export interface Invoice {
   attachments: Attachment[];
   /** Where this record came from, e.g. "Imported from bills-nov.xlsx". */
   source?: string;
-  /** Sales-tax mode id (lib/tax.ts TAX_MODES) — default from the
-      business province, overridable per invoice. */
+  /** Sales-tax mode id (lib/tax.ts TAX_MODES) — defaults from the
+      customer's province (place of supply), then the business
+      province; overridable per invoice. */
   taxMode?: string;
   /** Human tax label shown on the invoice, e.g. "HST 13%" or
       "GST 5% + QST 9.975%". */
@@ -506,6 +526,10 @@ export interface Bill {
   /** Split of `hst` into components; amounts sum to `hst`. Only the
       recoverable part (GST/HST ITC, QST ITR) leaves the expense cost. */
   taxComponents?: TaxComponent[];
+  /** False = GST/HST was charged but the provincial component
+      (PST/RST/QST) was not (provincial-exempt purchase). Undefined
+      = provincial tax applies. Rides the billExtras sidecar. */
+  provincialTaxable?: boolean;
 }
 
 export interface Expense {
@@ -527,6 +551,10 @@ export interface Expense {
   taxRate?: number;
   /** Split of `hst` into components; amounts sum to `hst`. */
   taxComponents?: TaxComponent[];
+  /** False = the amount includes GST/HST only, no provincial
+      component (PST/RST/QST-exempt purchase). Undefined =
+      provincial tax applies. Rides the expenseTax sidecar. */
+  provincialTaxable?: boolean;
   /** Receipt photos attached to this expense (OCR text kept on each). */
   attachments?: Attachment[];
 }

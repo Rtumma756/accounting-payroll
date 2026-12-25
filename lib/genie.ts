@@ -348,7 +348,7 @@ const INTENTS: Intent[] = [
       en: ["hst", "tax", "sales tax", "input tax credit", "itc", "gst", "pst", "qst", "rst"],
     },
     answer: (_lang, ctx) =>
-      `Sales tax in this app follows your business province — yours defaults to ${ctx.provinceTaxLabel}, and each invoice, bill and expense can pick a different mode.\n` +
+      `A new invoice defaults to the customer's province (place of supply) when one is on file, else your business province (${ctx.provinceTaxLabel}); each invoice, bill and expense can pick a different mode. A line can also be GST-taxable but PST/RST/QST-exempt — untick the provincial tax on that line.\n` +
       `- Tax is split into components: GST/HST goes to "GST/HST Payable" (CRA), PST/RST to their own provincial payable, QST to "QST Payable" (Revenu Québec). Tax is charged on taxable lines only.\n` +
       `- On bills and tax-included expenses, only GST/HST (input tax credit) and QST (input tax refund) are recoverable — PST/RST you paid stays in the expense cost, it is not a credit.\n` +
       `- Exact tax from an imported or scanned document that doesn't match a known split is kept unsplit in the legacy combined accounts, never split by guessing.\n` +

@@ -188,6 +188,40 @@ check("BC expense $112 = $107 expense + $5 ITC (PST $7 stays cost)",
 const qcExp = tax.expenseComponentSplit(114.98, true, null, tax.taxModeById("qc"));
 check("QC expense $114.98 = $100 + $5 ITC + $9.98 ITR",
   eq(qcExp.net, 100) && eq(qcExp.recoverable, 14.98), JSON.stringify(qcExp));
+// Per-line provincial taxability (Dec 25): GST yes, PST no.
+const bcMixed = tax.calcTax(
+  [{ qty: 1, rate: 100 }, { qty: 1, rate: 100, provincialTaxable: false }],
+  tax.taxModeById("bc"));
+check("BC mixed lines: GST $10 on $200, PST $7 on $100, total $217",
+  eq(bcMixed.tax, 17) && eq(bcMixed.total, 217)
+  && eq(bcMixed.components.find((c) => c.code === "GST").amount, 10)
+  && eq(bcMixed.components.find((c) => c.code === "PST").amount, 7)
+  && eq(tax.componentsTotal(bcMixed.components), bcMixed.tax),
+  JSON.stringify(bcMixed));
+const bcGstOnly = tax.calcTax(
+  [{ qty: 1, rate: 100, provincialTaxable: false }], tax.taxModeById("bc"));
+check("BC fully PST-exempt line: GST $5 only, no $0 PST component",
+  eq(bcGstOnly.tax, 5) && bcGstOnly.components.length === 1
+  && bcGstOnly.components[0].code === "GST", JSON.stringify(bcGstOnly));
+const bcBillGstOnly = tax.billTaxComponents(100, true, null, tax.taxModeById("bc"),
+  { provincialTaxable: false });
+check("BC GST-only bill: $5 GST ITC, no PST component",
+  eq(bcBillGstOnly.hst, 5) && bcBillGstOnly.components.length === 1);
+const bcExpGstOnly = tax.expenseComponentSplit(105, true, null, tax.taxModeById("bc"),
+  { provincialTaxable: false });
+check("BC GST-only expense $105 = $100 + $5 ITC, no PST cost",
+  eq(bcExpGstOnly.net, 100) && eq(bcExpGstOnly.recoverable, 5)
+  && eq(bcExpGstOnly.nonRecoverable, 0), JSON.stringify(bcExpGstOnly));
+// Place of supply (Dec 25): customer province defaults the mode.
+check("place of supply: BC customer in ON books defaults to bc mode",
+  tax.placeOfSupplyTaxModeId({ province: "British Columbia", address: "" }, "Ontario") === "bc");
+check("place of supply: province read from address (Toronto, ON / postal V6B)",
+  tax.provinceFromAddress("Toronto, ON") === "Ontario"
+  && tax.provinceFromAddress("PO Box 1, V6B 1A1") === "British Columbia"
+  && tax.provinceFromAddress("London, England") === undefined);
+check("place of supply: no customer province falls back to business province",
+  tax.placeOfSupplyTaxModeId({ address: "Somewhere nice" }, "Quebec") === "qc"
+  && tax.placeOfSupplyTaxModeId(undefined, "Ontario") === "on-hst");
 const exactBill = tax.billTaxComponents(100, true, 9.5, tax.taxModeById("bc"));
 check("exact bill tax stays one unsplit component (no invented split)",
   tax.isUnsplitComponents(exactBill.components) && eq(exactBill.hst, 9.5));

@@ -1,4 +1,4 @@
-import type { Bill, Expense, Invoice, InvoiceLine, TaxComponent } from "./types";
+import type { Bill, Customer, Expense, Invoice, InvoiceLine, TaxComponent } from "./types";
 import { HST_RATE, round2 } from "./types";
 
 /** Finite, non-negative money from an untrusted input (form, import,
@@ -161,11 +161,21 @@ export function storedExpenseSplit(amount: number, hst: number | undefined): Exp
  * record's combined tax is the sum of its components (what gets
  * filed), which can differ by $0.01 from combined-rate rounding.
  *
- * Known limits (labelled in the UI): one taxable flag per line
- * cannot express "GST yes, PST no" for PST-exempt services, and the
- * default mode follows the business province, not the customer's
- * (place of supply) — the per-record mode override is the workaround
- * for both until a later slice.
+ * Per-line provincial taxability (Dec 25, 2026): a taxable line may
+ * opt out of the provincial component only (provincialTaxable:
+ * false) — "GST yes, PST/RST/QST no" for provincial-exempt
+ * services. Each component is then charged on its own base.
+ * Bills/expenses carry the same flag for the whole purchase.
+ * Place of supply (Dec 25, 2026): a new invoice defaults its mode
+ * from the customer's province (explicit field, else read from the
+ * customer address), falling back to the business province; the
+ * per-record mode override always wins once picked by hand.
+ *
+ * Known limits (labelled in the UI): the reverse split ("GST no,
+ * PST yes") and a different provincial rate per line still cannot
+ * be expressed — exact-tax import/OCR or a separate invoice is the
+ * workaround. Place-of-supply defaulting is a default only: it
+ * does not decide registration obligations in another province.
  */
 
 export interface TaxLineSpec {
@@ -240,6 +250,94 @@ export function defaultTaxModeId(province?: string): string {
   }
 }
 
+/** Province / territory names the tax modes understand (the same
+    spellings as lib/onboarding PROVINCES, minus Federal). */
+export const TAX_PROVINCES = [
+  "Ontario",
+  "British Columbia",
+  "Alberta",
+  "Quebec",
+  "Manitoba",
+  "Saskatchewan",
+  "Nova Scotia",
+  "New Brunswick",
+  "Newfoundland and Labrador",
+  "Prince Edward Island",
+  "Yukon",
+  "Northwest Territories",
+  "Nunavut",
+] as const;
+
+export function isTaxProvince(name?: string): boolean {
+  return (TAX_PROVINCES as readonly string[]).includes((name ?? "").trim());
+}
+
+const PROVINCE_ABBR: Record<string, string> = {
+  ON: "Ontario", BC: "British Columbia", AB: "Alberta", QC: "Quebec",
+  MB: "Manitoba", SK: "Saskatchewan", NS: "Nova Scotia",
+  NB: "New Brunswick", NL: "Newfoundland and Labrador",
+  PE: "Prince Edward Island", PEI: "Prince Edward Island",
+  YT: "Yukon", NT: "Northwest Territories", NU: "Nunavut",
+};
+
+/** First letter of a Canadian postal code -> province/territory.
+    X is shared by NT and NU (both GST 5%, so the mode is the same;
+    Northwest Territories is reported). */
+const POSTAL_PROVINCE: Record<string, string> = {
+  A: "Newfoundland and Labrador", B: "Nova Scotia",
+  C: "Prince Edward Island", E: "New Brunswick",
+  G: "Quebec", H: "Quebec", J: "Quebec",
+  K: "Ontario", L: "Ontario", M: "Ontario", N: "Ontario", P: "Ontario",
+  R: "Manitoba", S: "Saskatchewan", T: "Alberta",
+  V: "British Columbia", X: "Northwest Territories", Y: "Yukon",
+};
+
+/** Read a province from a free-text customer address: an explicit
+    province name or abbreviation wins ("Toronto, ON", "Vancouver,
+    British Columbia"); otherwise a Canadian postal code's first
+    letter decides ("V6B 1A1" -> BC). Returns undefined when the
+    address says nothing usable — never guesses from a city name
+    alone, so an ambiguous address falls back to the business
+    province instead of silently taxing in the wrong one. */
+export function provinceFromAddress(address?: string): string | undefined {
+  const text = (address ?? "").trim();
+  if (!text) return undefined;
+  const lower = text.toLowerCase();
+  for (const name of TAX_PROVINCES) {
+    if (lower.includes(name.toLowerCase())) return name;
+  }
+  if (/\bqu[ée]bec\b/i.test(text)) return "Quebec";
+  // Abbreviation as its own token, usually after a comma. Require a
+  // word boundary on both sides so "ON" inside a word never matches.
+  const abbr = text.match(/(?:^|[,\s])(PEI|ON|BC|AB|QC|MB|SK|NS|NB|NL|PE|YT|NT|NU)(?=$|[,\s.])/);
+  if (abbr) return PROVINCE_ABBR[abbr[1]];
+  const postal = text.toUpperCase().match(/\b([A-Z])\d[A-Z][ -]?\d[A-Z]\d\b/);
+  if (postal && POSTAL_PROVINCE[postal[1]]) return POSTAL_PROVINCE[postal[1]];
+  return undefined;
+}
+
+/** The customer's province of supply: the explicit province field
+    when set (and recognised), else the province read from their
+    address, else undefined. */
+export function customerProvince(
+  customer: Pick<Customer, "province" | "address"> | undefined | null
+): string | undefined {
+  if (!customer) return undefined;
+  if (isTaxProvince(customer.province)) return customer.province!.trim();
+  return provinceFromAddress(customer.address);
+}
+
+/** Place-of-supply default for a new invoice: the customer's
+    province decides the mode; with no customer province on file
+    the business province decides (the previous behaviour). */
+export function placeOfSupplyTaxModeId(
+  customer: Pick<Customer, "province" | "address"> | undefined | null,
+  businessProvince?: string
+): string {
+  const prov = customerProvince(customer);
+  return prov ? defaultTaxModeId(prov) : defaultTaxModeId(businessProvince);
+}
+
 export type LineTax = "taxable" | "zero" | "exempt";
 
 export interface TaxableLine {
@@ -250,21 +348,53 @@ export interface TaxableLine {
   tax?: LineTax;
   /** Audit-branch spelling of the same choice; false = non-taxable. */
   taxable?: boolean;
+  /** False = GST/HST applies but the provincial component
+      (PST/RST/QST) does not on this line. Undefined = provincial
+      tax applies whenever the line is taxable. */
+  provincialTaxable?: boolean;
+}
+
+/** True for the provincial component of a mode (PST/RST/QST) — the
+    part a per-line provincialTaxable: false opts out of. GST/HST
+    is the federal part and always follows the line's taxable flag. */
+export function isProvincialComponent(code: TaxComponent["code"]): boolean {
+  return code === "PST" || code === "RST" || code === "QST";
+}
+
+/** The provincial component a mode charges, if any (for labels). */
+export function provincialLineOf(mode: TaxMode): TaxLineSpec | undefined {
+  return mode.lines.find((l) => isProvincialComponent(l.code));
 }
 
 /** Components for one taxable base under a mode: each component
     round2(base × rate) on the PRE-TAX base (Quebec included). */
 export function componentsForBase(base: number, mode: TaxMode): TaxComponent[] {
-  const b = safeAmount(base);
-  if (b === 0 || mode.lines.length === 0) return [];
-  return mode.lines.map((l) => ({
-    code: l.code,
-    label: l.label,
-    rate: l.rate,
-    amount: round2(b * l.rate),
-    recoverable: l.recoverable,
-    authority: l.authority,
-  }));
+  return componentsForBases(mode, () => base);
+}
+
+/** Components when each tax has its OWN base (per-line provincial
+    taxability: the PST/RST/QST base can be smaller than the GST
+    base). A component whose base is $0 is omitted entirely — a
+    fully PST-exempt invoice shows GST only, never a $0.00 PST
+    line. Amounts still sum to the record tax exactly. */
+export function componentsForBases(
+  mode: TaxMode,
+  baseFor: (spec: TaxLineSpec) => number
+): TaxComponent[] {
+  const out: TaxComponent[] = [];
+  for (const l of mode.lines) {
+    const b = safeAmount(baseFor(l));
+    if (b === 0) continue;
+    out.push({
+      code: l.code,
+      label: l.label,
+      rate: l.rate,
+      amount: round2(b * l.rate),
+      recoverable: l.recoverable,
+      authority: l.authority,
+    });
+  }
+  return out;
 }
 
 export function componentsTotal(components: TaxComponent[] | undefined): number {
@@ -487,37 +617,79 @@ function trimRate(rate: number): string {
   return Number.isInteger(pct) ? String(pct) : String(Math.round(pct * 1000) / 1000);
 }
 
-/** Subtotal (all lines), taxable base (taxable lines only), tax
-    components and total for an invoice under one tax mode.
-    Zero-rated and exempt lines count toward the subtotal but not
-    toward the tax. tax = sum of components. */
+/** Subtotal (all lines), taxable bases, tax components and total
+    for an invoice under one tax mode. Zero-rated and exempt lines
+    count toward the subtotal but not toward any tax. A taxable
+    line with provincialTaxable: false counts toward the GST/HST
+    base but not the PST/RST/QST base, so each component is
+    charged on its own base. tax = sum of components. */
 export function calcTax(
   lines: TaxableLine[],
   mode: TaxMode
-): { subtotal: number; taxableBase: number; tax: number; total: number; components: TaxComponent[] } {
+): {
+  subtotal: number;
+  /** GST/HST base (taxable lines) — the historical taxableBase. */
+  taxableBase: number;
+  /** PST/RST/QST base (taxable lines not provincial-exempt). */
+  provincialTaxableBase: number;
+  /** Base each component code was charged on. */
+  componentBases: Partial<Record<TaxComponent["code"], number>>;
+  tax: number;
+  total: number;
+  components: TaxComponent[];
+} {
   const subtotal = round2(lines.reduce((s, l) => s + l.qty * l.rate, 0));
+  const isTaxable = (l: TaxableLine) => l.taxable !== false && (l.tax ?? "taxable") === "taxable";
   const taxableBase = round2(
-    lines.filter((l) => l.taxable !== false && (l.tax ?? "taxable") === "taxable").reduce((s, l) => s + l.qty * l.rate, 0)
+    lines.filter(isTaxable).reduce((s, l) => s + l.qty * l.rate, 0)
   );
-  const components = componentsForBase(Math.max(0, taxableBase), mode);
+  const provincialTaxableBase = round2(
+    lines
+      .filter((l) => isTaxable(l) && l.provincialTaxable !== false)
+      .reduce((s, l) => s + l.qty * l.rate, 0)
+  );
+  const componentBases: Partial<Record<TaxComponent["code"], number>> = {};
+  const components = componentsForBases(mode, (spec) => {
+    const base = Math.max(
+      0,
+      isProvincialComponent(spec.code) ? provincialTaxableBase : taxableBase
+    );
+    componentBases[spec.code] = base;
+    return base;
+  });
   const tax = componentsTotal(components);
-  return { subtotal, taxableBase, tax, total: round2(subtotal + tax), components };
+  return {
+    subtotal,
+    taxableBase,
+    provincialTaxableBase,
+    componentBases,
+    tax,
+    total: round2(subtotal + tax),
+    components,
+  };
 }
 
 /** Components a bill saves: exact override → unsplit; tax unticked
-    → none; otherwise the mode's split on the pre-tax subtotal. */
+    → none; otherwise the mode's split on the pre-tax subtotal.
+    provincialTaxable: false = GST/HST was charged but no
+    PST/RST/QST (provincial-exempt purchase) — the provincial
+    component is omitted, so no PST ever becomes an ITC and no
+    QST ITR is invented. */
 export function billTaxComponents(
   subtotal: number,
   applies: boolean,
   override: number | null,
-  mode: TaxMode
+  mode: TaxMode,
+  opts: { provincialTaxable?: boolean } = {}
 ): { subtotal: number; hst: number; total: number; components: TaxComponent[] } {
   const sub = safeAmount(subtotal);
   const components =
     override !== null && override !== undefined
       ? unsplitComponent(override)
       : applies
-        ? componentsForBase(sub, mode)
+        ? componentsForBases(mode, (spec) =>
+            isProvincialComponent(spec.code) && opts.provincialTaxable === false ? 0 : sub
+          )
         : [];
   const hst = componentsTotal(components);
   return { subtotal: sub, hst, total: round2(sub + hst), components };
@@ -543,7 +715,8 @@ export function expenseComponentSplit(
   amountPaid: number,
   included: boolean,
   exactHst: number | null,
-  mode: TaxMode
+  mode: TaxMode,
+  opts: { provincialTaxable?: boolean } = {}
 ): ExpenseComponentSplit {
   const amount = safeAmount(amountPaid);
   if (!included || amount === 0) {
@@ -560,11 +733,20 @@ export function expenseComponentSplit(
       nonRecoverable: 0,
     };
   }
-  if (mode.totalRate === 0) {
+  // Provincial-exempt purchase: the amount includes GST/HST only,
+  // so the pre-tax base backs out at the federal rate alone and no
+  // PST/RST/QST component is split out of it.
+  const effectiveLines = mode.lines.filter(
+    (l) => !(isProvincialComponent(l.code) && opts.provincialTaxable === false)
+  );
+  const effectiveRate = effectiveLines.reduce((s, l) => s + l.rate, 0);
+  if (effectiveRate === 0) {
     return { amount, net: amount, hst: 0, components: [], recoverable: 0, nonRecoverable: 0 };
   }
-  const base = round2(amount / (1 + mode.totalRate));
-  const components = componentsForBase(base, mode);
+  const base = round2(amount / (1 + effectiveRate));
+  const components = componentsForBases(mode, (spec) =>
+    isProvincialComponent(spec.code) && opts.provincialTaxable === false ? 0 : base
+  );
   const hst = componentsTotal(components);
   const recoverable = recoverableTotal(components);
   return {
@@ -636,7 +818,7 @@ export function deriveInvoiceComponents(inv: Pick<Invoice, "lines" | "hst" | "ta
   return unsplitComponent(inv.hst, { legacy: true, derived: true });
 }
 
-export function deriveBillComponents(bill: Pick<Bill, "subtotal" | "hst" | "taxMode" | "taxComponents">): TaxComponent[] {
+export function deriveBillComponents(bill: Pick<Bill, "subtotal" | "hst" | "taxMode" | "taxComponents" | "provincialTaxable">): TaxComponent[] {
   if (bill.taxComponents && bill.taxComponents.length > 0) {
     return exactTaxComponents(bill.taxComponents, bill.hst, {
       derived: bill.taxComponents.some((c) => c.derived),
@@ -644,7 +826,9 @@ export function deriveBillComponents(bill: Pick<Bill, "subtotal" | "hst" | "taxM
   }
   if (safeAmount(bill.hst) === 0) return [];
   if (isKnownTaxMode(bill.taxMode)) {
-    const components = componentsForBase(bill.subtotal, taxModeById(bill.taxMode));
+    const components = billTaxComponents(bill.subtotal, true, null, taxModeById(bill.taxMode), {
+      provincialTaxable: bill.provincialTaxable,
+    }).components;
     if (components.length > 0 && componentsTotal(components) === safeAmount(bill.hst)) {
       return components.map((c) => ({ ...c, derived: true }));
     }
@@ -653,7 +837,7 @@ export function deriveBillComponents(bill: Pick<Bill, "subtotal" | "hst" | "taxM
 }
 
 export function deriveExpenseComponents(
-  exp: Pick<Expense, "amount" | "hst" | "taxMode" | "taxComponents">
+  exp: Pick<Expense, "amount" | "hst" | "taxMode" | "taxComponents" | "provincialTaxable">
 ): TaxComponent[] {
   if (exp.taxComponents && exp.taxComponents.length > 0) {
     return exactTaxComponents(exp.taxComponents, exp.hst ?? 0, {
@@ -663,7 +847,9 @@ export function deriveExpenseComponents(
   const tax = safeAmount(exp.hst ?? 0);
   if (tax === 0) return [];
   if (isKnownTaxMode(exp.taxMode)) {
-    const split = expenseComponentSplit(exp.amount, true, null, taxModeById(exp.taxMode));
+    const split = expenseComponentSplit(exp.amount, true, null, taxModeById(exp.taxMode), {
+      provincialTaxable: exp.provincialTaxable,
+    });
     if (split.components.length > 0 && split.hst === tax) {
       return split.components.map((c) => ({ ...c, derived: true }));
     }
