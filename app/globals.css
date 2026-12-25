@@ -854,12 +854,18 @@ input[type="checkbox"].form-check-input { min-width: 20px; min-height: 20px; }
   .t-payadjust th:nth-child(4), .t-payadjust th:nth-child(8) { width: 21.5%; }
   .t-payreview th:nth-child(1) { width: 38%; }
   .t-payreview th:nth-child(2), .t-payreview th:last-child { width: 31%; }
-  .t-recimport .c-check { width: 8%; }
-  .t-recimport th:nth-child(2) { width: 17%; }         /* Type */
+  .t-recimport .c-check { width: 6%; }
+  .t-recimport th:nth-child(2) { width: 16%; }         /* Type */
   .t-recimport th:nth-child(3) { width: 24%; }         /* Vendor/customer */
-  .t-recimport th:nth-child(8) { width: 16%; }         /* HST */
-  .t-recimport th:nth-child(9) { width: 18%; }         /* Total — will save */
-  .t-recimport th:nth-child(10) { width: 17%; }        /* Flags */
+  .t-recimport th:nth-child(8) { width: 24%; }         /* Tax (per-tax split inputs, B2) */
+  .t-recimport th:nth-child(9) { width: 15%; }         /* Total — will save */
+  .t-recimport th:nth-child(10) { width: 15%; }        /* Flags */
+  .t-recimport .form-select { padding-inline: .2rem; font-size: .8rem; }
+  .t-recimport .badge { overflow-wrap: normal; word-break: normal; text-align: left; }
+  /* Per-tax split inputs stack label-over-amount on phones so the
+     amount itself is never squeezed out of its column. */
+  .t-recimport .tax-split-inputs label { flex-direction: column; align-items: stretch !important; gap: .1rem !important; }
+  .t-recimport .tax-split-inputs label small { min-width: 0 !important; }
   .t-doclines th:nth-child(1) { width: 44%; }
   .t-doclines th:nth-child(2) { width: 13%; }
   .t-doclines th:nth-child(3), .t-doclines th:nth-child(4) { width: 21.5%; }

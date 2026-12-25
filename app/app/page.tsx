@@ -8440,7 +8440,7 @@ function ImportRecordsModal({
                         {c.kind === "payment" ? (
                           <span className="text-muted">—</span>
                         ) : isSplitComponents(c.taxComponents) ? (
-                          <div className="d-flex flex-column gap-1">
+                          <div className="d-flex flex-column gap-1 tax-split-inputs">
                             {c.taxComponents!.map((tc, j) => (
                               <label key={tc.code} className="d-flex align-items-center gap-1 mb-0">
                                 <small className="text-muted" style={{ minWidth: 34 }}>{tc.label}</small>
@@ -8482,7 +8482,7 @@ function ImportRecordsModal({
                             <span className="badge text-bg-warning text-dark" title="No tax will be saved for this row. Type the tax amount if tax was charged.">No tax — zero-rated?</span>
                           )}
                           {c.kind !== "payment" && isSplitComponents(c.taxComponents) && (
-                            <span className="badge text-bg-info" title="Separate per-tax amounts from the source — each posts to its own tax account. PST/RST on a bill stays in the expense cost; QST is an ITR.">{componentsLabel(c.taxComponents, fmt)} — exact split</span>
+                            <span className="badge text-bg-info" title={`Separate per-tax amounts from the source (${componentsLabel(c.taxComponents, fmt)}) — each posts to its own tax account. PST/RST on a bill stays in the expense cost; QST is an ITR.`}>Exact split: {taxComponentsShortLabel(c.taxComponents)}</span>
                           )}
                           {c.kind !== "payment" && !isSplitComponents(c.taxComponents) && c.hst > 0 && Math.abs(c.hst - round2(sub * taxMode.totalRate)) > 0.02 && (
                             <span className="badge text-bg-warning text-dark" title={`The tax on file is kept exactly as shown, not recalculated at ${taxMode.label}.`}>Tax on file {fmt(c.hst)} ≠ {taxMode.label} — kept exact unsplit</span>
