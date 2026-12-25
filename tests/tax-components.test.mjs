@@ -545,7 +545,9 @@ test("wiring: posting, forms, reports and Genie use components", () => {
   assert.match(pageSrc, /billTaxComponents\(sub, hstApplies, hstOverride, taxMode\)/);
   assert.match(pageSrc, /expenseComponentSplit\(amt, hstIncluded, exactHst, taxMode\)/);
   assert.match(pageSrc, /TaxSummaryRows summary=\{salesTax\}/);
-  assert.match(pageSrc, /unsplitComponent\(hst\)/, "import stores unsplit exact tax");
+  // B2: import keeps a source per-tax split exact, combined-only
+  // tax falls back to unsplit exact via exactTaxComponents.
+  assert.match(pageSrc, /exactTaxComponents\(c\.taxComponents, hst, \{ legacy: false \}\)/, "import preserves split / unsplit fallback");
   assert.match(pageSrc, /exactTaxComponents\(\s*template\.taxComponents/, "duplicate/recurring enforces hst = Σ");
   assert.doesNotMatch(genieSrc, /HST in this app is 13% \(Ontario\)/);
   assert.match(genieSrc, /taxBreakdown/);

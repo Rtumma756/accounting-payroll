@@ -32,7 +32,7 @@ import type {
   Vendor,
 } from "@/lib/types";
 import { fmt, HST_RATE, isoLocalDate, round2, uid } from "@/lib/types";
-import { billTaxComponents, billTotals, calcTax, componentsLabel, defaultTaxModeId, exactTaxComponents, expenseComponentSplit, expenseFormSplit, hstFilingDue, invoiceTotals, isUnsplitComponents, ocrHstDefaults, safeAmount, storedExpenseComponentSplit, storedHstOverride, taxModeById, unsplitComponent, TAX_MODES } from "@/lib/tax";
+import { billTaxComponents, billTotals, calcTax, componentsLabel, componentsTotal, defaultTaxModeId, exactTaxComponents, expenseComponentSplit, expenseFormSplit, hstFilingDue, invoiceTotals, isSplitComponents, isUnsplitComponents, ocrHstDefaults, safeAmount, storedExpenseComponentSplit, storedHstOverride, taxModeById, unsplitComponent, TAX_MODES } from "@/lib/tax";
 import { dataUrlBytes, formatBytes, makeAttachment, processImageFile } from "@/lib/attachments";
 import {
   parseBankCsv,
@@ -824,6 +824,24 @@ function TaxSummaryRows({ summary, compact }: { summary: TaxSummary; compact?: b
   );
 }
 
+/** Short tax label from components, e.g. "GST 5% + PST 7%" for a
+    document split (B2), the unsplit label for a combined figure. */
+function taxComponentsShortLabel(components: TaxComponent[] | undefined): string {
+  if (!components || components.length === 0) return "";
+  if (isUnsplitComponents(components)) return components[0].label;
+  return components
+    .map((c) => (c.rate > 0 ? `${c.label} ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%` : c.label))
+    .join(" + ");
+}
+
+/** A stored real per-tax split a form must preserve exactly (B2
+    import/OCR document split) until amounts/tax choices change.
+    Derived legacy components don't count — they recompute from the
+    mode identically. */
+function storedExactComponents(components: TaxComponent[] | undefined): TaxComponent[] | null {
+  return isSplitComponents(components) && !components!.some((c) => c.derived) ? components! : null;
+}
+
 /** Component breakdown lines for forms/print: one row per component
     with its rate and amount; unsplit/legacy shows its honest label. */
 function TaxComponentLines({ components, purchase }: { components?: TaxComponent[]; purchase?: boolean }) {
@@ -835,7 +853,9 @@ function TaxComponentLines({ components, purchase }: { components?: TaxComponent
           <span>
             {c.code === "UNSPLIT"
               ? c.label
-              : `${c.label} ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%`}
+              : c.rate > 0
+                ? `${c.label} ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%`
+                : c.label}
             {purchase && (c.code === "PST" || c.code === "RST") ? " (not recoverable — stays in cost)" : ""}
             {purchase && c.code === "QST" ? " (ITR)" : purchase && (c.code === "GST" || c.code === "HST") ? " (ITC)" : ""}
           </span>
@@ -6506,17 +6526,19 @@ export default function Home() {
                 const subtotal = round2(c.subtotal);
                 // Honour the tax on the file (reviewed/edited by the
                 // user) — a zero-rated import stays $0, never forced
-                // to the province rate. The file carries ONE combined
-                // tax figure, so it is stored unsplit (exact from
-                // document) and posts to the legacy account — no
-                // split is invented. Editing amounts/tax choices in
-                // the form converts it to the mode's split. (B2:
-                // separate GST/PST import columns are a later slice.)
+                // to the province rate. Separate GST/PST/QST columns
+                // or document lines keep their exact split (B2) and
+                // post per component; a file with only one combined
+                // figure stays unsplit exact in the legacy account —
+                // no split is invented either way. Editing amounts/
+                // tax choices in the form converts it to the mode's
+                // split.
                 const mode = taxModeById(defaultTaxModeId(d2.details.province));
                 const hst = safeAmount(c.hst);
+                const taxComponents = exactTaxComponents(c.taxComponents, hst, { legacy: false });
                 const total = round2(subtotal + hst);
                 const desc = c.number ? `[#${c.number}] ${c.description}` : c.description;
-                const next: Invoice = { id: uid("inv"), number, customerId: cust?.id ?? "", date: c.date, dueDate: c.date, lines: [{ desc, qty: 1, rate: subtotal, taxable: hst > 0, tax: hst > 0 ? "taxable" : "exempt" }], subtotal, hst, total, status: c.status, attachments: [], source, taxMode: mode.id, taxLabel: hst > 0 ? "Sales tax (unsplit — exact from document)" : mode.label, taxRate: mode.totalRate, taxComponents: unsplitComponent(hst) };
+                const next: Invoice = { id: uid("inv"), number, customerId: cust?.id ?? "", date: c.date, dueDate: c.date, lines: [{ desc, qty: 1, rate: subtotal, taxable: hst > 0, tax: hst > 0 ? "taxable" : "exempt" }], subtotal, hst, total, status: c.status, attachments: [], source, taxMode: mode.id, taxLabel: hst > 0 ? taxComponentsShortLabel(taxComponents) : mode.label, taxRate: mode.totalRate, taxComponents };
                 d2.invoices.push(next);
                 const custName = cust?.name ?? "";
                 const base = { date: next.date, description: `Invoice ${next.number} — ${custName}`, ref: next.number };
@@ -6545,7 +6567,11 @@ export default function Home() {
                 const desc = c.number ? `[#${c.number}] ${c.description}` : c.description;
                 const expAcct = d2.accounts.find((a) => a.type === "Expense") ? `${d2.accounts.find((a) => a.type === "Expense")!.code} ${d2.accounts.find((a) => a.type === "Expense")!.name}` : "";
                 const mode = taxModeById(defaultTaxModeId(d2.details.province));
-                const next: Bill = { id: uid("bil"), number, vendorId: vend?.id ?? "", date: c.date, dueDate: c.date, description: desc, subtotal, hst, total, status: c.status, expenseAccount: expAcct, attachments: [], source, taxMode: mode.id, taxLabel: hst > 0 ? "Sales tax (unsplit — exact from document)" : mode.label, taxRate: mode.totalRate, taxComponents: unsplitComponent(hst) };
+                // Same B2 rule as invoices: exact per-tax split when
+                // the source showed one (PST/RST then stays in the
+                // expense cost via purchaseTaxLines), else unsplit.
+                const taxComponents = exactTaxComponents(c.taxComponents, hst, { legacy: false });
+                const next: Bill = { id: uid("bil"), number, vendorId: vend?.id ?? "", date: c.date, dueDate: c.date, description: desc, subtotal, hst, total, status: c.status, expenseAccount: expAcct, attachments: [], source, taxMode: mode.id, taxLabel: hst > 0 ? taxComponentsShortLabel(taxComponents) : mode.label, taxRate: mode.totalRate, taxComponents };
                 d2.bills.push(next);
                 const vendName = vend?.name ?? "";
                 const base = { date: next.date, description: `Bill ${next.number} — ${vendName}`, ref: next.number };
@@ -7113,6 +7139,10 @@ interface OcrApply {
   /** HST that will be saved — the document's exact amount when it
       was partial, $0 when none was read, else 13% per the ticks. */
   hst: number;
+  /** Exact per-tax split read from the document (GST+PST, GST+QST…)
+      when it showed one and review kept it; undefined for a combined
+      figure (saved unsplit) or a recalculated province split. (B2) */
+  taxComponents?: TaxComponent[];
   /** Total to save — subtotal + sales tax for bills/invoices, the
       receipt total itself for expenses (no tax split). */
   total: number;
@@ -7177,6 +7207,12 @@ function OcrReviewModal({
   const [hstApplies, setHstApplies] = useState(ocrDefaults.applies);
   // Exact tax from the document — cleared when amounts/lines/taxable change.
   const [hstOverride, setHstOverride] = useState<number | null>(ocrDefaults.override);
+  // Exact per-tax split from the document (B2) — editable in the
+  // summary below; cleared by the same edits that clear the exact
+  // combined override, after which the province rate recalculates.
+  const [exactComponents, setExactComponents] = useState<TaxComponent[] | null>(
+    isSplitComponents(parsed.taxComponents) ? parsed.taxComponents! : null
+  );
   /* Receipts carry one number — the total paid — so the expense amount
      field starts from the parsed total, not the pre-tax subtotal. */
   const [subtotalStr, setSubtotalStr] = useState(
@@ -7199,11 +7235,13 @@ function OcrReviewModal({
      HST. Bills/invoices: exact document tax when kept as an
      override, else the province rate on taxable lines / when tax
      applies — a document showing no tax never gains a forced charge. */
-  const hstCalc = isExpense
-    ? expenseFormSplit(parseFloat(subtotalStr) || 0, hstApplies, hstOverride, taxRate).hst
-    : isBill
-      ? billTotals(effSubtotal, hstApplies, hstOverride, taxRate).hst
-      : invoiceTotals(lines, hstOverride, taxRate).hst;
+  const hstCalc = exactComponents
+    ? componentsTotal(exactComponents)
+    : isExpense
+      ? expenseFormSplit(parseFloat(subtotalStr) || 0, hstApplies, hstOverride, taxRate).hst
+      : isBill
+        ? billTotals(effSubtotal, hstApplies, hstOverride, taxRate).hst
+        : invoiceTotals(lines, hstOverride, taxRate).hst;
   const totalCalc = isExpense ? round2(parseFloat(subtotalStr) || 0) : round2(effSubtotal + hstCalc);
   const amountPaid = parseFloat(amountPaidStr) || 0;
   const paymentNote = amountPaid > 0 ? ` — Paid ${fmt(amountPaid)}${paymentMethod ? ` via ${paymentMethod}` : ""}` : "";
@@ -7213,9 +7251,12 @@ function OcrReviewModal({
   const ocrTotalMismatch = parsed.total.value > 0 && Math.abs(parsed.total.value - totalCalc) > 0.02;
 
   const setLine = (i: number, patch: Partial<InvoiceLine>) => {
-    // Amount/quantity/taxable edits end the exact-HST override;
-    // a description-only edit keeps the document's HST.
-    if (patch.qty !== undefined || patch.rate !== undefined || patch.taxable !== undefined || patch.tax !== undefined) setHstOverride(null);
+    // Amount/quantity/taxable edits end the exact-HST override and
+    // the exact per-tax split; a description-only edit keeps both.
+    if (patch.qty !== undefined || patch.rate !== undefined || patch.taxable !== undefined || patch.tax !== undefined) {
+      setHstOverride(null);
+      setExactComponents(null);
+    }
     setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
   };
 
@@ -7243,6 +7284,9 @@ function OcrReviewModal({
       lines,
       subtotal: round2(effSubtotal),
       hst: hstCalc,
+      taxComponents: exactComponents
+        ? exactComponents.filter((c) => c.amount > 0)
+        : undefined,
       total: round2(totalCalc),
       ocrText: parsed.rawText,
     });
@@ -7309,11 +7353,11 @@ function OcrReviewModal({
                 <>
                 <div className="col-md-6">
                   <label className="form-label" htmlFor="ocr-subtotal">Subtotal (before tax) <ConfBadge c={parsed.subtotal.confidence} /></label>
-                  <input id="ocr-subtotal" type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => { setSubtotalStr(e.target.value); setHstOverride(null); }} />
+                  <input id="ocr-subtotal" type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => { setSubtotalStr(e.target.value); setHstOverride(null); setExactComponents(null); }} />
                 </div>
                 <div className="col-md-6 d-flex align-items-end">
                   <div className="form-check mb-2">
-                    <input type="checkbox" className="form-check-input" id="ocr-tax-applies" checked={hstApplies} onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); }} />
+                    <input type="checkbox" className="form-check-input" id="ocr-tax-applies" checked={hstApplies} onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); setExactComponents(null); }} />
                     <label className="form-check-label" htmlFor="ocr-tax-applies">Tax applies ({defaultTaxLabel ?? "HST 13%"}) — untick if none was charged</label>
                   </div>
                 </div>
@@ -7322,12 +7366,12 @@ function OcrReviewModal({
                 <>
                 <div className="col-md-6">
                   <label className="form-label" htmlFor="ocr-total">Total on the receipt <ConfBadge c={parsed.total.confidence} /></label>
-                  <input id="ocr-total" type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => { setSubtotalStr(e.target.value); setHstOverride(null); }} />
+                  <input id="ocr-total" type="number" min="0" step="0.01" className="form-control" value={subtotalStr} onChange={(e) => { setSubtotalStr(e.target.value); setHstOverride(null); setExactComponents(null); }} />
                   <small className="text-muted">The full amount paid — saved as the expense total, with the tax below split out as its input tax credit.</small>
                 </div>
                 <div className="col-md-6 d-flex align-items-end">
                   <div className="form-check mb-2">
-                    <input type="checkbox" className="form-check-input" id="ocr-tax-applies" checked={hstApplies} onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); }} />
+                    <input type="checkbox" className="form-check-input" id="ocr-tax-applies" checked={hstApplies} onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); setExactComponents(null); }} />
                     <label className="form-check-label" htmlFor="ocr-tax-applies">Amount includes tax ({defaultTaxLabel ?? "HST 13%"}) — untick if none was charged</label>
                   </div>
                 </div>
@@ -7351,11 +7395,11 @@ function OcrReviewModal({
                         <input aria-label={`Line ${i + 1} rate`} type="number" min="0" step="0.01" className="form-control" placeholder="Rate" value={l.rate} onChange={(e) => setLine(i, { rate: parseFloat(e.target.value) || 0 })} />
                       </div>
                       <div className="col-1 d-flex align-items-center">
-                        <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => { setHstOverride(null); setLines((ls) => ls.filter((_, j) => j !== i)); }} disabled={lines.length <= 1} aria-label={`Remove line ${i + 1}${l.desc ? `: ${l.desc}` : ""}`}>×</button>
+                        <button type="button" className="btn btn-sm btn-outline-danger" onClick={() => { setHstOverride(null); setExactComponents(null); setLines((ls) => ls.filter((_, j) => j !== i)); }} disabled={lines.length <= 1} aria-label={`Remove line ${i + 1}${l.desc ? `: ${l.desc}` : ""}`}>×</button>
                       </div>
                     </div>
                   ))}
-                  <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => { setHstOverride(null); setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0, taxable: ls.some((l) => l.taxable !== false) }]); }}>+ Add line</button>
+                  <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => { setHstOverride(null); setExactComponents(null); setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0, taxable: ls.some((l) => l.taxable !== false) }]); }}>+ Add line</button>
                 </div>
               )}
               {!isExpense && (
@@ -7376,9 +7420,40 @@ function OcrReviewModal({
               <div className="card-body py-2">
                 {!isExpense && <div className="d-flex justify-content-between"><span>Subtotal</span><strong>{fmt(effSubtotal)}</strong></div>}
                 <div className="d-flex justify-content-between">
-                  <span>{hstOverride !== null ? "Tax (exact amount from the document)" : isExpense ? `Tax included above (${defaultTaxLabel ?? "HST 13%"} — split into components in the form)` : isBill ? `Tax (${defaultTaxLabel ?? "HST 13%"} if it applies)` : `Tax (${defaultTaxLabel ?? "HST 13%"} on taxable lines only)`}</span>
+                  <span>{exactComponents ? `Tax (${taxComponentsShortLabel(exactComponents)} — exact split from the document)` : hstOverride !== null ? "Tax (exact amount from the document)" : isExpense ? `Tax included above (${defaultTaxLabel ?? "HST 13%"} — split into components in the form)` : isBill ? `Tax (${defaultTaxLabel ?? "HST 13%"} if it applies)` : `Tax (${defaultTaxLabel ?? "HST 13%"} on taxable lines only)`}</span>
                   <strong>{fmt(hstCalc)}</strong>
                 </div>
+                {exactComponents && (
+                  <div className="mt-1">
+                    {exactComponents.map((c, i) => (
+                      <div className="d-flex justify-content-between align-items-center gap-2 mb-1" key={c.code}>
+                        <label className="text-muted small mb-0" htmlFor={`ocr-tax-${c.code.toLowerCase()}`}>
+                          {c.label}{c.rate > 0 ? ` ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%` : ""}
+                          {(isBill || isExpense) && (c.code === "PST" || c.code === "RST") ? " (not recoverable — stays in cost)" : ""}
+                          {(isBill || isExpense) && c.code === "QST" ? " (ITR)" : ""}
+                        </label>
+                        <input
+                          id={`ocr-tax-${c.code.toLowerCase()}`}
+                          aria-label={`${c.label} amount`}
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          className="form-control form-control-sm text-end"
+                          style={{ maxWidth: 130 }}
+                          value={c.amount}
+                          onChange={(e) =>
+                            setExactComponents((cs) =>
+                              cs ? cs.map((x, j) => (j === i ? { ...x, amount: round2(parseFloat(e.target.value) || 0) } : x)) : cs
+                            )
+                          }
+                        />
+                      </div>
+                    ))}
+                    <small className="text-muted d-block">
+                      Each tax saves exactly as shown and posts to its own account. Correct a misread amount here; changing the subtotal, a line, or the tax tick recalculates at {defaultTaxLabel ?? "HST 13%"} instead.
+                    </small>
+                  </div>
+                )}
                 <div className="d-flex justify-content-between border-top pt-1"><span>{isExpense ? "Total on the receipt — this is what will be saved" : "Total — this is what will be saved"}</span><strong>{fmt(totalCalc)}</strong></div>
                 {parsed.total.value > 0 && (
                   <small className={ocrTotalMismatch ? "text-warning d-block" : "text-muted d-block"}>
@@ -7387,10 +7462,13 @@ function OcrReviewModal({
                     {ocrTotalMismatch ? " — doesn't match. Adjust the amounts above until they agree." : " — matches ✓"}
                   </small>
                 )}
-                {hstOverride !== null && (
+                {hstOverride !== null && !exactComponents && (
                   <small className="text-muted d-block">
-                    Keeping the document&apos;s exact tax of {fmt(hstOverride)}. Changing an amount, quantity or tax tick recalculates at {defaultTaxLabel ?? "HST 13%"}.
+                    Keeping the document&apos;s exact tax of {fmt(hstOverride)} as one unsplit amount (the document showed no per-tax split). Changing an amount, quantity or tax tick recalculates at {defaultTaxLabel ?? "HST 13%"}.
                   </small>
+                )}
+                {parsed.hst.note && parsed.hst.value > 0 && (
+                  <small className="text-warning d-block">{parsed.hst.note}</small>
                 )}
                 {parsed.hst.value <= 0 && (
                   <small className="text-muted d-block">
@@ -8230,8 +8308,9 @@ function ImportRecordsModal({
           <p className="text-muted">
             Import bills, invoices or payments from a spreadsheet (.xlsx, .csv), a PDF, or a Word document (.docx).
             Everything is parsed in your browser — review every row below before anything is saved.
-            A file carries one combined tax figure per row, so imported tax is kept unsplit (exact from
-            document) in the legacy account — edit a record&apos;s amounts or tax mode afterwards to split it.
+            Separate GST/PST/QST columns (or per-tax lines in a document) keep their exact split and post to
+            each tax&apos;s own account; a file with only one combined tax figure is kept unsplit (exact from
+            document) in the legacy account — no split is guessed.
           </p>
           <label className="btn btn-primary">
             Choose file
@@ -8274,7 +8353,12 @@ function ImportRecordsModal({
                   <option value="number">Invoice / bill number</option>
                   <option value="description">Description</option>
                   <option value="subtotal">Subtotal</option>
-                  <option value="hst">Sales tax (combined)</option>
+                  <option value="gst">GST amount</option>
+                  <option value="hst">HST amount</option>
+                  <option value="pst">PST amount</option>
+                  <option value="rst">RST amount</option>
+                  <option value="qst">QST amount</option>
+                  <option value="tax">Sales tax (combined — unsplit)</option>
                   <option value="total">Total</option>
                   <option value="status">Status</option>
                   <option value="kind">Type (bill/invoice/payment)</option>
@@ -8339,7 +8423,7 @@ function ImportRecordsModal({
                       <td>
                         <input className="form-control form-control-sm" value={c.party} onChange={(e) => setCand(i, { party: e.target.value })} />
                         <small className="text-muted d-block d-lg-none">
-                          {[dateLabel(c.date), c.number, c.description, c.kind === "payment" ? "" : `Subtotal ${fmt(sub)}`].filter(Boolean).join(" · ")}
+                          {[dateLabel(c.date), c.number, c.description, c.kind === "payment" ? "" : `Subtotal ${fmt(sub)}`, c.kind !== "payment" && isSplitComponents(c.taxComponents) ? componentsLabel(c.taxComponents, fmt) : ""].filter(Boolean).join(" · ")}
                         </small>
                       </td>
                       <td className="col-phone-hide"><input type="date" className="form-control form-control-sm" value={c.date} onChange={(e) => setCand(i, { date: e.target.value })} /></td>
@@ -8355,8 +8439,31 @@ function ImportRecordsModal({
                       <td>
                         {c.kind === "payment" ? (
                           <span className="text-muted">—</span>
+                        ) : isSplitComponents(c.taxComponents) ? (
+                          <div className="d-flex flex-column gap-1">
+                            {c.taxComponents!.map((tc, j) => (
+                              <label key={tc.code} className="d-flex align-items-center gap-1 mb-0">
+                                <small className="text-muted" style={{ minWidth: 34 }}>{tc.label}</small>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  className="form-control form-control-sm text-end"
+                                  aria-label={`${tc.label} amount for ${c.description}`}
+                                  value={tc.amount}
+                                  onChange={(e) => {
+                                    const next = c.taxComponents!.map((x, k) =>
+                                      k === j ? { ...x, amount: round2(parseFloat(e.target.value) || 0) } : x
+                                    );
+                                    setCand(i, { taxComponents: next, hst: componentsTotal(next) });
+                                  }}
+                                />
+                              </label>
+                            ))}
+                            <small className="text-muted text-end">Total tax {fmt(hstCalc)}</small>
+                          </div>
                         ) : (
-                          <input type="number" min="0" step="0.01" className="form-control form-control-sm text-end" value={c.hst} onChange={(e) => setCand(i, { hst: parseFloat(e.target.value) || 0 })} />
+                          <input type="number" min="0" step="0.01" className="form-control form-control-sm text-end" aria-label={`Combined tax amount for ${c.description}`} value={c.hst} onChange={(e) => { const v = round2(parseFloat(e.target.value) || 0); setCand(i, { hst: v, taxComponents: unsplitComponent(v) }); }} />
                         )}
                       </td>
                       <td>
@@ -8374,8 +8481,11 @@ function ImportRecordsModal({
                           {c.kind !== "payment" && c.hst === 0 && sub > 0 && (
                             <span className="badge text-bg-warning text-dark" title="No tax will be saved for this row. Type the tax amount if tax was charged.">No tax — zero-rated?</span>
                           )}
-                          {c.kind !== "payment" && c.hst > 0 && Math.abs(c.hst - round2(sub * taxMode.totalRate)) > 0.02 && (
-                            <span className="badge text-bg-warning text-dark" title={`The tax on file is kept exactly as shown, not recalculated at ${taxMode.label}.`}>Tax on file {fmt(c.hst)} ≠ {taxMode.label} — kept exact</span>
+                          {c.kind !== "payment" && isSplitComponents(c.taxComponents) && (
+                            <span className="badge text-bg-info" title="Separate per-tax amounts from the source — each posts to its own tax account. PST/RST on a bill stays in the expense cost; QST is an ITR.">{componentsLabel(c.taxComponents, fmt)} — exact split</span>
+                          )}
+                          {c.kind !== "payment" && !isSplitComponents(c.taxComponents) && c.hst > 0 && Math.abs(c.hst - round2(sub * taxMode.totalRate)) > 0.02 && (
+                            <span className="badge text-bg-warning text-dark" title={`The tax on file is kept exactly as shown, not recalculated at ${taxMode.label}.`}>Tax on file {fmt(c.hst)} ≠ {taxMode.label} — kept exact unsplit</span>
                           )}
                           {c.kind !== "payment" && Math.abs(c.total - totalCalc) > 0.02 && (
                             <span className="badge text-bg-warning text-dark">File total {fmt(c.total)} ≠ will save {fmt(totalCalc)}</span>
@@ -8403,7 +8513,7 @@ function ImportRecordsModal({
           </div>
           <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-3">
             <span className="small text-muted">
-              {selected.length} selected · Tax saves exactly as shown in the Tax column (edit it if the file was wrong; $0 stays zero-rated) — the “Total — will save” column is what lands in the books.
+              {selected.length} selected · Tax saves exactly as shown in the Tax column — per-tax amounts where the source split them, one unsplit amount where it didn&apos;t (edit if the file was wrong; $0 stays zero-rated) — the “Total — will save” column is what lands in the books.
             </span>
             <span className="d-flex gap-2">
               {headers.length > 0 && <button type="button" className="btn btn-outline-secondary" onClick={() => setStep("map")}>← Back to mapping</button>}
@@ -9746,8 +9856,17 @@ function InvoiceForm({
     initial
       ? isUnsplitComponents(initial.taxComponents)
         ? initial.hst
-        : storedHstOverride(initial.hst, calcTax(initial.lines, taxModeById(initial.taxMode ?? defaultTaxModeId(province))).tax)
+        : storedExactComponents(initial.taxComponents)
+          ? null
+          : storedHstOverride(initial.hst, calcTax(initial.lines, taxModeById(initial.taxMode ?? defaultTaxModeId(province))).tax)
       : null
+  );
+  // Exact per-tax split from the source document (B2 import/OCR) —
+  // preserved until an amount, line, taxable flag or mode changes,
+  // even when it differs from this business's province mode (a BC
+  // GST+PST invoice in Ontario books). Description-only edits keep it.
+  const [exactComponents, setExactComponents] = useState<TaxComponent[] | null>(
+    initial ? storedExactComponents(initial.taxComponents) : null
   );
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
@@ -9793,7 +9912,12 @@ function InvoiceForm({
     setDate(apply.date);
     setDueDate(apply.dueDate);
     setLines(apply.lines);
-    setHstOverride(storedHstOverride(apply.hst, calcTax(apply.lines, taxMode).tax));
+    setExactComponents(apply.taxComponents && apply.taxComponents.length > 0 ? apply.taxComponents : null);
+    setHstOverride(
+      apply.taxComponents && apply.taxComponents.length > 0
+        ? null
+        : storedHstOverride(apply.hst, calcTax(apply.lines, taxMode).tax)
+    );
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
   };
@@ -9804,8 +9928,12 @@ function InvoiceForm({
   const calc = calcTax(lines, taxMode);
   const subtotal = calc.subtotal;
   const taxableSubtotal = calc.taxableBase;
-  const hst = hstOverride !== null ? safeAmount(hstOverride) : calc.tax;
-  const taxComponents = hstOverride !== null ? unsplitComponent(hst) : calc.components;
+  const hst = exactComponents
+    ? componentsTotal(exactComponents)
+    : hstOverride !== null
+      ? safeAmount(hstOverride)
+      : calc.tax;
+  const taxComponents = exactComponents ?? (hstOverride !== null ? unsplitComponent(hst) : calc.components);
   const total = round2(subtotal + hst);
   const setLine = (i: number, patch: Partial<InvoiceLine>) => {
     // Keep the two per-line spellings (taxable / tax) in sync.
@@ -9815,7 +9943,10 @@ function InvoiceForm({
     if (
       synced.qty !== undefined || synced.rate !== undefined ||
       synced.taxable !== undefined || synced.tax !== undefined || synced.productId !== undefined
-    ) setHstOverride(null);
+    ) {
+      setHstOverride(null);
+      setExactComponents(null);
+    }
     patch = synced;
     setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
   };
@@ -9837,7 +9968,7 @@ function InvoiceForm({
       return;
     }
     const d = date || localToday();
-    onSave({ customerId, date: d, dueDate: dueDate || d, lines, subtotal, hst, total, taxMode: taxMode.id, taxLabel: hstOverride !== null && hst > 0 ? "Sales tax (unsplit — exact from document)" : taxMode.label, taxRate: taxMode.totalRate, taxComponents, attachments });
+    onSave({ customerId, date: d, dueDate: dueDate || d, lines, subtotal, hst, total, taxMode: taxMode.id, taxLabel: exactComponents && hst > 0 ? taxComponentsShortLabel(exactComponents) : hstOverride !== null && hst > 0 ? "Sales tax (unsplit — exact from document)" : taxMode.label, taxRate: taxMode.totalRate, taxComponents, attachments });
   };
   const addCustomerInline = () => {
     const name = newCustomerName.trim();
@@ -10006,7 +10137,7 @@ function InvoiceForm({
               <button
                 type="button"
                 className="btn btn-sm btn-outline-danger"
-                onClick={() => { setHstOverride(null); setLines((ls) => ls.filter((_, j) => j !== i)); }}
+                onClick={() => { setHstOverride(null); setExactComponents(null); setLines((ls) => ls.filter((_, j) => j !== i)); }}
                 disabled={locked || lines.length <= 1}
                 aria-label={`Remove line ${i + 1}${l.desc ? `: ${l.desc}` : ""}`}
               >
@@ -10019,7 +10150,7 @@ function InvoiceForm({
       <button
         type="button"
         className="btn btn-sm btn-outline-secondary mb-3"
-        onClick={() => { setHstOverride(null); setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0, taxable: true, tax: "taxable" }]); }}
+        onClick={() => { setHstOverride(null); setExactComponents(null); setLines((ls) => [...ls, { desc: "", qty: 1, rate: 0, taxable: true, tax: "taxable" }]); }}
         disabled={locked}
       >
         + Add line
@@ -10032,14 +10163,14 @@ function InvoiceForm({
           </div>
           <div className="d-flex justify-content-between align-items-center gap-2">
             <label className="mb-0" htmlFor="inv-tax-mode">
-              {hstOverride !== null ? "Sales tax (exact amount from the source record)" : `Sales tax (on ${fmt(taxableSubtotal)} taxable)`}
+              {exactComponents ? `Sales tax (${taxComponentsShortLabel(exactComponents)} — exact split from the source document)` : hstOverride !== null ? "Sales tax (exact amount from the source record)" : `Sales tax (on ${fmt(taxableSubtotal)} taxable)`}
             </label>
             <span className="d-flex align-items-center gap-2">
               <select
                 id="inv-tax-mode"
                 className="form-select form-select-sm w-auto"
                 value={taxModeId}
-                onChange={(e) => { setTaxModeId(e.target.value); setHstOverride(null); }}
+                onChange={(e) => { setTaxModeId(e.target.value); setHstOverride(null); setExactComponents(null); }}
                 disabled={locked}
                 aria-label="Sales tax on this invoice"
               >
@@ -10058,9 +10189,11 @@ function InvoiceForm({
             <strong>{fmt(total)}</strong>
           </div>
           <small className="text-muted">
-            {hstOverride !== null
-              ? `Keeping the stored exact tax of ${fmt(hstOverride)} from the imported/OCR record, unsplit. Changing an amount, quantity, tax tick or tax mode recalculates the split at the selected mode on taxable lines.`
-              : "Totals update live. Tax is charged on taxable lines only — pick Zero-rated/Exempt on a line and it adds no tax. Each component posts to its own payable account (GST/HST to the CRA, PST/RST to the province, QST to Revenu Québec)."}
+            {exactComponents
+              ? `Keeping the exact per-tax split from the source document (${componentsLabel(exactComponents, fmt)}); each part posts to its own payable account. Changing an amount, quantity, tax tick or tax mode recalculates the split at the selected mode on taxable lines.`
+              : hstOverride !== null
+                ? `Keeping the stored exact tax of ${fmt(hstOverride)} from the imported/OCR record, unsplit. Changing an amount, quantity, tax tick or tax mode recalculates the split at the selected mode on taxable lines.`
+                : "Totals update live. Tax is charged on taxable lines only — pick Zero-rated/Exempt on a line and it adds no tax. Each component posts to its own payable account (GST/HST to the CRA, PST/RST to the province, QST to Revenu Québec)."}
             {taxMode.lines.some((l) => l.code === "PST" || l.code === "RST" || l.code === "QST") &&
               " One taxable flag per line: a line that is GST-taxable but PST/RST-exempt can't be expressed yet — use the exact-tax import/OCR path or a separate invoice for that line. The mode defaults from your business province; change it when the customer's province (place of supply) differs."}
           </small>
@@ -10185,8 +10318,16 @@ function BillForm({
     initial
       ? isUnsplitComponents(initial.taxComponents)
         ? initial.hst
-        : storedHstOverride(initial.hst, billTaxComponents(initial.subtotal, initial.hst > 0, null, taxModeById(initial.taxMode ?? defaultTaxModeId(province))).hst)
+        : storedExactComponents(initial.taxComponents)
+          ? null
+          : storedHstOverride(initial.hst, billTaxComponents(initial.subtotal, initial.hst > 0, null, taxModeById(initial.taxMode ?? defaultTaxModeId(province))).hst)
       : null
+  );
+  // Exact per-tax split from the source document (B2) — preserved
+  // until the amount, tax tick or mode changes, so a BC bill's PST
+  // stays in the expense cost instead of becoming an ITC on edit.
+  const [exactComponents, setExactComponents] = useState<TaxComponent[] | null>(
+    initial ? storedExactComponents(initial.taxComponents) : null
   );
   const [expenseAccount, setExpenseAccount] = useState(initial?.expenseAccount ?? expenseAccounts[0] ?? "");
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
@@ -10225,13 +10366,25 @@ function BillForm({
     setDescription(apply.description);
     setSubtotal(String(apply.subtotal));
     setHstApplies(apply.hst > 0);
-    setHstOverride(storedHstOverride(apply.hst, billTaxComponents(apply.subtotal, apply.hst > 0, null, taxMode).hst));
+    setExactComponents(apply.taxComponents && apply.taxComponents.length > 0 ? apply.taxComponents : null);
+    setHstOverride(
+      apply.taxComponents && apply.taxComponents.length > 0
+        ? null
+        : storedHstOverride(apply.hst, billTaxComponents(apply.subtotal, apply.hst > 0, null, taxMode).hst)
+    );
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
   };
   const locked = initial?.status === "Paid";
   const sub = parseFloat(subtotal) || 0;
-  const billTax = billTaxComponents(sub, hstApplies, hstOverride, taxMode);
+  const billTax = exactComponents
+    ? {
+        subtotal: round2(sub),
+        hst: componentsTotal(exactComponents),
+        total: round2(sub + componentsTotal(exactComponents)),
+        components: exactComponents,
+      }
+    : billTaxComponents(sub, hstApplies, hstOverride, taxMode);
   const hst = billTax.hst;
   const total = billTax.total;
   const submit = (e: FormEvent) => {
@@ -10250,7 +10403,7 @@ function BillForm({
       return;
     }
     const d = date || localToday();
-    onSave({ vendorId, date: d, dueDate: dueDate || d, description: description.trim(), subtotal: round2(sub), hst, total, expenseAccount, attachments, taxMode: taxMode.id, taxLabel: hstOverride !== null && hst > 0 ? "Sales tax (unsplit — exact from document)" : taxMode.label, taxRate: taxMode.totalRate, taxComponents: billTax.components });
+    onSave({ vendorId, date: d, dueDate: dueDate || d, description: description.trim(), subtotal: round2(sub), hst, total, expenseAccount, attachments, taxMode: taxMode.id, taxLabel: exactComponents && hst > 0 ? taxComponentsShortLabel(exactComponents) : hstOverride !== null && hst > 0 ? "Sales tax (unsplit — exact from document)" : taxMode.label, taxRate: taxMode.totalRate, taxComponents: billTax.components });
   };
   return (
     <>
@@ -10310,7 +10463,7 @@ function BillForm({
         <input className="form-control" value={description} onChange={(e) => setDescription(e.target.value)} disabled={locked} />
       </F>
       <F label="Amount before tax (CAD)">
-        <input type="number" min="0" step="0.01" className="form-control" value={subtotal} onChange={(e) => { setSubtotal(e.target.value); setHstOverride(null); }} disabled={locked} />
+        <input type="number" min="0" step="0.01" className="form-control" value={subtotal} onChange={(e) => { setSubtotal(e.target.value); setHstOverride(null); setExactComponents(null); }} disabled={locked} />
       </F>
       <div className="form-check mb-2">
         <input
@@ -10318,7 +10471,7 @@ function BillForm({
           className="form-check-input"
           id="bill-hst-applies"
           checked={hstApplies}
-          onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); }}
+          onChange={(e) => { setHstApplies(e.target.checked); setHstOverride(null); setExactComponents(null); }}
           disabled={locked}
         />
         <label className="form-check-label" htmlFor="bill-hst-applies">
@@ -10331,7 +10484,7 @@ function BillForm({
           id="bill-tax-mode"
           className="form-select"
           value={taxModeId}
-          onChange={(e) => { setTaxModeId(e.target.value); setHstOverride(null); }}
+          onChange={(e) => { setTaxModeId(e.target.value); setHstOverride(null); setExactComponents(null); }}
           disabled={locked || !hstApplies}
         >
           {TAX_MODES.map((m) => (
@@ -10344,7 +10497,7 @@ function BillForm({
       <div className="card mb-3">
         <div className="card-body py-2">
           <div className="d-flex justify-content-between">
-            <span>Tax {hstOverride !== null ? "(exact amount from the source record, unsplit)" : hstApplies ? `(${taxMode.label})` : "(none charged)"}</span>
+            <span>Tax {exactComponents ? `(${taxComponentsShortLabel(exactComponents)} — exact split from the source document)` : hstOverride !== null ? "(exact amount from the source record, unsplit)" : hstApplies ? `(${taxMode.label})` : "(none charged)"}</span>
             <strong>{fmt(hst)}</strong>
           </div>
           <TaxComponentLines components={billTax.components} purchase />
@@ -10352,7 +10505,11 @@ function BillForm({
             <span>Total</span>
             <strong>{fmt(total)}</strong>
           </div>
-          {hstOverride !== null ? (
+          {exactComponents ? (
+            <small className="text-muted">
+              Keeping the exact per-tax split from the source document ({componentsLabel(exactComponents, fmt)}). Only GST/HST (ITC) and QST (ITR) are recoverable — PST/RST stays in the expense cost. Changing the amount, the tax tick or the mode recalculates the split at {taxMode.label}.
+            </small>
+          ) : hstOverride !== null ? (
             <small className="text-muted">
               Keeping the stored exact tax of {fmt(hstOverride)} from the imported/OCR record, unsplit in the legacy account. Changing the amount, the tax tick or the mode recalculates the split at {taxMode.label}.
             </small>
@@ -10428,6 +10585,11 @@ function ExpenseForm({
       ? initial.hst ?? null
       : null
   );
+  // Exact per-tax split from the receipt/record (B2) — preserved
+  // until amount/tick/mode changes; PST/RST stays in the cost.
+  const [exactComponents, setExactComponents] = useState<TaxComponent[] | null>(
+    initial ? storedExactComponents(initial.taxComponents) : null
+  );
   const [account, setAccount] = useState(initial?.account ?? expenseAccounts[0] ?? "");
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [err, setErr] = useState("");
@@ -10492,16 +10654,27 @@ function ExpenseForm({
     // splits (GST ITC / PST cost / QST ITR); when it doesn't, the
     // exact amount is kept unsplit — never dropped, never invented.
     setHstIncluded(apply.hst > 0);
-    // Exact to the cent: a receipt tax even 1¢ off the mode split
-    // is kept unsplit-exact, never silently recomputed.
+    // A receipt showing GST+PST / GST+QST lines keeps that exact
+    // split (B2); a combined-only receipt tax even 1¢ off the mode
+    // split is kept unsplit-exact, never silently recomputed.
+    setExactComponents(apply.taxComponents && apply.taxComponents.length > 0 ? apply.taxComponents : null);
     setExactHst(
-      apply.hst > 0
-        ? storedHstOverride(apply.hst, expenseComponentSplit(apply.total, true, null, taxMode).hst)
-        : null
+      apply.taxComponents && apply.taxComponents.length > 0
+        ? null
+        : apply.hst > 0
+          ? storedHstOverride(apply.hst, expenseComponentSplit(apply.total, true, null, taxMode).hst)
+          : null
     );
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
   };
+  // Exact document split wins over the mode recomputation; the
+  // recoverable part (GST/HST ITC + QST ITR) leaves the cost,
+  // PST/RST stays in it.
+  const splitFor = (amt: number) =>
+    exactComponents && hstIncluded
+      ? storedExpenseComponentSplit(amt, componentsTotal(exactComponents), exactComponents)
+      : expenseComponentSplit(amt, hstIncluded, exactHst, taxMode);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const amt = parseFloat(amount);
@@ -10514,17 +10687,17 @@ function ExpenseForm({
       return;
     }
     const d = date || localToday();
-    const split = expenseComponentSplit(amt, hstIncluded, exactHst, taxMode);
+    const split = splitFor(amt);
     onSave({
       date: d, description: description.trim(), category: category.trim(),
       amount: split.amount, account, hst: split.hst > 0 ? split.hst : undefined, attachments,
       taxMode: taxMode.id,
-      taxLabel: exactHst !== null && split.hst > 0 ? "Sales tax (unsplit — exact from document)" : taxMode.label,
+      taxLabel: exactComponents && split.hst > 0 ? taxComponentsShortLabel(exactComponents) : exactHst !== null && split.hst > 0 ? "Sales tax (unsplit — exact from document)" : taxMode.label,
       taxRate: taxMode.totalRate,
       taxComponents: split.components.length > 0 ? split.components : undefined,
     });
   };
-  const splitPreview = expenseComponentSplit(parseFloat(amount) || 0, hstIncluded, exactHst, taxMode);
+  const splitPreview = splitFor(parseFloat(amount) || 0);
   return (
     <>
     <form onSubmit={submit} onChange={() => { if (err) setErr(""); }}>
@@ -10539,7 +10712,7 @@ function ExpenseForm({
         </div>
         <div className="col-md-6">
           <F label="Amount paid (CAD, total)">
-            <input type="number" min="0" step="0.01" className="form-control" value={amount} onChange={(e) => { setAmount(e.target.value); setExactHst(null); }} />
+            <input type="number" min="0" step="0.01" className="form-control" value={amount} onChange={(e) => { setAmount(e.target.value); setExactHst(null); setExactComponents(null); }} />
           </F>
         </div>
       </div>
@@ -10562,7 +10735,7 @@ function ExpenseForm({
         </div>
       </div>
       <div className="form-check mb-2">
-        <input type="checkbox" className="form-check-input" id="exp-hst-included" checked={hstIncluded} onChange={(e) => { setHstIncluded(e.target.checked); setExactHst(null); }} />
+        <input type="checkbox" className="form-check-input" id="exp-hst-included" checked={hstIncluded} onChange={(e) => { setHstIncluded(e.target.checked); setExactHst(null); setExactComponents(null); }} />
         <label className="form-check-label" htmlFor="exp-hst-included">
           Amount includes tax — split out the recoverable part
         </label>
@@ -10574,7 +10747,7 @@ function ExpenseForm({
             id="exp-tax-mode"
             className="form-select"
             value={taxModeId}
-            onChange={(e) => { setTaxModeId(e.target.value); setExactHst(null); }}
+            onChange={(e) => { setTaxModeId(e.target.value); setExactHst(null); setExactComponents(null); }}
           >
             {TAX_MODES.map((m) => (
               <option key={m.id} value={m.id}>
@@ -10590,7 +10763,7 @@ function ExpenseForm({
             {fmt(splitPreview.amount)} paid = {fmt(splitPreview.net)} expense
             {splitPreview.recoverable > 0 ? ` + ${fmt(splitPreview.recoverable)} tax receivable (ITC/ITR)` : ""}
             {splitPreview.nonRecoverable > 0 ? ` (incl. ${fmt(splitPreview.nonRecoverable)} PST/RST kept in the expense cost)` : ""}
-            {exactHst !== null ? " — the exact tax from the receipt/record, unsplit" : ""}. Only tick this when the receipt shows tax.
+            {exactComponents ? ` — the exact per-tax split from the receipt/record (${componentsLabel(exactComponents, fmt)})` : exactHst !== null ? " — the exact tax from the receipt/record, unsplit" : ""}. Only tick this when the receipt shows tax.
           </div>
           <TaxComponentLines components={splitPreview.components} purchase />
         </div>
@@ -11146,7 +11319,9 @@ function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; custome
                     <td>
                       {c.code === "UNSPLIT"
                         ? c.label
-                        : `${c.label} ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%`}
+                        : c.rate > 0
+                          ? `${c.label} ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%`
+                          : c.label}
                     </td>
                     <td className="text-end">{fmt(c.amount)}</td>
                   </tr>
@@ -11233,7 +11408,9 @@ function BillDoc({ bill, vendor, details, onClose }: { bill: Bill; vendor?: Vend
                   <td>
                     {c.code === "UNSPLIT"
                       ? c.label
-                      : `${c.label} ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%`}
+                      : c.rate > 0
+                        ? `${c.label} ${c.rate === 0.09975 ? "9.975" : Math.round(c.rate * 1000) / 10}%`
+                        : c.label}
                     {c.code === "PST" || c.code === "RST" ? " (in expense cost)" : ""}
                   </td>
                   <td className="text-end">{fmt(c.amount)}</td>

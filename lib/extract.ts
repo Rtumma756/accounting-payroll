@@ -3,6 +3,8 @@
  * No browser APIs here — every function is unit-testable in Node.
  * All amounts are CAD unless the text says otherwise.
  */
+import { documentTaxComponents, type DocumentTaxCode, type DocumentTaxPart } from "./tax";
+import type { TaxComponent } from "./types";
 
 export type Confidence = "high" | "medium" | "low";
 
@@ -29,6 +31,11 @@ export interface ParsedInvoiceDoc {
   lines: ParsedLineItem[];
   subtotal: Field<number>;
   hst: Field<number>;
+  /** Per-tax split read from the document (GST/PST/QST… lines) when
+      the document itself shows one, summing exactly to `hst`. One
+      unsplit exact component when it shows only a combined tax
+      figure; undefined when no tax was read. (B2) */
+  taxComponents?: TaxComponent[];
   total: Field<number>;
   amountPaid: Field<number>;
   paymentMethod: Field<string>;
@@ -164,10 +171,122 @@ function nonEmptyLines(text: string): string[] {
 
 const TOTAL_LABEL = /(total|amount due|balance due|amount payable|grand total|total due|please pay)/i;
 const SUBTOTAL_LABEL = /sub\s*total|subtotal|amount before tax|net amount/i;
-const TAX_LABEL = /\b(hst|gst|pst|qst|tax|vat)\b/i;
+const TAX_LABEL = /\b(hst|gst|pst|qst|rst|tps|tvq|tax|vat)\b/i;
 const SKIP_LINE = /(invoice|receipt|statement|thank you|page \d|tel:|phone|fax|email|www\.|http)/i;
 
 /* ---------------- invoice / receipt OCR ---------------- */
+
+/** Money tokens with percent rates stripped first — "QST 9.975%
+    $9.98" must not yield a phantom $9.97 from the rate. */
+function taxMoneyTokens(segment: string): number[] {
+  return moneyTokens(segment.replace(/\d+(?:\.\d+)?\s*%/g, " "));
+}
+
+const TAX_CODE_ALIASES: Record<string, DocumentTaxCode> = {
+  GST: "GST",
+  TPS: "GST", // Quebec French: taxe sur les produits et services
+  HST: "HST",
+  PST: "PST",
+  RST: "RST",
+  QST: "QST",
+  TVQ: "QST", // taxe de vente du Québec
+};
+
+/**
+ * Tax read from a document (B2): separate GST/PST/QST… lines become
+ * a real component split with the exact amounts shown; a document
+ * showing only one combined tax figure stays unsplit exact; a split
+ * that disagrees with a stated combined figure falls back to the
+ * combined figure unsplit (flagged via the note + low confidence).
+ * Registration-number lines ("GST/HST Reg. No. 123456789RT0001") and
+ * rate-only mentions never become amounts.
+ */
+export function parseDocumentTax(
+  lines: string[],
+  subtotal: number
+): { v: number; conf: Confidence; components?: TaxComponent[]; split: boolean; note?: string } | null {
+  const parts: DocumentTaxPart[] = [];
+  let combined = 0;
+  let combinedConf: Confidence = "high";
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (SUBTOTAL_LABEL.test(line)) continue;
+    const isTotalTaxLine = /\b(total tax|tax total|sales tax|tax amount|taxes)\b/i.test(line);
+    if (TOTAL_LABEL.test(line) && !isTotalTaxLine) continue;
+    // "Tax (GST 5% + PST 7%) $12.00" states a combined figure with
+    // the rates in brackets — one amount, no per-tax split shown.
+    const bracketedCombined = /^\s*(total\s+)?tax\b/i.test(line) && /\+/.test(line);
+    const codeRe = /\b(GST\s*\/\s*HST|GST|HST|PST|RST|QST|TPS|TVQ)\b/gi;
+    const occurrences = [...line.matchAll(codeRe)];
+    if (occurrences.length > 0 && !bracketedCombined) {
+      let sawCombinedCode = false;
+      occurrences.forEach((m, k) => {
+        const start = m.index ?? 0;
+        const end = k + 1 < occurrences.length ? (occurrences[k + 1].index ?? line.length) : line.length;
+        const segment = line.slice(start, end);
+        // Registration / account-number lines carry no tax amount.
+        if (/\b(reg|registration|number|no\.?|account)\b/i.test(segment) && !/\$/.test(segment)) return;
+        const rateMatch = segment.match(/(\d+(?:\.\d+)?)\s*%/);
+        const rate = rateMatch ? parseFloat(rateMatch[1]) / 100 : undefined;
+        // Amount after "=" when shown ("GST 5% on $100.00 = $5.00"),
+        // else the last money token in the segment.
+        const eq = segment.lastIndexOf("=");
+        let toks = taxMoneyTokens(eq >= 0 ? segment.slice(eq + 1) : segment);
+        if (toks.length === 0 && occurrences.length === 1) {
+          // Label on one line, amount on the next (column layout).
+          const next = lines[i + 1] ?? "";
+          if (!TAX_LABEL.test(next) && !TOTAL_LABEL.test(next) && !SUBTOTAL_LABEL.test(next)) {
+            toks = taxMoneyTokens(next);
+            if (toks.length > 0) combinedConf = "medium";
+          }
+        }
+        if (toks.length === 0) return;
+        const amount = Math.abs(toks[toks.length - 1]);
+        if (amount <= 0) return;
+        const rawCode = m[1].replace(/\s+/g, "").toUpperCase();
+        if (rawCode === "GST/HST") {
+          // Federal combined label — GST or HST, the document
+          // doesn't say which; keep it combined/unsplit.
+          combined = amount;
+          sawCombinedCode = true;
+          return;
+        }
+        const code = TAX_CODE_ALIASES[rawCode];
+        if (!code) return;
+        // The same tax line repeated verbatim (summary + footer)
+        // is one charge, not two.
+        if (parts.some((p) => p.code === code && p.amount === amount && p.rate === rate)) return;
+        parts.push({ code, amount, rate });
+      });
+      if (parts.length > 0 || sawCombinedCode) continue;
+    }
+    if (isTotalTaxLine || /^\s*tax\b/i.test(line) || /\btax\s*[:=]/i.test(line) || /\bvat\b/i.test(line)) {
+      const toks = taxMoneyTokens(line);
+      if (toks.length > 0) {
+        const amount = Math.abs(toks[toks.length - 1]);
+        if (amount > 0) combined = amount;
+      } else {
+        const next = taxMoneyTokens(lines[i + 1] ?? "");
+        if (next.length > 0) {
+          combined = Math.abs(next[next.length - 1]);
+          combinedConf = "medium";
+        }
+      }
+    }
+  }
+  if (parts.length === 0 && combined <= 0) return null;
+  const result = documentTaxComponents(parts, { subtotal, combined });
+  if (result.hst <= 0) return null;
+  return {
+    v: result.hst,
+    conf: result.mismatch ? "low" : combinedConf,
+    components: result.components.length > 0 ? result.components : undefined,
+    split: result.split,
+    note: result.mismatch
+      ? "The per-tax lines don't add up to the combined tax shown — kept as one exact unsplit amount; check it in review."
+      : undefined,
+  };
+}
 
 export function parseInvoiceText(text: string, meanConfidence = 0): ParsedInvoiceDoc {
   const lines = nonEmptyLines(text);
@@ -272,11 +391,15 @@ export function parseInvoiceText(text: string, meanConfidence = 0): ParsedInvoic
     return null;
   };
   const sub = amountNear(SUBTOTAL_LABEL);
-  const tax = amountNear(TAX_LABEL);
-  // Total: the LAST total-labelled line usually holds the grand total.
+  // Per-tax lines (GST + PST, GST + QST…) split exactly as shown;
+  // a lone combined figure stays unsplit. (B2)
+  const tax = parseDocumentTax(lines, sub?.v ?? 0);
+  // Total: the LAST total-labelled line usually holds the grand
+  // total — but a "Total tax" line is tax, never the grand total.
   let tot: { v: number; conf: Confidence } | null = null;
   for (let i = lines.length - 1; i >= 0; i--) {
     if (!TOTAL_LABEL.test(lines[i])) continue;
+    if (/\btax(es)?\b/i.test(lines[i]) && !/amount due|balance due|amount payable|please pay/i.test(lines[i])) continue;
     const toks = moneyTokens(lines[i]);
     if (toks.length > 0) {
       tot = { v: toks[toks.length - 1], conf: "high" };
@@ -347,6 +470,14 @@ export function parseInvoiceText(text: string, meanConfidence = 0): ParsedInvoic
     }
   }
 
+  // Subtotal only known after the fallbacks (total − tax): re-read
+  // the tax split with it so unstated PST/HST rates can be derived
+  // from the document's own amounts instead of staying unknown.
+  const taxFinal =
+    tax?.split && subtotal > 0 && tax.components?.some((c) => c.rate === 0)
+      ? parseDocumentTax(lines, subtotal) ?? tax
+      : tax;
+
   const description =
     items.length > 0
       ? items[0].desc
@@ -362,7 +493,8 @@ export function parseInvoiceText(text: string, meanConfidence = 0): ParsedInvoic
     description: empty(description, items.length > 0 ? "medium" : "low"),
     lines: items,
     subtotal: empty(subtotal, subtotalConf, subtotal === 0 ? "No subtotal found — check the amounts." : undefined),
-    hst: empty(tax?.v ?? 0, tax ? tax.conf : "low", tax ? undefined : "No HST/GST line found — check the HST-applies choice before saving."),
+    hst: empty(taxFinal?.v ?? 0, taxFinal ? taxFinal.conf : "low", taxFinal ? taxFinal.note : "No tax line found — check the tax-applies choice before saving."),
+    taxComponents: taxFinal?.components,
     total: empty(total, totalConf, total === 0 ? "No total found — check the amounts." : undefined),
     amountPaid: empty(amountPaid, paidConf),
     paymentMethod: empty(method, methodConf),

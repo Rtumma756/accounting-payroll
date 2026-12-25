@@ -8,7 +8,8 @@ import * as XLSX from "xlsx";
 import * as pdfjsLib from "pdfjs-dist";
 import mammoth from "mammoth";
 import { parseDateToken, parseInvoiceText, parseMoneyToken, parseStatementText, type Confidence } from "./extract";
-import { isoLocalDate, round2 } from "./types";
+import { documentTaxComponents, type DocumentTaxCode, type DocumentTaxPart } from "./tax";
+import { isoLocalDate, round2, type TaxComponent } from "./types";
 
 export type CandidateKind = "bill" | "invoice" | "payment";
 
@@ -19,7 +20,13 @@ export interface CandidateRecord {
   number: string; // document number, "" when unknown
   description: string;
   subtotal: number;
+  /** Combined tax (historical field name) — sum of taxComponents. */
   hst: number;
+  /** Per-tax split when the source showed separate GST/PST/QST…
+      columns/lines, summing exactly to `hst`; one unsplit exact
+      component when it showed only a combined figure; undefined
+      when no tax. Review edits keep the two in sync. (B2) */
+  taxComponents?: TaxComponent[];
   total: number;
   status: "Unpaid" | "Paid";
   flags: string[];
@@ -34,7 +41,16 @@ export type ColumnRole =
   | "number"
   | "description"
   | "subtotal"
+  /** Separate per-tax amount columns (B2): each becomes one exact
+      component. "hst" is the HST component column specifically. */
+  | "gst"
   | "hst"
+  | "pst"
+  | "rst"
+  | "qst"
+  /** One combined tax column — kept unsplit exact, never split by
+      guessing. */
+  | "tax"
   | "total"
   | "status"
   | "kind"
@@ -51,9 +67,25 @@ const ROLE_SYNONYMS: [RegExp, ColumnRole][] = [
   [/customer|client|bill to|billed to/i, "party"],
   [/invoice date|bill date|transaction date|posting date|^date$/i, "date"],
   [/invoice ?#|inv ?#|receipt ?#|bill ?#|invoice (no\.?|number)|bill (no\.?|number)|receipt (no\.?|number)|^no\.?$|^number$|^ref(erence)?$|document ?#/i, "number"],
+  // Tax registration-number and tax-rate columns are not amounts:
+  // "GST Number", "PST Reg. No.", "GST Rate", a bare "GST %".
+  // ("GST (5%)" stays a GST amount column — rate stated in header.)
+  [/\b(gst|hst|pst|rst|qst|tps|tvq|tax)\b[^a-z]*(reg|registration|number|no\.?|account)\b|\b(reg|registration)\b.*\b(gst|hst|pst|rst|qst)\b/i, "ignore"],
+  [/\b(gst|hst|pst|rst|qst|tps|tvq|tax)\s*(rate|%)\s*$/i, "ignore"],
   [/description|details|memo|item|service|notes?|particulars/i, "description"],
-  [/sub ?total|amount before tax|net amount|net\b/i, "subtotal"],
-  [/\bhst\b|\bgst\b|\bpst\b|\bqst\b|^tax$|sales tax/i, "hst"],
+  [/sub ?total|amount before tax|net amount|net\b|taxable (amount|subtotal|total)/i, "subtotal"],
+  // Combined tax columns first: "GST/HST" (federal, either tax),
+  // "GST+PST", "Total Tax", "Sales Tax", a bare "Tax" — one figure,
+  // kept unsplit exact rather than guessed into a split.
+  [/\bgst\s*[/+&]\s*(hst|pst|qst|rst)\b|\b(hst|pst|qst|rst)\s*[/+&]\s*gst\b/i, "tax"],
+  [/total tax|tax total|sales tax|tax amount|federal tax|provincial tax|^tax(es)?$|\bvat\b/i, "tax"],
+  // Separate per-tax amount columns (B2) — "GST", "GST (5%)",
+  // "GST Amount", "PST Paid", Quebec French TPS/TVQ.
+  [/\bgst\b|\btps\b/i, "gst"],
+  [/\bhst\b/i, "hst"],
+  [/\bpst\b/i, "pst"],
+  [/\brst\b/i, "rst"],
+  [/\bqst\b|\btvq\b/i, "qst"],
   [/grand total|^total$|amount due|balance due|amount payable|^amount$/i, "total"],
   [/^status$|^state$|\bpaid\b/i, "status"],
   [/^type$|^kind$|record type|document type/i, "kind"],
@@ -124,10 +156,29 @@ export function gridToCandidates(
   const numberI = col("number");
   const descI = col("description");
   const subI = col("subtotal");
-  const hstI = col("hst");
   const totalI = col("total");
   const statusI = col("status");
   const kindI = col("kind");
+  // Per-tax columns (B2): role → component code, rate from the
+  // header when stated ("GST (5%)"). The combined "tax" column, if
+  // also present, cross-checks the split.
+  const taxCols: { index: number; code: DocumentTaxCode; rate?: number }[] = (
+    [
+      ["gst", "GST"],
+      ["hst", "HST"],
+      ["pst", "PST"],
+      ["rst", "RST"],
+      ["qst", "QST"],
+    ] as [ColumnRole, DocumentTaxCode][]
+  )
+    .map(([role, code]) => {
+      const c = columns.find((x) => x.role === role);
+      if (!c) return null;
+      const rateMatch = (headers[c.index] ?? c.header).match(/(\d+(?:\.\d+)?)\s*%/);
+      return { index: c.index, code, rate: rateMatch ? parseFloat(rateMatch[1]) / 100 : undefined };
+    })
+    .filter((x): x is { index: number; code: DocumentTaxCode; rate: number | undefined } => x !== null);
+  const combinedTaxI = col("tax");
   const out: CandidateRecord[] = [];
   for (const r of rows) {
     if (r.every((c) => cellString(c) === "")) continue;
@@ -135,9 +186,26 @@ export function gridToCandidates(
     const date = dateI >= 0 ? cellDate(r[dateI]) : "";
     const number = numberI >= 0 ? cellString(r[numberI]) : "";
     const description = descI >= 0 ? cellString(r[descI]) : "";
-    const subtotal = subI >= 0 ? cellMoney(r[subI]) : 0;
-    const hst = hstI >= 0 ? cellMoney(r[hstI]) : 0;
+    let subtotal = subI >= 0 ? cellMoney(r[subI]) : 0;
     let total = totalI >= 0 ? cellMoney(r[totalI]) : 0;
+    const parts: DocumentTaxPart[] = taxCols.map((tc) => ({
+      code: tc.code,
+      amount: cellMoney(r[tc.index]),
+      rate: tc.rate,
+    }));
+    const combinedTax = combinedTaxI >= 0 ? cellMoney(r[combinedTaxI]) : 0;
+    // Subtotal not shown but total + tax are: subtotal is their
+    // difference (document arithmetic, flagged below when used).
+    const taxForSubtotal = round2(
+      parts.reduce((s, p) => s + p.amount, 0) || combinedTax
+    );
+    let subtotalDerived = false;
+    if (subtotal === 0 && total > 0 && taxForSubtotal > 0 && total > taxForSubtotal) {
+      subtotal = round2(total - taxForSubtotal);
+      subtotalDerived = true;
+    }
+    const tax = documentTaxComponents(parts, { subtotal, combined: combinedTax });
+    const hst = tax.hst;
     if (total === 0 && subtotal > 0) total = round2(subtotal + hst);
     if (total === 0 && subtotal === 0 && hst === 0) {
       // Maybe the only money column is the total under another header.
@@ -156,9 +224,16 @@ export function gridToCandidates(
     if (!party) flags.push("Missing vendor/customer");
     if (!date) flags.push("Missing date");
     if (total <= 0) flags.push("Missing amount");
-    if (subtotal > 0 && hst === 0) flags.push("No HST/GST shown — saves as $0 HST unless you type it");
+    if (subtotal > 0 && hst === 0) flags.push("No tax shown — saves as $0 tax unless you type it");
+    if (tax.mismatch) {
+      const splitSum = round2(parts.reduce((s, p) => s + p.amount, 0));
+      flags.push(
+        `Per-tax columns add to $${splitSum.toFixed(2)} but the combined tax column shows $${combinedTax.toFixed(2)} — kept as one exact unsplit amount; check the mapping`
+      );
+    }
+    if (subtotalDerived) flags.push(`Subtotal worked out as total − tax ($${subtotal.toFixed(2)}) — check it`);
     if (subtotal > 0 && hst > 0 && Math.abs(round2(subtotal + hst) - total) > 0.02) {
-      flags.push(`Subtotal + HST ($${(subtotal + hst).toFixed(2)}) doesn't match total ($${total.toFixed(2)})`);
+      flags.push(`Subtotal + tax ($${(subtotal + hst).toFixed(2)}) doesn't match total ($${total.toFixed(2)})`);
     }
     out.push({
       kind,
@@ -168,6 +243,7 @@ export function gridToCandidates(
       description: description || (party ? `${party} — ${kind}` : kind),
       subtotal,
       hst,
+      taxComponents: tax.components.length > 0 ? tax.components : undefined,
       total,
       status,
       flags,
@@ -331,6 +407,7 @@ export function documentTextToCandidates(text: string): CandidateRecord[] {
     if (doc.vendor.confidence === "low") flags.push("Vendor name is a guess — check it");
     if (!doc.date.value) flags.push("Missing date");
     if (doc.total.confidence === "low") flags.push("Total is uncertain — check it");
+    if (doc.hst.note) flags.push(doc.hst.note);
     return [
       {
         kind: "bill",
@@ -340,6 +417,7 @@ export function documentTextToCandidates(text: string): CandidateRecord[] {
         description: doc.description.value || doc.vendor.value,
         subtotal: doc.subtotal.value,
         hst: doc.hst.value,
+        taxComponents: doc.taxComponents,
         total: doc.total.value,
         status: doc.amountPaid.value > 0 && doc.amountPaid.value >= doc.total.value ? "Paid" : "Unpaid",
         flags,

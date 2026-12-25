@@ -108,6 +108,20 @@ Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
   balances. Rates: NS HST 14% (Apr 2025), NB/NL/PEI 15%, QC GST 5%
   + QST 9.975% each on the pre-tax base = 14.975% ($100 → $14.98).
   Covered by tests/tax-components.test.mjs + regression §2d/2g.
+- Import/OCR two-tax split (B2, Dec 25, 2026): separate GST/HST/
+  PST/RST/QST spreadsheet columns (incl. TPS/TVQ, rates stated in
+  headers) and per-tax document/OCR lines become exact components
+  summing to the record tax, posting per component (BC bill: GST
+  ITC only, PST stays cost; QC: GST ITC + QST ITR) via the same
+  sidecars — no migration. A source showing only one combined
+  figure (Tax / Sales Tax / GST/HST / GST+PST column, combined
+  document line) stays unsplit exact in the legacy accounts; a
+  split disagreeing with a stated combined figure falls back to
+  the combined figure unsplit and flags the row. Registration-
+  number and rate columns are never read as amounts. Review screens
+  show/edit each per-tax amount; forms preserve a stored document
+  split on description-only edits until amount/tick/mode changes.
+  Covered by tests/import-ocr-two-tax.test.mjs.
 - Payroll T4032 structure: taxable = gross − enhanced CPP deduction;
   BPA/TD1 + Canada employment + base-CPP + EI credits at 14%/5.05%;
   Ontario surtax ($5,818/$7,446), tax reduction, Health Premium
@@ -203,8 +217,10 @@ Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
    customer's (place of supply); per-record mode override exists.
    No PST/QST registration-number fields, quick method, meals 50%
    ITC limit, small-supplier threshold, or rate effective-dating.
-   Import/OCR carries ONE combined tax figure (unsplit exact);
-   separate GST/PST columns/amounts are slice B2. Downgrade risk:
+   Import/OCR split (B2) trusts the source's per-tax amounts as
+   shown — a mislabelled column (e.g. PST amounts under a GST
+   header) imports as labelled; review/mapping correction is the
+   guard. Downgrade risk:
    an older build saving the books strips component sidecars
    (totals survive) — ship promptly after tester pass, never run
    old Previews against real books.

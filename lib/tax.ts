@@ -307,6 +307,137 @@ export function unsplitComponent(
   ];
 }
 
+/* ---------- document tax split (B2 import/OCR, Dec 25 2026) ----------
+   A source document/file may show its tax already split (separate
+   GST and PST/QST columns, or GST/PST lines on a receipt). Those
+   exact per-tax amounts become real components — GST/HST to the
+   CRA accounts, PST/RST non-recoverable (stays in purchase cost),
+   QST recoverable as an ITR — consistent with the Option B sidecar
+   model, no migration. A source that shows only ONE combined
+   figure stays one unsplit exact component: no split is invented.
+   When a source shows BOTH a split and a combined figure and they
+   disagree, the combined figure wins unsplit (it is what the
+   document's total was built from) and the caller flags the row —
+   the split is never plugged or partially trusted. */
+
+export type DocumentTaxCode = Exclude<TaxComponent["code"], "UNSPLIT">;
+
+export interface DocumentTaxPart {
+  code: DocumentTaxCode;
+  amount: number;
+  /** Rate the source itself stated (header "GST (5%)", OCR line
+      "PST 7% $7.00"), as a fraction. Omit when unstated. */
+  rate?: number;
+}
+
+export interface DocumentTaxResult {
+  /** Combined tax to store in the record's `hst` field. */
+  hst: number;
+  /** Real split components, one unsplit exact component, or []. */
+  components: TaxComponent[];
+  /** True when components are a real per-tax split from the source. */
+  split: boolean;
+  /** True when a stated split disagreed with a stated combined
+      figure, so the combined figure was kept unsplit instead. */
+  mismatch: boolean;
+}
+
+const DOCUMENT_TAX_META: Record<
+  DocumentTaxCode,
+  { recoverable: boolean; authority: TaxComponent["authority"]; knownRates: number[] }
+> = {
+  GST: { recoverable: true, authority: "CRA", knownRates: [0.05] },
+  HST: { recoverable: true, authority: "CRA", knownRates: [0.13, 0.14, 0.15] },
+  // PST authority follows the rate when known (6% SK, 7% BC); the
+  // posting account (PST Payable) and report row are the same either
+  // way, so an unstated rate defaults to BC as metadata only.
+  PST: { recoverable: false, authority: "BC", knownRates: [0.06, 0.07] },
+  RST: { recoverable: false, authority: "MB", knownRates: [0.07] },
+  QST: { recoverable: true, authority: "Revenu Québec", knownRates: [0.09975] },
+};
+
+/** Rate to display for one document part: the source's stated rate,
+    else the known Canadian rate the amount/subtotal ratio matches
+    (rounding-tolerant), else that ratio itself, else the single
+    known rate for unambiguous taxes (GST/QST/RST), else 0 = unknown
+    (label then shows no rate rather than inventing one). The exact
+    AMOUNT is always authoritative; the rate is display metadata. */
+function documentPartRate(part: DocumentTaxPart, subtotal: number): number {
+  const meta = DOCUMENT_TAX_META[part.code];
+  if (part.rate !== undefined && Number.isFinite(part.rate) && part.rate > 0 && part.rate < 1) {
+    return Math.round(part.rate * 100000) / 100000;
+  }
+  if (subtotal > 0 && part.amount > 0) {
+    const ratio = part.amount / subtotal;
+    const known = meta.knownRates.find((r) => Math.abs(ratio - r) <= 0.002);
+    if (known !== undefined) return known;
+    return Math.round(ratio * 100000) / 100000;
+  }
+  return meta.knownRates.length === 1 ? meta.knownRates[0] : 0;
+}
+
+export function documentTaxComponents(
+  parts: DocumentTaxPart[],
+  opts: { subtotal?: number; combined?: number } = {}
+): DocumentTaxResult {
+  const subtotal = safeAmount(opts.subtotal ?? 0);
+  const combined = safeAmount(opts.combined ?? 0);
+  // Merge duplicate codes (two GST columns/lines), drop $0/invalid.
+  const byCode = new Map<DocumentTaxCode, DocumentTaxPart>();
+  for (const p of parts ?? []) {
+    if (!p || !(p.code in DOCUMENT_TAX_META)) continue;
+    const amount = safeAmount(p.amount);
+    if (amount === 0) continue;
+    const prev = byCode.get(p.code);
+    if (prev) {
+      prev.amount = round2(prev.amount + amount);
+      if (prev.rate === undefined && p.rate !== undefined) prev.rate = p.rate;
+    } else {
+      byCode.set(p.code, { code: p.code, amount, rate: p.rate });
+    }
+  }
+  const merged = [...byCode.values()];
+  const splitTotal = round2(merged.reduce((s, p) => s + p.amount, 0));
+
+  if (merged.length === 0) {
+    // Source gave only a combined figure (or no tax at all).
+    return {
+      hst: combined,
+      components: unsplitComponent(combined),
+      split: false,
+      mismatch: false,
+    };
+  }
+  if (combined > 0 && splitTotal !== combined) {
+    // Split and combined disagree: keep the exact combined figure
+    // unsplit; the caller flags it for review.
+    return {
+      hst: combined,
+      components: unsplitComponent(combined),
+      split: false,
+      mismatch: true,
+    };
+  }
+  const components: TaxComponent[] = merged.map((p) => {
+    const rate = documentPartRate(p, subtotal);
+    const meta = DOCUMENT_TAX_META[p.code];
+    return {
+      code: p.code,
+      label: p.code,
+      rate,
+      amount: p.amount,
+      recoverable: meta.recoverable,
+      authority: p.code === "PST" && rate === 0.06 ? "SK" : meta.authority,
+    };
+  });
+  return { hst: splitTotal, components, split: true, mismatch: false };
+}
+
+/** True when components are a real per-tax split (not unsplit). */
+export function isSplitComponents(components: TaxComponent[] | undefined): boolean {
+  return !!components && components.length > 0 && !isUnsplitComponents(components);
+}
+
 /** Components that may be shown, persisted or posted against a
     record's combined tax: the given split ONLY when its amounts sum
     to that tax EXACTLY (to the cent, after round2) — otherwise one
@@ -344,7 +475,9 @@ export function componentsLabel(components: TaxComponent[] | undefined, fmtMoney
     .map((c) =>
       c.code === "UNSPLIT"
         ? `${c.label} ${fmtMoney(c.amount)}`
-        : `${c.label} ${trimRate(c.rate)}% ${fmtMoney(c.amount)}`
+        : c.rate > 0
+          ? `${c.label} ${trimRate(c.rate)}% ${fmtMoney(c.amount)}`
+          : `${c.label} ${fmtMoney(c.amount)}`
     )
     .join(" · ");
 }
