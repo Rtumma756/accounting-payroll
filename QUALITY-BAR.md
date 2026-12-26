@@ -144,6 +144,22 @@ Run `npm test` (node:test, no extra deps) — `tests/audit-fix.test.mjs`
   without the flag still derives unsplit legacy (no invented
   split). Covered by tests/perline-pst-place-supply.test.mjs +
   regression tax checks.
+- Reverse tax split (Dec 25, 2026, Preview): the mirror flag
+  `federalTaxable: false` expresses "GST no, PST/RST/QST yes" per
+  invoice line (lines JSONB) and for a whole bill/expense
+  (billExtras/expenseTax sidecars — no migration). Each component
+  keeps its own base; a fully GST-exempt BC invoice shows PST only
+  (no $0 GST line), a PST-only bill claims no GST ITC (PST stays
+  cost), a QST-only bill/expense still claims the QST ITR, and an
+  expense backs out at the provincial rate alone. The flag is
+  inert in GST/HST-only modes so switching mode cannot silently
+  zero the only tax. A combined exact tax figure splits into
+  components only when mode + base + the explicit flags
+  deterministically reproduce it; a combined-only document figure
+  (e.g. BC combined $7.00, which could be PST-only, partial, or
+  another base) stays one honest unsplit component in the legacy
+  accounts — never guessed. Covered by
+  tests/reverse-split.test.mjs + regression tax checks.
 - Payroll T4032 structure: taxable = gross − enhanced CPP deduction;
   BPA/TD1 + Canada employment + base-CPP + EI credits at 14%/5.05%;
   Ontario surtax ($5,818/$7,446), tax reduction, Health Premium
@@ -232,13 +248,15 @@ Also gate on: `npx tsc --noEmit`, `npm run lint`, `npm run build`.
    deductions, no taxable benefits, no CPP age/exemption rules,
    one-off bonuses annualised like regular pay, Ontario only.
    Confirm against CRA tables/PDOC before remitting.
-3. Sales-tax limits: per-line provincial taxability (Dec 25)
-   expresses "GST yes, PST/RST/QST no", and new invoices default
-   from the customer's province (place of supply) — but the
-   reverse split ("GST no, PST yes"), a different provincial rate
-   per line, and product-level provincial defaults still cannot be
-   expressed (exact-tax import/OCR or a separate invoice is the
-   workaround). Place-of-supply defaulting does not decide
+3. Sales-tax limits: per-line provincial taxability and the
+   reverse split (Dec 25) express "GST yes, PST/RST/QST no" and
+   "GST no, PST/RST/QST yes", and new invoices default from the
+   customer's province (place of supply) — but a different
+   provincial rate per line and product-level tax defaults still
+   cannot be expressed (exact-tax import/OCR or a separate
+   invoice is the workaround). A combined-only exact tax figure
+   stays unsplit unless mode + base + explicit flags
+   deterministically reproduce it. Place-of-supply defaulting does not decide
    registration obligations in another province, and bills/expenses
    still default from the business province (no vendor province).
    No PST/QST registration-number fields, quick method, meals 50%

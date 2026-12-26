@@ -212,6 +212,34 @@ const bcExpGstOnly = tax.expenseComponentSplit(105, true, null, tax.taxModeById(
 check("BC GST-only expense $105 = $100 + $5 ITC, no PST cost",
   eq(bcExpGstOnly.net, 100) && eq(bcExpGstOnly.recoverable, 5)
   && eq(bcExpGstOnly.nonRecoverable, 0), JSON.stringify(bcExpGstOnly));
+// Reverse split (Dec 25): GST no, PST yes.
+const bcReverse = tax.calcTax(
+  [{ qty: 1, rate: 100 }, { qty: 1, rate: 100, federalTaxable: false }],
+  tax.taxModeById("bc"));
+check("BC reverse lines: GST $5 on $100, PST $14 on $200, total $219",
+  eq(bcReverse.tax, 19) && eq(bcReverse.total, 219)
+  && eq(bcReverse.components.find((c) => c.code === "GST").amount, 5)
+  && eq(bcReverse.components.find((c) => c.code === "PST").amount, 14)
+  && eq(tax.componentsTotal(bcReverse.components), bcReverse.tax),
+  JSON.stringify(bcReverse));
+const bcPstOnly = tax.calcTax(
+  [{ qty: 1, rate: 100, federalTaxable: false }], tax.taxModeById("bc"));
+check("BC fully GST-exempt line: PST $7 only, no $0 GST component",
+  eq(bcPstOnly.tax, 7) && bcPstOnly.components.length === 1
+  && bcPstOnly.components[0].code === "PST", JSON.stringify(bcPstOnly));
+const bcBillPstOnly = tax.billTaxComponents(100, true, null, tax.taxModeById("bc"),
+  { federalTaxable: false });
+check("BC PST-only bill: $7 PST, no GST ITC component",
+  eq(bcBillPstOnly.hst, 7) && bcBillPstOnly.components.length === 1
+  && bcBillPstOnly.components[0].recoverable === false);
+const bcExpPstOnly = tax.expenseComponentSplit(107, true, null, tax.taxModeById("bc"),
+  { federalTaxable: false });
+check("BC PST-only expense $107 = $107 expense incl. $7 PST cost, no ITC",
+  eq(bcExpPstOnly.net, 107) && eq(bcExpPstOnly.recoverable, 0)
+  && eq(bcExpPstOnly.nonRecoverable, 7), JSON.stringify(bcExpPstOnly));
+check("combined $7 BC tax without reverse flag stays unsplit (ambiguous)",
+  tax.isUnsplitComponents(tax.deriveBillComponents(
+    { subtotal: 100, hst: 7, taxMode: "bc", taxComponents: undefined })));
 // Place of supply (Dec 25): customer province defaults the mode.
 check("place of supply: BC customer in ON books defaults to bc mode",
   tax.placeOfSupplyTaxModeId({ province: "British Columbia", address: "" }, "Ontario") === "bc");

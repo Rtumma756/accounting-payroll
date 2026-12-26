@@ -217,6 +217,7 @@ export function packedDetails(d: AppData): ProfileDetails {
     if (e.taxLabel !== undefined) entry.taxLabel = e.taxLabel;
     if (e.taxRate !== undefined) entry.taxRate = e.taxRate;
     if (e.provincialTaxable !== undefined) entry.provincialTaxable = e.provincialTaxable;
+    if (e.federalTaxable !== undefined) entry.federalTaxable = e.federalTaxable;
     if ((e.hst !== undefined && e.hst > 0) || Object.keys(entry).length > 1) {
       expenseTax[e.id] = entry;
     }
@@ -251,6 +252,7 @@ export function packedDetails(d: AppData): ProfileDetails {
     if (b.taxLabel !== undefined) extra.taxLabel = b.taxLabel;
     if (b.taxRate !== undefined) extra.taxRate = b.taxRate;
     if (b.provincialTaxable !== undefined) extra.provincialTaxable = b.provincialTaxable;
+    if (b.federalTaxable !== undefined) extra.federalTaxable = b.federalTaxable;
     const components = packComponents(b.taxComponents, b.hst);
     if (components) extra.taxComponents = components;
     if (Object.keys(extra).length > 0) billExtras[b.id] = extra;
@@ -475,6 +477,12 @@ export function normalizeAppData(d: AppData): AppData {
             : typeof extra.provincialTaxable === "boolean"
               ? extra.provincialTaxable
               : undefined,
+        federalTaxable:
+          typeof b.federalTaxable === "boolean"
+            ? b.federalTaxable
+            : typeof extra.federalTaxable === "boolean"
+              ? extra.federalTaxable
+              : undefined,
         attachments: arr(b.attachments),
       };
       merged.taxComponents = deriveBillComponents(merged);
@@ -496,6 +504,12 @@ export function normalizeAppData(d: AppData): AppData {
             ? e.provincialTaxable
             : typeof sidecar?.provincialTaxable === "boolean"
               ? sidecar.provincialTaxable
+              : undefined,
+        federalTaxable:
+          typeof e.federalTaxable === "boolean"
+            ? e.federalTaxable
+            : typeof sidecar?.federalTaxable === "boolean"
+              ? sidecar.federalTaxable
               : undefined,
       };
       merged.taxComponents = deriveExpenseComponents(merged);

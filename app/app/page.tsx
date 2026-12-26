@@ -32,7 +32,7 @@ import type {
   Vendor,
 } from "@/lib/types";
 import { fmt, HST_RATE, isoLocalDate, round2, uid } from "@/lib/types";
-import { billTaxComponents, billTotals, calcTax, componentsLabel, componentsTotal, customerProvince, defaultTaxModeId, exactTaxComponents, expenseComponentSplit, expenseFormSplit, hstFilingDue, invoiceTotals, isSplitComponents, isUnsplitComponents, ocrHstDefaults, placeOfSupplyTaxModeId, provincialLineOf, safeAmount, storedExpenseComponentSplit, storedHstOverride, taxModeById, unsplitComponent, TAX_MODES } from "@/lib/tax";
+import { billTaxComponents, billTotals, calcTax, componentsLabel, componentsTotal, customerProvince, defaultTaxModeId, exactTaxComponents, expenseComponentSplit, expenseFormSplit, hstFilingDue, invoiceTotals, isSplitComponents, isUnsplitComponents, ocrHstDefaults, placeOfSupplyTaxModeId, provincialLineOf, federalLineOf, safeAmount, storedExpenseComponentSplit, storedHstOverride, taxModeById, unsplitComponent, TAX_MODES } from "@/lib/tax";
 import { dataUrlBytes, formatBytes, makeAttachment, processImageFile } from "@/lib/attachments";
 import {
   parseBankCsv,
@@ -9905,6 +9905,7 @@ function InvoiceForm({
   const selectedCustomer = customers.find((c) => c.id === customerId);
   const supplyProvince = customerProvince(selectedCustomer);
   const provincialSpec = provincialLineOf(taxMode);
+  const federalSpec = federalLineOf(taxMode);
   /** Customer change re-defaults the mode from the new customer's
       place of supply (unless the mode was picked by hand). A mode
       change ends any exact-tax preservation — the tax basis the
@@ -9985,7 +9986,7 @@ function InvoiceForm({
     if (
       synced.qty !== undefined || synced.rate !== undefined ||
       synced.taxable !== undefined || synced.tax !== undefined || synced.productId !== undefined ||
-      "provincialTaxable" in synced
+      "provincialTaxable" in synced || "federalTaxable" in synced
     ) {
       setHstOverride(null);
       setExactComponents(null);
@@ -10122,7 +10123,7 @@ function InvoiceForm({
               value=""
               onChange={(e) => {
                 const p = products.find((x) => x.id === e.target.value);
-                if (p) setLine(i, { desc: p.name, rate: p.price, taxable: p.taxable, tax: p.taxable ? "taxable" : "exempt", productId: p.id, provincialTaxable: undefined });
+                if (p) setLine(i, { desc: p.name, rate: p.price, taxable: p.taxable, tax: p.taxable ? "taxable" : "exempt", productId: p.id, provincialTaxable: undefined, federalTaxable: undefined });
               }}
               disabled={locked}
               aria-label="Fill from product"
@@ -10152,6 +10153,21 @@ function InvoiceForm({
               />
               <label className="form-check-label small" htmlFor={`inv-line-hst-${i}`}>Tax applies</label>
             </div>
+            {provincialSpec && federalSpec && l.taxable !== false && (l.tax ?? "taxable") === "taxable" && (
+              <div className="form-check mt-1">
+                <input
+                  type="checkbox"
+                  className="form-check-input"
+                  id={`inv-line-fed-${i}`}
+                  checked={l.federalTaxable !== false}
+                  onChange={(e) => setLine(i, { federalTaxable: e.target.checked })}
+                  disabled={locked}
+                />
+                <label className="form-check-label small" htmlFor={`inv-line-fed-${i}`}>
+                  {federalSpec.label} applies
+                </label>
+              </div>
+            )}
             {provincialSpec && l.taxable !== false && (l.tax ?? "taxable") === "taxable" && (
               <div className="form-check mt-1">
                 <input
@@ -10235,7 +10251,7 @@ function InvoiceForm({
           </div>
           <div className="d-flex justify-content-between align-items-center gap-2 flex-wrap">
             <label className="mb-0" htmlFor="inv-tax-mode">
-              {exactComponents ? `Sales tax (${taxComponentsShortLabel(exactComponents)} — exact split from the source document)` : hstOverride !== null ? "Sales tax (exact amount from the source record)" : `Sales tax (on ${fmt(taxableSubtotal)} taxable)`}
+              {exactComponents ? `Sales tax (${taxComponentsShortLabel(exactComponents)} — exact split from the source document)` : hstOverride !== null ? "Sales tax (exact amount from the source record)" : provincialSpec ? "Sales tax (each tax on its own base)" : `Sales tax (on ${fmt(taxableSubtotal)} taxable)`}
             </label>
             <span className="d-flex align-items-center gap-2 flex-wrap" style={{ minWidth: 0, maxWidth: "100%" }}>
               <select
@@ -10267,8 +10283,8 @@ function InvoiceForm({
               : hstOverride !== null
                 ? `Keeping the stored exact tax of ${fmt(hstOverride)} from the imported/OCR record, unsplit. Changing an amount, quantity, tax tick or tax mode recalculates the split at the selected mode on taxable lines.`
                 : "Totals update live. Tax is charged on taxable lines only — pick Zero-rated/Exempt on a line and it adds no tax. Each component posts to its own payable account (GST/HST to the CRA, PST/RST to the province, QST to Revenu Québec)."}
-            {provincialSpec &&
-              ` Untick "${provincialSpec.label} applies" on a line that is GST-taxable but ${provincialSpec.label}-exempt — GST still charges on it, ${provincialSpec.label} does not (charged on ${fmt(calc.provincialTaxableBase)} of the ${fmt(taxableSubtotal)} taxable).`}
+            {provincialSpec && federalSpec &&
+              ` Untick "${provincialSpec.label} applies" on a GST-taxable but ${provincialSpec.label}-exempt line, or untick "${federalSpec.label} applies" on a ${provincialSpec.label}-taxable but ${federalSpec.label}-exempt line (reverse split) — ${federalSpec.label} is charged on ${fmt(calc.federalTaxableBase)}, ${provincialSpec.label} on ${fmt(calc.provincialTaxableBase)}.`}
             {supplyProvince
               ? ` Tax mode defaults from the customer's province (${supplyProvince}, place of supply) — change it above if this supply is taxed elsewhere.`
               : " No province on file for this customer, so the tax mode defaults from your business province — set the customer's province (place of supply) on their record, or change the mode above."}
@@ -10388,7 +10404,10 @@ function BillForm({
   const taxMode = taxModeById(taxModeId);
   /** GST/HST charged but no PST/RST/QST (provincial-exempt purchase). */
   const [provincialTaxable, setProvincialTaxable] = useState(initial?.provincialTaxable ?? true);
+  /** Reverse split: PST/RST/QST charged but no GST/HST. */
+  const [federalTaxable, setFederalTaxable] = useState(initial?.federalTaxable ?? true);
   const provincialSpec = provincialLineOf(taxMode);
+  const federalSpec = federalLineOf(taxMode);
   // Exact tax from the source document/record (OCR/import, unsplit)
   // — wins over the mode split until the amount, tax tick, or mode
   // changes. Seeded from the stored bill so editing a partial-tax
@@ -10399,7 +10418,7 @@ function BillForm({
         ? initial.hst
         : storedExactComponents(initial.taxComponents)
           ? null
-          : storedHstOverride(initial.hst, billTaxComponents(initial.subtotal, initial.hst > 0, null, taxModeById(initial.taxMode ?? defaultTaxModeId(province)), { provincialTaxable: initial.provincialTaxable }).hst)
+          : storedHstOverride(initial.hst, billTaxComponents(initial.subtotal, initial.hst > 0, null, taxModeById(initial.taxMode ?? defaultTaxModeId(province)), { provincialTaxable: initial.provincialTaxable, federalTaxable: initial.federalTaxable }).hst)
       : null
   );
   // Exact per-tax split from the source document (B2) — preserved
@@ -10449,7 +10468,7 @@ function BillForm({
     setHstOverride(
       apply.taxComponents && apply.taxComponents.length > 0
         ? null
-        : storedHstOverride(apply.hst, billTaxComponents(apply.subtotal, apply.hst > 0, null, taxMode, { provincialTaxable }).hst)
+        : storedHstOverride(apply.hst, billTaxComponents(apply.subtotal, apply.hst > 0, null, taxMode, { provincialTaxable, federalTaxable }).hst)
     );
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
     setOcrResult(null);
@@ -10463,7 +10482,7 @@ function BillForm({
         total: round2(sub + componentsTotal(exactComponents)),
         components: exactComponents,
       }
-    : billTaxComponents(sub, hstApplies, hstOverride, taxMode, { provincialTaxable });
+    : billTaxComponents(sub, hstApplies, hstOverride, taxMode, { provincialTaxable, federalTaxable });
   const hst = billTax.hst;
   const total = billTax.total;
   const submit = (e: FormEvent) => {
@@ -10482,7 +10501,7 @@ function BillForm({
       return;
     }
     const d = date || localToday();
-    onSave({ vendorId, date: d, dueDate: dueDate || d, description: description.trim(), subtotal: round2(sub), hst, total, expenseAccount, attachments, taxMode: taxMode.id, taxLabel: exactComponents && hst > 0 ? taxComponentsShortLabel(exactComponents) : hstOverride !== null && hst > 0 ? "Sales tax (unsplit — exact from document)" : billTax.components.length > 0 ? taxComponentsShortLabel(billTax.components) : taxMode.label, taxRate: taxMode.totalRate, taxComponents: billTax.components, provincialTaxable: provincialSpec ? provincialTaxable : undefined });
+    onSave({ vendorId, date: d, dueDate: dueDate || d, description: description.trim(), subtotal: round2(sub), hst, total, expenseAccount, attachments, taxMode: taxMode.id, taxLabel: exactComponents && hst > 0 ? taxComponentsShortLabel(exactComponents) : hstOverride !== null && hst > 0 ? "Sales tax (unsplit — exact from document)" : billTax.components.length > 0 ? taxComponentsShortLabel(billTax.components) : taxMode.label, taxRate: taxMode.totalRate, taxComponents: billTax.components, provincialTaxable: provincialSpec ? provincialTaxable : undefined, federalTaxable: provincialSpec ? federalTaxable : undefined });
   };
   return (
     <>
@@ -10572,6 +10591,21 @@ function BillForm({
           </label>
         </div>
       )}
+      {hstApplies && provincialSpec && federalSpec && (
+        <div className="form-check mb-2">
+          <input
+            type="checkbox"
+            className="form-check-input"
+            id="bill-fed-applies"
+            checked={federalTaxable}
+            onChange={(e) => { setFederalTaxable(e.target.checked); setHstOverride(null); setExactComponents(null); }}
+            disabled={locked}
+          />
+          <label className="form-check-label" htmlFor="bill-fed-applies">
+            {federalSpec.label} was charged — untick if {provincialSpec.label} was charged but this purchase is {federalSpec.label}-exempt
+          </label>
+        </div>
+      )}
       <div className="mb-3">
         <label className="form-label" htmlFor="bill-tax-mode">Sales tax on this bill</label>
         <select
@@ -10610,8 +10644,12 @@ function BillForm({
           ) : (
             <small className="text-muted">
               Only GST/HST (ITC) and QST (ITR) are recoverable — PST/RST paid stays in the expense cost.
-              {provincialSpec && !provincialTaxable &&
+              {provincialSpec && !provincialTaxable && federalTaxable &&
                 ` No ${provincialSpec.label} on this bill — GST only, claimed as an ITC.`}
+              {provincialSpec && provincialTaxable && !federalTaxable &&
+                ` No GST on this bill — ${provincialSpec.label} only${provincialSpec.code === "QST" ? ", claimed as an ITR" : ", kept in the expense cost (no ITC)"}.`}
+              {provincialSpec && !provincialTaxable && !federalTaxable &&
+                " Neither GST nor the provincial tax on this bill — no tax is split out."}
             </small>
           )}
         </div>
@@ -10671,7 +10709,10 @@ function ExpenseForm({
   const taxMode = taxModeById(taxModeId);
   /** Amount includes GST/HST only, no PST/RST/QST. */
   const [provincialTaxable, setProvincialTaxable] = useState(initial?.provincialTaxable ?? true);
+  /** Reverse split: amount includes PST/RST/QST only, no GST/HST. */
+  const [federalTaxable, setFederalTaxable] = useState(initial?.federalTaxable ?? true);
   const provincialSpec = provincialLineOf(taxMode);
+  const federalSpec = federalLineOf(taxMode);
   // Exact tax already stored unsplit on the record (legacy/import/
   // OCR) — kept until the amount, tax tick, or mode changes, so
   // editing only the description never rewrites it into a split.
@@ -10759,7 +10800,7 @@ function ExpenseForm({
       apply.taxComponents && apply.taxComponents.length > 0
         ? null
         : apply.hst > 0
-          ? storedHstOverride(apply.hst, expenseComponentSplit(apply.total, true, null, taxMode, { provincialTaxable }).hst)
+          ? storedHstOverride(apply.hst, expenseComponentSplit(apply.total, true, null, taxMode, { provincialTaxable, federalTaxable }).hst)
           : null
     );
     setAttachments((atts) => atts.map((a) => (a.id === ocrResult!.att.id ? { ...a, ocrText: apply.ocrText.slice(0, 4000) } : a)));
@@ -10771,7 +10812,7 @@ function ExpenseForm({
   const splitFor = (amt: number) =>
     exactComponents && hstIncluded
       ? storedExpenseComponentSplit(amt, componentsTotal(exactComponents), exactComponents)
-      : expenseComponentSplit(amt, hstIncluded, exactHst, taxMode, { provincialTaxable });
+      : expenseComponentSplit(amt, hstIncluded, exactHst, taxMode, { provincialTaxable, federalTaxable });
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const amt = parseFloat(amount);
@@ -10793,6 +10834,7 @@ function ExpenseForm({
       taxRate: taxMode.totalRate,
       taxComponents: split.components.length > 0 ? split.components : undefined,
       provincialTaxable: provincialSpec ? provincialTaxable : undefined,
+      federalTaxable: provincialSpec ? federalTaxable : undefined,
     });
   };
   const splitPreview = splitFor(parseFloat(amount) || 0);
@@ -10864,6 +10906,20 @@ function ExpenseForm({
               />
               <label className="form-check-label" htmlFor="exp-prov-applies">
                 Amount includes {provincialSpec.label} — untick if it includes GST only ({provincialSpec.label}-exempt purchase)
+              </label>
+            </div>
+          )}
+          {provincialSpec && federalSpec && (
+            <div className="form-check mt-2">
+              <input
+                type="checkbox"
+                className="form-check-input"
+                id="exp-fed-applies"
+                checked={federalTaxable}
+                onChange={(e) => { setFederalTaxable(e.target.checked); setExactHst(null); setExactComponents(null); }}
+              />
+              <label className="form-check-label" htmlFor="exp-fed-applies">
+                Amount includes {federalSpec.label} — untick if it includes {provincialSpec.label} only ({federalSpec.label}-exempt purchase)
               </label>
             </div>
           )}
@@ -11410,7 +11466,7 @@ function InvoiceDoc({ inv, customer, details, onClose }: { inv: Invoice; custome
           <tbody>
             {inv.lines.map((l, i) => (
               <tr key={i}>
-                <td>{l.desc}{l.taxable === false ? <small className="text-muted"> (no sales tax)</small> : l.provincialTaxable === false ? <small className="text-muted"> (GST only — provincial-exempt)</small> : null}</td>
+                <td>{l.desc}{l.taxable === false || (l.provincialTaxable === false && l.federalTaxable === false) ? <small className="text-muted"> (no sales tax)</small> : l.federalTaxable === false ? <small className="text-muted"> ({provincialLineOf(taxModeById(inv.taxMode))?.label ?? "Provincial tax"} only — GST-exempt)</small> : l.provincialTaxable === false ? <small className="text-muted"> (GST only — provincial-exempt)</small> : null}</td>
                 <td className="text-end">{l.qty}</td>
                 <td className="text-end">{fmt(l.rate)}</td>
                 <td className="text-end">{fmt(round2(l.qty * l.rate))}</td>

@@ -17,7 +17,10 @@ before remitting.
   products/services. Add / edit / delete everything. An exact tax amount
   stored from import/OCR (e.g. a partial charge, or $0) is preserved
   unsplit on edit until an amount/line/taxable flag/mode changes, when
-  the mode's component split resumes.
+  the mode's component split resumes. In two-tax provinces each line
+  can untick the provincial tax (GST only) or GST (PST/RST/QST only —
+  reverse split); bills/expenses carry the same two ticks, and a
+  combined-only exact tax figure stays unsplit rather than guessed.
 - **Expenses** — bills/vendors (tax-applies choice + per-bill tax mode;
   only GST/HST ITC and QST ITR are recoverable, PST/RST stays in the
   expense cost; exact-tax preservation on edit), expenses with optional

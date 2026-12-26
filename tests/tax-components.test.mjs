@@ -542,8 +542,8 @@ test("wiring: posting, forms, reports and Genie use components", () => {
   assert.match(pageSrc, /invoiceTaxLines\(d2, base, next\.taxComponents, next\.hst\)/);
   assert.match(pageSrc, /purchaseTaxLines\(d2, base, next\.taxComponents, next\.hst\)/);
   assert.match(pageSrc, /storedExpenseComponentSplit\(ex\.amount, ex\.hst, ex\.taxComponents\)/);
-  assert.match(pageSrc, /billTaxComponents\(sub, hstApplies, hstOverride, taxMode, \{ provincialTaxable \}\)/);
-  assert.match(pageSrc, /expenseComponentSplit\(amt, hstIncluded, exactHst, taxMode, \{ provincialTaxable \}\)/);
+  assert.match(pageSrc, /billTaxComponents\(sub, hstApplies, hstOverride, taxMode, \{ provincialTaxable, federalTaxable \}\)/);
+  assert.match(pageSrc, /expenseComponentSplit\(amt, hstIncluded, exactHst, taxMode, \{ provincialTaxable, federalTaxable \}\)/);
   assert.match(pageSrc, /TaxSummaryRows summary=\{salesTax\}/);
   // B2: import keeps a source per-tax split exact, combined-only
   // tax falls back to unsplit exact via exactTaxComponents.

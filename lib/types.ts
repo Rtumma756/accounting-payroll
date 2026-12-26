@@ -239,6 +239,7 @@ export interface ProfileDetails {
       taxLabel?: string;
       taxRate?: number;
       provincialTaxable?: boolean;
+      federalTaxable?: boolean;
     }
   >;
   /** Customer province (place of supply) per customer id — the
@@ -278,6 +279,7 @@ export interface ProfileDetails {
       taxRate?: number;
       taxComponents?: TaxComponent[];
       provincialTaxable?: boolean;
+      federalTaxable?: boolean;
     }
   >;
   /** Employer CPP/EI, total remittance and remittance due date per
@@ -447,6 +449,13 @@ export interface InvoiceLine {
       behaviour). Stored inside the lines JSONB, no schema change.
       A zero-rated/exempt line charges no tax at all regardless. */
   provincialTaxable?: boolean;
+  /** Reverse split: false = this line is taxable for the provincial
+      component (PST/RST/QST) but exempt from GST/HST — "GST no,
+      PST yes". Undefined = GST/HST applies whenever the line is
+      taxable (the old behaviour). Stored inside the lines JSONB, no
+      schema change. Both flags false = no sales tax on the line;
+      a zero-rated/exempt line charges nothing regardless. */
+  federalTaxable?: boolean;
 }
 
 /** A photo attached to a bill or invoice (receipt, supplier invoice, etc.).
@@ -530,6 +539,10 @@ export interface Bill {
       (PST/RST/QST) was not (provincial-exempt purchase). Undefined
       = provincial tax applies. Rides the billExtras sidecar. */
   provincialTaxable?: boolean;
+  /** Reverse split: false = the provincial component (PST/RST/QST)
+      was charged but GST/HST was not (GST-exempt purchase).
+      Undefined = GST/HST applies. Rides the billExtras sidecar. */
+  federalTaxable?: boolean;
 }
 
 export interface Expense {
@@ -555,6 +568,10 @@ export interface Expense {
       component (PST/RST/QST-exempt purchase). Undefined =
       provincial tax applies. Rides the expenseTax sidecar. */
   provincialTaxable?: boolean;
+  /** Reverse split: false = the amount includes the provincial
+      component (PST/RST/QST) only, no GST/HST. Undefined = GST/HST
+      applies. Rides the expenseTax sidecar. */
+  federalTaxable?: boolean;
   /** Receipt photos attached to this expense (OCR text kept on each). */
   attachments?: Attachment[];
 }
