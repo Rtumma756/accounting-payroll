@@ -10117,7 +10117,11 @@ function InvoiceForm({
       <label className="form-label">Line items</label>
       {lines.map((l, i) => (
         <div className="row g-2 mb-2" key={i}>
-          <div className="col-5">
+          {/* Phone (390px): description/ticks take the full row and
+              qty/rate/tax share the next — the fixed 5/2/2/3 split
+              truncated the rate ("10…"), the Taxable select and
+              clipped the remove × at phone width (Dec 26 UAT). */}
+          <div className="col-12 col-md-5">
             <select
               className="form-select"
               value=""
@@ -10184,7 +10188,7 @@ function InvoiceForm({
               </div>
             )}
           </div>
-          <div className="col-2">
+          <div className="col-3 col-md-2">
             <input
               type="number"
               min="0"
@@ -10196,7 +10200,7 @@ function InvoiceForm({
               disabled={locked}
             />
           </div>
-          <div className="col-2">
+          <div className="col-4 col-md-2">
             <input
               type="number"
               min="0"
@@ -10208,7 +10212,7 @@ function InvoiceForm({
               disabled={locked}
             />
           </div>
-          <div className="col-3 d-flex flex-column gap-1">
+          <div className="col-5 col-md-3 d-flex flex-column gap-1">
             <select
               className="form-select form-select-sm"
               value={l.tax ?? (l.taxable === false ? "exempt" : "taxable")}
