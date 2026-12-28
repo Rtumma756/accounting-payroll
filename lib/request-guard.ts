@@ -39,20 +39,36 @@ export type CappedJson =
 
 /** Read + parse a JSON body, rejecting anything over `maxBytes` (413)
  *  before JSON.parse ever sees it. Content-Length is checked first so
- *  oversized declared bodies are refused without reading them. */
+ *  oversized declared bodies are refused without reading them; an
+ *  undeclared/chunked body is capped while streaming (Dec 28, 2026) —
+ *  the reader is cancelled as soon as the cap is exceeded, so an
+ *  oversized body is never buffered whole (the old req.text() path
+ *  buffered it fully before the size check). */
 export async function readJsonBodyCapped(req: Request, maxBytes: number): Promise<CappedJson> {
   const declared = Number(req.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maxBytes) {
     return { ok: false, status: 413, error: "payload_too_large", reason: "body_too_large" };
   }
-  let text: string;
+  let text = "";
   try {
-    text = await req.text();
+    if (req.body) {
+      const reader = req.body.getReader();
+      const decoder = new TextDecoder();
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: false, status: 413, error: "payload_too_large", reason: "body_too_large" };
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+    }
   } catch {
     return { ok: false, status: 400, error: "bad_request", reason: "invalid_json" };
-  }
-  if (new TextEncoder().encode(text).byteLength > maxBytes) {
-    return { ok: false, status: 413, error: "payload_too_large", reason: "body_too_large" };
   }
   try {
     return { ok: true, body: JSON.parse(text) as unknown };
